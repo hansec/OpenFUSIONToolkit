@@ -80,7 +80,7 @@ PUBLIC lapack_matinv, lapack_cholesky
 !! The diagonal locations come from the matrix's pattern
 !! (@ref oft_native_la::native_pattern_diag "native_pattern_diag", shared by all
 !! matrices and solvers using the pattern), or from a private index for matrices
-!! without one. The level schedules used by the threaded solve are likewise those
+!! without one. The level schedules used by the threaded kernels are likewise those
 !! of the pattern (@ref oft_native_la::native_pattern_ilu_sched
 !! "native_pattern_ilu_sched") or private ones; they depend on the structure only,
 !! so they serve both precisions. Owned storage is allocatable so that copies of a
@@ -301,11 +301,11 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_ilusolver
   REAL(r8) :: pivot_tol = 1.d-12
   !> Diagonal shift ("native" only): factor \f$ A + \alpha \mathrm{diag}(A) \f$ instead of \f$ A \f$
   REAL(r8) :: diag_shift = 0.d0
-  !> Use the level-scheduled (OpenMP threaded) solve ("native" only; the factorization
-  !! is serial). Results are bitwise identical either way, in double and in single
-  !! precision; the threaded solve is only
-  !! used when called outside of a parallel region and when the level structure of the
-  !! matrix makes it worthwhile (see @ref oft_native_kernels_base::native_ilu_sched_build
+  !> Use the level-scheduled (OpenMP threaded) factorization and solve ("native" only).
+  !! Results are bitwise identical either way, in double and in single precision; the
+  !! threaded kernels are only used when
+  !! called outside of a parallel region and when the level structure of the matrix
+  !! makes them worthwhile (see @ref oft_native_kernels_base::native_ilu_sched_build
   !! "native_ilu_sched_build"). Disabling takes effect at the next application;
   !! enabling at the next symbolic setup (eg. `update(new_pattern=.TRUE.)`), where the
   !! schedules are fetched (only when more than one thread is available).
@@ -2620,7 +2620,7 @@ IF(self%update_graph.OR.(.NOT.lu_key_matches(self%sym_key,A_native)))THEN
           END DO
         END DO
       END IF
-      !---Level schedules, only where the threaded solve can be used
+      !---Level schedules, only where the threaded kernels can be used
       IF(self%threaded.AND.(omp_get_max_threads()>1).AND.(.NOT.omp_in_parallel()))THEN
         IF(ASSOCIATED(A_native%pattern))THEN
           self%native_struct%psched=>native_pattern_ilu_sched(A_native%pattern)
@@ -2808,8 +2808,7 @@ SELECT CASE(TRIM(self%package))
 END SELECT
 END SUBROUTINE ilusolver_solve
 !------------------------------------------------------------------------------
-!> Native ILU(0) factorization with the diagonal index of the solver, and the reordered
-!! factor copy when the threaded solve is used with the given schedules
+!> Native ILU(0) factorization with the diagonal index of the solver (and optional schedules)
 !!
 !! With `single_prec` the factors are computed in single precision from the matrix
 !! values divided by the solver's scale factor (set by the caller).
@@ -2819,28 +2818,28 @@ CLASS(oft_ilusolver), INTENT(inout) :: self
 CLASS(oft_native_matrix), INTENT(in) :: A_native !< Matrix to factor
 REAL(r8), CONTIGUOUS, INTENT(in) :: mat_vals(:) !< Values to factor [nnz]
 INTEGER(i4), INTENT(out) :: ierr !< Error flag from @ref oft_native_kernels::nk_ilu0_factor "nk_ilu0_factor"
-TYPE(native_ilu_sched), OPTIONAL, INTENT(in) :: sched !< Level schedules of the threaded solve (optional)
+TYPE(native_ilu_sched), OPTIONAL, INTENT(in) :: sched !< Level schedules (optional)
 LOGICAL :: use_sched
 IF(self%factor_single)THEN
   IF(ASSOCIATED(self%native_struct%pdloc))THEN
     CALL nk_ilu0_factor(A_native%nr,A_native%kr,A_native%lc,self%native_struct%pdloc,mat_vals, &
-      self%pivot_tol,self%diag_shift,self%native_struct%fac_r4,self%npivot_replaced,ierr,self%a_scale)
+      self%pivot_tol,self%diag_shift,self%native_struct%fac_r4,self%npivot_replaced,ierr,self%a_scale,sched)
   ELSE
     CALL nk_ilu0_factor(A_native%nr,A_native%kr,A_native%lc,self%native_struct%dloc,mat_vals, &
-      self%pivot_tol,self%diag_shift,self%native_struct%fac_r4,self%npivot_replaced,ierr,self%a_scale)
+      self%pivot_tol,self%diag_shift,self%native_struct%fac_r4,self%npivot_replaced,ierr,self%a_scale,sched)
   END IF
 ELSE
   IF(ASSOCIATED(self%native_struct%pdloc))THEN
     CALL nk_ilu0_factor(A_native%nr,A_native%kr,A_native%lc,self%native_struct%pdloc,mat_vals, &
-      self%pivot_tol,self%diag_shift,self%native_struct%fac,self%npivot_replaced,ierr)
+      self%pivot_tol,self%diag_shift,self%native_struct%fac,self%npivot_replaced,ierr,sched)
   ELSE
     CALL nk_ilu0_factor(A_native%nr,A_native%kr,A_native%lc,self%native_struct%dloc,mat_vals, &
-      self%pivot_tol,self%diag_shift,self%native_struct%fac,self%npivot_replaced,ierr)
+      self%pivot_tol,self%diag_shift,self%native_struct%fac,self%npivot_replaced,ierr,sched)
   END IF
 END IF
 !---Reordered copy of the factors, only while the threaded solve is used
 use_sched=.FALSE.
-IF(PRESENT(sched))use_sched=(ierr==0).AND.native_ilu_sched_active(sched,A_native%nr)
+IF(PRESENT(sched))use_sched=(ierr==0).AND.native_ilu_sched_active(sched,A_native%nr,.FALSE.)
 IF(.NOT.use_sched)THEN
   IF(ALLOCATED(self%native_struct%sfac))DEALLOCATE(self%native_struct%sfac)
   IF(ALLOCATED(self%native_struct%sfac_r4))DEALLOCATE(self%native_struct%sfac_r4)
@@ -2982,7 +2981,7 @@ end subroutine ilusolver_update
 !! Options: `package` (factorization package), `single_prec` (factor and solve in
 !! single precision, "native" only), `pivot_tol` (relative small-pivot threshold),
 !! `diag_shift` (relative diagonal shift) and `threaded` (use the level-scheduled
-!! threaded solve, default `T`); the last three are used by the "native" package only.
+!! threaded kernels, default `T`); the last three are used by the "native" package only.
 !------------------------------------------------------------------------------
 subroutine ilusolver_setup_xml(self,solver_node,level)
 CLASS(oft_ilusolver), INTENT(inout) :: self
