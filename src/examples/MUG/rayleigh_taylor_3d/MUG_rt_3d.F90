@@ -1,0 +1,487 @@
+!------------------------------------------------------------------------------
+! Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+!
+! SPDX-License-Identifier: LGPL-3.0-only
+!------------------------------------------------------------------------------
+!!MUG Example: 3D Rayleigh-Taylor instability with and without a magnetic field    {#doc_mug_rt_3d_ex}
+!!============================
+!!
+!![TOC]
+!!
+!! DOCS_PLACEHOLDER
+!!
+!!\section doc_mug_rt_3d_ex_code Code walk through
+!!
+!!\subsection doc_mug_rt_3d_ex_code_helper Helper module
+!!
+!! The helper module holds the case parameters, the functions that evaluate the equilibrium profiles
+!! and the seed, an interpolation object used to project them, and the probe that writes the mode
+!! history during post-processing. The vertical coordinate \f$ z \f$ is `pt(3)`.
+! START SOURCE
+MODULE rt_3d_helpers
+USE oft_base
+USE oft_io, ONLY: oft_bin_file
+USE oft_quadrature, ONLY: oft_quad_type
+USE oft_mesh_type, ONLY: cell_is_curved
+USE fem_utils, ONLY: fem_interp
+USE mhd_utils, ONLY: mu0, elec_charge, proton_mass
+USE oft_lag_operators, ONLY: oft_lag_rinterp, oft_lag_vrinterp
+USE xmhd, ONLY: oft_xmhd_probe, xmhd_sub_fields, xmhd_ML_lagrange
+IMPLICIT NONE
+CHARACTER(LEN=4) :: profile = 'tanh' ! Equilibrium profile: 'exp' (linear benchmark) or 'tanh' (transition layer)
+REAL(r8) :: n_0 = 1.d19 ! Density at z=0 [m^-3]
+REAL(r8) :: T_0 = 1.d2 ! Temperature at z=0 [eV]
+REAL(r8) :: L_n = 0.5d0 ! Density scale length [m] (> 0 is unstable, 'exp' only)
+REAL(r8) :: atwood = 0.5d0 ! Atwood number (n_top-n_bot)/(n_top+n_bot) ('tanh' only, > 0 is unstable)
+REAL(r8) :: delta = 0.1d0 ! Half-width of the transition layer [m] ('tanh' only)
+REAL(r8) :: sigma = 0.2d0 ! Width of the seed about z=0 [m] ('tanh' only)
+REAL(r8) :: g = 1.d8 ! Gravitational acceleration along -z [m/s^2]
+REAL(r8) :: B_0 = 0.d0 ! Field along x at z=0 [T]
+REAL(r8) :: by0 = 0.d0 ! Uniform field along y [T]
+REAL(r8) :: V1 = 1.d0 ! Seed amplitude [m/s]
+REAL(r8) :: L_x = 1.d0 ! Periodic length in x [m] (set from the mesh)
+REAL(r8) :: L_y = 1.d0 ! Periodic length in y [m] (set from the mesh)
+REAL(r8) :: L_z = 1.d0 ! Distance between the walls [m] (set from the mesh)
+! Interpolation object for the equilibrium and the seed
+TYPE, EXTENDS(fem_interp) :: rt_interp
+  CHARACTER(LEN=1) :: field = 'n' ! Field to evaluate: 'n', 'T', 'B' or 'V' (seed)
+  INTEGER(i4) :: icomp = 0 ! Component of 'V' to return as a scalar (0: full vector)
+CONTAINS
+  PROCEDURE :: interp => rt_interp_apply
+END TYPE rt_interp
+! Probe that writes the mode history (`rt_modes.hist`) during post-processing
+TYPE, EXTENDS(oft_xmhd_probe) :: rt_probe
+  INTEGER(i4) :: nx = 1 ! Mode number along x
+  INTEGER(i4) :: ny = 0 ! Mode number along y
+  INTEGER(i4) :: quad_order = 5 ! Quadrature order for the mode integrals
+  LOGICAL :: initialized = .FALSE. ! Has the history file been created?
+  TYPE(oft_bin_file) :: hist ! History file
+CONTAINS
+  PROCEDURE :: apply => rt_probe_apply
+END TYPE rt_probe
+CONTAINS
+! Equilibrium density n0(z)/n_0
+FUNCTION n_prof(z) RESULT(f)
+REAL(r8), INTENT(in) :: z
+REAL(r8) :: f
+IF(profile=='tanh')THEN
+  f = 1.d0 + atwood*TANH(z/delta)
+ELSE
+  f = EXP(z/L_n)
+END IF
+END FUNCTION n_prof
+! Equilibrium field B_x(z): B_0*exp(z/(2 L)) ('exp', constant Alfven speed) or B_0 ('tanh')
+FUNCTION bx_prof(z) RESULT(f)
+REAL(r8), INTENT(in) :: z
+REAL(r8) :: f
+IF(profile=='tanh')THEN
+  f = B_0
+ELSE
+  f = B_0*EXP(z/(2.d0*L_n))
+END IF
+END FUNCTION bx_prof
+! Equilibrium pressure [Pa] from total force balance, d(p + Bx^2/(2 mu0))/dz = -m_i n0 g
+FUNCTION p_eq(z) RESULT(p)
+REAL(r8), INTENT(in) :: z
+REAL(r8) :: p,x
+IF(profile=='tanh')THEN
+  ! int_0^z n0 dz' = n_0 (z + A delta ln cosh(z/delta)); the uniform field exerts no force
+  x = ABS(z/delta)
+  p = 2.d0*elec_charge*n_0*T_0 - proton_mass*n_0*g*(z + atwood*delta*(x + LOG(1.d0+EXP(-2.d0*x)) - LOG(2.d0)))
+ELSE
+  p = 2.d0*elec_charge*n_0*T_0 - (proton_mass*n_0*g*L_n + B_0**2/(2.d0*mu0))*(EXP(z/L_n)-1.d0)
+END IF
+END FUNCTION p_eq
+! Vertical structure f(z) of the seed and its derivative: the m=1 eigenmode e^{-z/2L} cos(pi z/L_z) ('exp'),
+! or cos(pi z/L_z) e^{-(z/sigma)^2}, localized on the layer ('tanh')
+SUBROUTINE seed_f(z, f, fp)
+REAL(r8), INTENT(in) :: z
+REAL(r8), INTENT(out) :: f, fp
+REAL(r8) :: e
+IF(profile=='tanh')THEN
+  e = EXP(-(z/sigma)**2)
+  f = COS(pi*z/L_z)*e
+  fp = -(pi/L_z)*SIN(pi*z/L_z)*e - 2.d0*z/sigma**2*f
+ELSE
+  e = EXP(-z/(2.d0*L_n))
+  f = e*COS(pi*z/L_z)
+  fp = -e*(COS(pi*z/L_z)/(2.d0*L_n) + (pi/L_z)*SIN(pi*z/L_z))
+END IF
+END SUBROUTINE seed_f
+! Evaluate the equilibrium (n [m^-3], T [eV], B [T]) or the seed velocity [m/s] at a point
+SUBROUTINE rt_interp_apply(self,cell,f,gop,val)
+CLASS(rt_interp), INTENT(inout) :: self ! Interpolation object
+INTEGER(i4), INTENT(in) :: cell ! Cell for interpolation
+REAL(r8), INTENT(in) :: f(:) ! Position in cell in logical coordinates
+REAL(r8), INTENT(in) :: gop(3,4) ! Logical gradient vectors at f
+REAL(r8), INTENT(out) :: val(:) ! Field value at the point
+REAL(r8) :: pt(3),fz,fpz,k,vel(3)
+pt = self%mesh%log2phys(cell,f)
+SELECT CASE(self%field)
+  CASE('n')
+    val(1) = n_0*n_prof(pt(3))
+  CASE('T')
+    ! p = 2 n e T (equal ion and electron temperatures)
+    val(1) = p_eq(pt(3))/(2.d0*elec_charge*n_0*n_prof(pt(3)))
+  CASE('B')
+    val(1:3) = [bx_prof(pt(3)), by0, 0.d0]
+  CASE('V')
+    ! vz = V1 f(z) cos(kx), vx = -(V1/k) f'(z) sin(kx): divergence free
+    k = 2.d0*pi/L_x
+    CALL seed_f(pt(3),fz,fpz)
+    vel = [-(V1/k)*fpz*SIN(k*pt(1)), 0.d0, V1*fz*COS(k*pt(1))]
+    IF(self%icomp>0)THEN
+      val(1) = vel(self%icomp)
+    ELSE
+      val(1:3) = vel
+    END IF
+  CASE DEFAULT
+    CALL oft_abort('Unknown field','rt_interp_apply',__FILE__)
+END SELECT
+END SUBROUTINE rt_interp_apply
+! Sample the mode diagnostics and append them to `rt_modes.hist`:
+! kinetic energy, the amplitude of the cos(kx x) cos(ky y) component of vz, max |vy| and the extrema of n
+SUBROUTINE rt_probe_apply(self,sub_fields,t)
+CLASS(rt_probe), INTENT(inout) :: self ! Probe object
+TYPE(xmhd_sub_fields), INTENT(inout) :: sub_fields ! Fields at this time
+REAL(r8), INTENT(in) :: t ! Time [s]
+INTEGER(i4) :: i,m
+LOGICAL :: curved
+REAL(r8) :: goptmp(3,4),vol,pt(3),vloc(3),nloc(1),cxy,kx,ky,sums(3),vy_max,n_min,n_max
+REAL(r8), POINTER, DIMENSION(:) :: vals
+TYPE(oft_quad_type) :: quad
+TYPE(oft_lag_vrinterp) :: vfield
+TYPE(oft_lag_rinterp) :: nfield
+IF(.NOT.self%initialized)THEN
+  IF(oft_env%head_proc)THEN
+    self%hist%filedesc = 'MUG 3D Rayleigh-Taylor example mode history'
+    CALL self%hist%setup('rt_modes.hist')
+    CALL self%hist%add_field('time', 'r8', desc="Simulation time [s]")
+    CALL self%hist%add_field('ke', 'r8', desc="Kinetic energy [J]")
+    CALL self%hist%add_field('vz_mode', 'r8', desc="Amplitude of the cos(kx x)cos(ky y) component of vz [m/s]")
+    CALL self%hist%add_field('vy_max', 'r8', desc="Maximum |vy| [m/s]")
+    CALL self%hist%add_field('n_min', 'r8', desc="Minimum nodal density [m^-3]")
+    CALL self%hist%add_field('n_max', 'r8', desc="Maximum nodal density [m^-3]")
+    CALL self%hist%write_header
+  END IF
+  self%initialized=.TRUE.
+END IF
+kx = 2.d0*pi*REAL(self%nx,8)/L_x
+ky = 2.d0*pi*REAL(self%ny,8)/L_y
+vfield%u=>sub_fields%V
+CALL vfield%setup(xmhd_ML_lagrange%current_level)
+nfield%u=>sub_fields%Ne
+CALL nfield%setup(xmhd_ML_lagrange%current_level)
+!---Mode projection and kinetic energy by quadrature
+CALL vfield%mesh%quad_rule(self%quad_order,quad)
+sums=0.d0
+!$omp parallel do private(m,curved,goptmp,vol,pt,vloc,nloc,cxy) reduction(+:sums)
+DO i=1,vfield%mesh%nc
+  curved=cell_is_curved(vfield%mesh,i)
+  DO m=1,quad%np
+    IF(curved.OR.(m==1))CALL vfield%mesh%jacobian(i,quad%pts(:,m),goptmp,vol)
+    pt=vfield%mesh%log2phys(i,quad%pts(:,m))
+    CALL vfield%interp(i,quad%pts(:,m),goptmp,vloc)
+    CALL nfield%interp(i,quad%pts(:,m),goptmp,nloc)
+    cxy=COS(kx*pt(1))*COS(ky*pt(2))
+    sums(1)=sums(1)+0.5d0*proton_mass*nloc(1)*SUM(vloc**2)*vol*quad%wts(m)
+    sums(2)=sums(2)+vloc(3)*cxy*vol*quad%wts(m)
+    sums(3)=sums(3)+cxy**2*vol*quad%wts(m)
+  END DO
+END DO
+sums=oft_mpi_sum(sums,3)
+CALL quad%delete
+CALL vfield%delete
+CALL nfield%delete
+!---Nodal extrema
+NULLIFY(vals)
+CALL sub_fields%V%get_local(vals,2)
+vy_max=oft_mpi_max(MAXVAL(ABS(vals)))
+DEALLOCATE(vals)
+CALL sub_fields%Ne%get_local(vals)
+n_min=-oft_mpi_max(-MINVAL(vals))
+n_max=oft_mpi_max(MAXVAL(vals))
+DEALLOCATE(vals)
+IF(oft_env%head_proc)THEN
+  CALL self%hist%open
+  CALL self%hist%write(data_r8=[t,sums(1),sums(2)/sums(3),vy_max,n_min,n_max])
+  CALL self%hist%close
+END IF
+END SUBROUTINE rt_probe_apply
+END MODULE rt_3d_helpers
+!!\subsection doc_mug_rt_3d_ex_code_driver Driver program
+!!
+!! The driver reads the case parameters, builds the FE spaces, projects the equilibrium and the seed,
+!! and runs a linear or nonlinear simulation (or, with `plot_run=T`, converts the restart files to
+!! XDMF/HDF5 plot files and writes the mode history).
+PROGRAM MUG_rt_3d
+USE oft_base
+!---Grid
+USE multigrid, ONLY: multigrid_mesh
+USE multigrid_build, ONLY: multigrid_construct
+!---Linear algebra
+USE oft_la_base, ONLY: oft_vector, oft_matrix
+USE oft_solver_base, ONLY: oft_solver
+USE oft_solver_utils, ONLY: create_cg_solver, create_diag_pre
+!---Lagrange FE space
+USE oft_lag_basis, ONLY: oft_lag_setup
+USE oft_lag_operators, ONLY: lag_setup_interp, oft_lag_getmop, oft_lag_project
+!---H1 FE space (Grad(H^1) subspace)
+USE oft_h1_basis, ONLY: oft_h1_setup
+USE oft_h1_operators, ONLY: h1_setup_interp
+!---Full H(Curl) FE space
+USE oft_hcurl_basis, ONLY: oft_hcurl_setup, oft_hcurl_grad_setup
+USE oft_hcurl_operators, ONLY: hcurl_setup_interp
+USE oft_hcurl_grad_operators, ONLY: hcurl_grad_setup_interp, hcurl_grad_getmop, &
+  oft_hcurl_grad_project, oft_hcurl_grad_gzerop
+!---Physics
+USE xmhd, ONLY: xmhd_run, xmhd_lin_run, xmhd_plot, xmhd_minlev, xmhd_sub_fields, g_accel, &
+  den_scale, den_floor, temp_floor, xmhd_ML_hcurl, xmhd_ML_H1, xmhd_ML_hcurl_grad, xmhd_ML_H1grad, &
+  xmhd_ML_lagrange, xmhd_ML_vlagrange
+USE rt_3d_helpers
+IMPLICIT NONE
+!!\subsubsection doc_mug_rt_3d_ex_code_vars Local variables and input options
+!!
+!! The physical parameters have the same names and meanings as in the 2D example (\ref doc_mug2d_rt_ex) and are
+!! read from the `rt_3d_options` group. The transport coefficients, boundary conditions, time step and solver
+!! settings are read by \ref xmhd::xmhd_run "xmhd_run" from the `xmhd_options` group. The domain size is
+!! taken from the mesh.
+INTEGER(i4) :: io_unit,ierr,i
+REAL(r8) :: nbad
+REAL(r8), POINTER :: vals(:)
+CLASS(oft_solver), POINTER :: minv => NULL()
+CLASS(oft_matrix), POINTER :: mop => NULL()
+CLASS(oft_vector), POINTER :: u,v
+TYPE(multigrid_mesh) :: mg_mesh
+TYPE(xmhd_sub_fields) :: ic_fields,pert_fields
+TYPE(oft_hcurl_grad_gzerop), TARGET :: hcurl_grad_gzerop
+TYPE(rt_interp), TARGET :: init_field
+TYPE(rt_probe) :: probe
+REAL(r8) :: zmin,zmax,k,K2,v_A,v_A_crit,B_crit,gamma_rt,c_s2,p_min
+INTEGER(i4) :: order = 2 ! FE order
+INTEGER(i4) :: minlev = -1 ! Lowest FE level for multigrid (-1: finest level only)
+LOGICAL :: linear = .FALSE. ! Run the linearized model?
+LOGICAL :: plot_run = .FALSE. ! Generate plot files from existing restart files instead of running
+LOGICAL :: pm = .FALSE. ! Print solver progress?
+REAL(r8) :: n_scale = -1.d0 ! Density normalization used by the solver [m^-3] (<0: n_0)
+NAMELIST/rt_3d_options/order,minlev,linear,plot_run,pm,profile,n_0,T_0,L_n,atwood,delta,sigma,g, &
+  B_0,by0,V1,n_scale
+!!\subsubsection doc_mug_rt_3d_ex_code_setup Mesh and FE setup
+!!
+!! The mesh must be periodic in \f$ x \f$ and \f$ y \f$ and centered on \f$ z = 0 \f$. The FE spaces are
+!! built as in \ref doc_mug_recon_ex.
+CALL oft_init
+OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
+READ(io_unit,rt_3d_options,IOSTAT=ierr)
+CLOSE(io_unit)
+IF(ierr/=0)CALL oft_abort('Error reading "rt_3d_options"','MUG_rt_3d',__FILE__)
+!---Ground the H(Curl) gauge on the top wall, away from the periodic boundaries
+CALL multigrid_construct(mg_mesh,[0.d0,0.d0,1.d0])
+L_x=oft_mpi_max(MAXVAL(mg_mesh%mesh%r(1,:)))+oft_mpi_max(-MINVAL(mg_mesh%mesh%r(1,:)))
+L_y=oft_mpi_max(MAXVAL(mg_mesh%mesh%r(2,:)))+oft_mpi_max(-MINVAL(mg_mesh%mesh%r(2,:)))
+zmin=-oft_mpi_max(-MINVAL(mg_mesh%mesh%r(3,:)))
+zmax=oft_mpi_max(MAXVAL(mg_mesh%mesh%r(3,:)))
+L_z=zmax-zmin
+IF(ABS(zmax+zmin)>1.d-6*L_z)CALL oft_abort('Mesh must be centered in z','MUG_rt_3d',__FILE__)
+IF(minlev<0)minlev=mg_mesh%mgmax+order-1
+!---Lagrange
+ALLOCATE(xmhd_ML_lagrange,xmhd_ML_vlagrange)
+CALL oft_lag_setup(mg_mesh,order,xmhd_ML_lagrange,ML_vlag_obj=xmhd_ML_vlagrange,minlev=minlev)
+CALL lag_setup_interp(xmhd_ML_lagrange)
+!---Grad(H^1) subspace
+ALLOCATE(xmhd_ML_H1)
+CALL oft_h1_setup(mg_mesh,order+1,xmhd_ML_H1,minlev=minlev)
+CALL h1_setup_interp(xmhd_ML_H1)
+!---H(Curl) subspace
+ALLOCATE(xmhd_ML_hcurl)
+CALL oft_hcurl_setup(mg_mesh,order,xmhd_ML_hcurl,minlev=minlev)
+CALL hcurl_setup_interp(xmhd_ML_hcurl)
+!---Full H(Curl) space
+ALLOCATE(xmhd_ML_hcurl_grad,xmhd_ML_H1grad)
+CALL oft_hcurl_grad_setup(xmhd_ML_hcurl,xmhd_ML_H1,xmhd_ML_hcurl_grad,xmhd_ML_H1grad,minlev=minlev)
+CALL hcurl_grad_setup_interp(xmhd_ML_hcurl_grad,xmhd_ML_H1)
+hcurl_grad_gzerop%ML_hcurl_grad_rep=>xmhd_ML_hcurl_grad
+!!\subsubsection doc_mug_rt_3d_ex_code_theory Theoretical growth rate
+!!
+!! As in 2D, the driver prints the incompressible growth rate (exact for the exponential profile, the
+!! sharp-interface estimate for the transition layer) and the related parameters, and stops if the pressure
+!! is not positive or if a nonlinear run is requested with the exponential profile.
+IF(profile/='exp'.AND.profile/='tanh')CALL oft_abort('Unknown profile','MUG_rt_3d',__FILE__)
+IF(profile=='exp'.AND.(.NOT.linear).AND.(.NOT.plot_run))CALL oft_abort( &
+  'Nonlinear runs require profile="tanh" (see the example docs)','MUG_rt_3d',__FILE__)
+k=2.d0*pi/L_x
+v_A=B_0/SQRT(mu0*proton_mass*n_0)
+IF(profile=='tanh')THEN
+  ! Sharp-interface estimate between walls: gamma^2 = A g k tanh(k L_z/2) - k^2 v_A^2
+  gamma_rt=atwood*g*k*TANH(k*L_z/2.d0)
+  v_A_crit=SQRT(ABS(gamma_rt))/k
+  gamma_rt=gamma_rt-(k*v_A)**2
+ELSE
+  K2=k**2+(pi/L_z)**2+1.d0/(4.d0*L_n**2)
+  v_A_crit=SQRT(ABS(g/L_n)/K2)
+  gamma_rt=k**2*((g/L_n)/K2-v_A**2)
+END IF
+B_crit=v_A_crit*SQRT(mu0*proton_mass*n_0)
+gamma_rt=SIGN(SQRT(ABS(gamma_rt)),gamma_rt)
+c_s2=(5.d0/3.d0)*2.d0*elec_charge*T_0/proton_mass
+p_min=MIN(p_eq(zmin),p_eq(zmax))
+IF(oft_env%head_proc)THEN
+  WRITE(*,*)
+  WRITE(*,'(2A)')'Rayleigh-Taylor case, profile = ',TRIM(profile)
+  WRITE(*,'(A,3ES12.4)')'  Lx, Ly, Lz [m]      = ',L_x,L_y,L_z
+  WRITE(*,'(A,ES12.4)') '  B_0 [T]             = ',B_0
+  WRITE(*,'(A,ES12.4)') '  B_c [T]             = ',B_crit
+  WRITE(*,'(A,ES12.4)') '  B_0/B_c             = ',B_0/B_crit
+  WRITE(*,'(A,ES12.4)') '  by0 [T]             = ',by0
+  WRITE(*,'(A,ES12.4)') '  v_A [m/s]           = ',v_A
+  WRITE(*,'(A,ES12.4)') '  v_A^2/c_s^2         = ',v_A**2/c_s2
+  WRITE(*,'(A,2ES12.4)')'  n at walls [m^-3]   = ',n_0*n_prof(zmin),n_0*n_prof(zmax)
+  WRITE(*,'(A,2ES12.4)')'  T at walls [eV]     = ',p_eq(zmin)/(2.d0*elec_charge*n_0*n_prof(zmin)), &
+    p_eq(zmax)/(2.d0*elec_charge*n_0*n_prof(zmax))
+  IF(profile=='tanh')THEN
+    WRITE(*,'(A,ES12.4)') '  g delta/c_s^2       = ',g*delta/c_s2
+    IF(gamma_rt>=0.d0)THEN
+      WRITE(*,'(A,ES12.4)')'  gamma (sharp interface) [1/s] = ',gamma_rt
+    ELSE
+      WRITE(*,'(A,ES12.4)')'  Stable (sharp interface), omega [1/s] = ',-gamma_rt
+    END IF
+  ELSE
+    WRITE(*,'(A,ES12.4)') '  g L/c_s^2           = ',g*L_n/c_s2
+    IF(gamma_rt>=0.d0)THEN
+      WRITE(*,'(A,ES12.4)')'  gamma (theory) [1/s] = ',gamma_rt
+    ELSE
+      WRITE(*,'(A,ES12.4)')'  Stable, omega (theory) [1/s] = ',-gamma_rt
+    END IF
+  END IF
+  WRITE(*,*)
+END IF
+IF(p_min<=0.d0)CALL oft_abort('Equilibrium pressure is not positive (increase T_0)','MUG_rt_3d',__FILE__)
+!!\subsubsection doc_mug_rt_3d_ex_code_plot Plotting
+!!
+!! With `plot_run=T` the restart files of a previous run are converted to plot files by
+!! \ref xmhd::xmhd_plot "xmhd_plot", which also calls the probe at each sample time to write `rt_modes.hist`.
+IF(plot_run)THEN
+  CALL xmhd_plot(probe)
+  CALL oft_finalize
+END IF
+!!\subsubsection doc_mug_rt_3d_ex_code_ic Initial conditions
+!!
+!! Each field is projected with a mass-matrix solve, converged to a relative residual of \f$ 10^{-14} \f$. The
+!! magnetic field, \f$ (B_x(z), b_{y0}, 0) \f$, is projected onto the full H(Curl) space. The seed has
+!! \f$ v_y = 0 \f$, and \f$ v_z \f$ is set to exactly zero on the boundary nodes, which (with periodic \f$ x \f$
+!! and \f$ y \f$) are the wall nodes only; the driver checks this by counting them.
+init_field%mesh=>mg_mesh%mesh
+!---Scalar Lagrange fields
+NULLIFY(mop,vals)
+CALL oft_lag_getmop(xmhd_ML_lagrange%current_level,mop,"none")
+CALL make_cg(minv,mop)
+CALL xmhd_ML_lagrange%vec_create(u)
+CALL xmhd_ML_lagrange%vec_create(v)
+CALL xmhd_ML_lagrange%vec_create(ic_fields%Ne)
+init_field%field='n'
+CALL project_lag(ic_fields%Ne)
+CALL xmhd_ML_lagrange%vec_create(ic_fields%Ti)
+init_field%field='T'
+CALL project_lag(ic_fields%Ti)
+!---Seed velocity, one component at a time (vy = 0)
+CALL xmhd_ML_vlagrange%vec_create(ic_fields%V)
+CALL ic_fields%V%set(0.d0)
+init_field%field='V'
+DO i=1,3,2
+  CALL project_lag(u,i)
+  CALL u%get_local(vals)
+  CALL ic_fields%V%restore_local(vals,i)
+END DO
+!---Zero vz on the walls
+CALL ic_fields%V%get_local(vals,3)
+DO i=1,xmhd_ML_lagrange%current_level%ne
+  IF(xmhd_ML_lagrange%current_level%global%gbe(i))vals(i)=0.d0
+END DO
+CALL ic_fields%V%restore_local(vals,3)
+DEALLOCATE(vals)
+!---Check that the global boundary is the walls only (periodic faces are not boundary faces)
+nbad=0.d0
+DO i=1,mg_mesh%mesh%np
+  IF(mg_mesh%mesh%global%gbp(i).AND.(ABS(ABS(mg_mesh%mesh%r(3,i))-L_z/2.d0)>1.d-8*L_z))nbad=nbad+1.d0
+END DO
+nbad=oft_mpi_sum(nbad)
+IF(nbad>0.d0)CALL oft_abort('Boundary points found away from the walls (mesh must be periodic in x and y)', &
+  'MUG_rt_3d',__FILE__)
+CALL cleanup_solver
+!---Magnetic field
+CALL hcurl_grad_getmop(xmhd_ML_hcurl_grad%current_level,mop,"none")
+CALL make_cg(minv,mop)
+CALL xmhd_ML_hcurl_grad%vec_create(u)
+CALL xmhd_ML_hcurl_grad%vec_create(v)
+CALL xmhd_ML_hcurl_grad%vec_create(ic_fields%B)
+init_field%field='B'
+CALL oft_hcurl_grad_project(xmhd_ML_hcurl_grad%current_level,init_field,v)
+CALL hcurl_grad_gzerop%apply(v)
+CALL ic_fields%B%set(0.d0)
+CALL minv%apply(ic_fields%B,v)
+CALL cleanup_solver
+!!\subsubsection doc_mug_rt_3d_ex_code_run Run simulation
+!!
+!! Gravity (\ref xmhd::g_accel "g_accel"), the density normalization and the floors (1% of the smallest
+!! equilibrium density and temperature, so they are inactive unless the solution goes far from the equilibrium)
+!! are set in the module, and the simulation is run. In linear runs the equilibrium is passed in `ic_fields` and
+!! the seed in `pert_fields`.
+g_accel=g
+den_scale=n_scale
+IF(den_scale<0.d0)den_scale=n_0
+den_floor=1.d-2*n_0*MIN(n_prof(zmin),n_prof(zmax))
+temp_floor=1.d-2*MIN(p_eq(zmin)/(2.d0*elec_charge*n_0*n_prof(zmin)),p_eq(zmax)/(2.d0*elec_charge*n_0*n_prof(zmax)))
+xmhd_minlev=minlev
+oft_env%pm=pm
+IF(linear)THEN
+  pert_fields%V=>ic_fields%V
+  NULLIFY(ic_fields%V)
+  CALL xmhd_ML_vlagrange%vec_create(ic_fields%V)
+  CALL ic_fields%V%set(0.d0)
+  CALL xmhd_ML_hcurl_grad%vec_create(pert_fields%B)
+  CALL pert_fields%B%set(0.d0)
+  CALL xmhd_ML_lagrange%vec_create(pert_fields%Ne)
+  CALL pert_fields%Ne%set(0.d0)
+  CALL xmhd_ML_lagrange%vec_create(pert_fields%Ti)
+  CALL pert_fields%Ti%set(0.d0)
+  CALL xmhd_lin_run(ic_fields,pert_fields)
+ELSE
+  CALL xmhd_run(ic_fields)
+END IF
+CALL oft_finalize
+CONTAINS
+! Create a CG solver converged to a relative residual of 1E-14 for mass matrix `mat`
+SUBROUTINE make_cg(solver,mat)
+CLASS(oft_solver), POINTER, INTENT(inout) :: solver ! Solver
+CLASS(oft_matrix), POINTER, INTENT(in) :: mat ! Mass matrix
+CALL create_cg_solver(solver)
+solver%A=>mat
+solver%its=-3
+solver%atol=0.d0
+solver%rtol=1.d-14
+CALL create_diag_pre(solver%pre)
+END SUBROUTINE make_cg
+! Project init_field onto the scalar Lagrange basis and store it in `uout` (component `icomp` of a vector seed)
+SUBROUTINE project_lag(uout,icomp)
+CLASS(oft_vector), INTENT(inout) :: uout ! Result
+INTEGER(i4), OPTIONAL, INTENT(in) :: icomp ! Component of the vector field to project
+init_field%icomp=0
+IF(PRESENT(icomp))init_field%icomp=icomp
+CALL oft_lag_project(xmhd_ML_lagrange%current_level,init_field,v)
+init_field%icomp=0
+CALL uout%set(0.d0)
+CALL minv%apply(uout,v)
+END SUBROUTINE project_lag
+! Delete the projection solver, mass matrix and work vectors
+SUBROUTINE cleanup_solver
+CALL u%delete
+CALL v%delete
+CALL mop%delete
+DEALLOCATE(u,v,mop)
+NULLIFY(mop)
+CALL minv%pre%delete
+DEALLOCATE(minv%pre)
+CALL minv%delete
+DEALLOCATE(minv)
+END SUBROUTINE cleanup_solver
+END PROGRAM MUG_rt_3d

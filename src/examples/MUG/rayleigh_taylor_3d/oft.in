@@ -1,0 +1,74 @@
+&runtime_options
+ ppn=1
+ debug=0
+/
+
+&mesh_options
+ meshname='rt'
+ cad_type=92
+ nlevels=1
+ nbase=1
+ grid_order=1
+/
+
+&cube_options
+ mesh_type=2                ! Hexahedral mesh
+ ni=32,1,64                 ! Cells in x (periodic), y (periodic, one cell) and z (between walls)
+ rscale=1.,0.03125,2.       ! Lx = 1 m, Ly = one cell width, Lz = 2 m
+ shift=-0.5,-0.015625,-1.   ! Center the domain on the origin
+ ref_per=T,T,F              ! Periodic in x and y
+/
+
+&rt_3d_options
+ order=2              ! FE order
+ linear=F             ! Nonlinear run (requires profile='tanh')
+ plot_run=F           ! Run the simulation (T: make plot files from restart files)
+ pm=F                 ! Do not print solver progress
+ profile='tanh'       ! Transition layer ('exp': exponential profile, linear benchmark only)
+ n_0=1.E19            ! Density at z=0 [m^-3]
+ T_0=100.             ! Temperature at z=0 [eV]
+ atwood=0.5           ! Atwood number (density ratio 3)
+ delta=0.1            ! Half-width of the transition layer [m]
+ sigma=0.2            ! Width of the seed about z=0 [m]
+ L_n=0.5              ! Density scale length [m] ('exp' only)
+ g=1.E8               ! Gravity along -z [m/s^2]
+ B_0=0.               ! Field along x [T]
+ by0=0.               ! Uniform field along y [T]
+ V1=1.                ! Seed amplitude [m/s]
+/
+
+&xmhd_options
+ mu_ion=1.            ! Proton mass
+ te_factor=1.         ! Te = Ti, so p = 2 n e T
+ xmhd_hall=F          ! Single-fluid MHD
+ xmhd_ohmic=F         ! No Ohmic heating (as in 2D)
+ xmhd_visc_heat=F     ! No viscous heating (as in 2D)
+ xmhd_upwind=F        ! No upwinding (as in 2D)
+ xmhd_diss_centered=T ! Crank-Nicolson for all terms
+ visc_type='kin'      ! Kinematic viscosity (as in 2D)
+ nu_visc=10.          ! Viscosity [m^2/s]
+ eta=1.               ! Resistivity [m^2/s]
+ d_dens=1.            ! Particle diffusivity [m^2/s]
+ kappa_par=1.,1.      ! Isotropic thermal diffusivity [m^2/s]
+ kappa_perp=1.,1.
+ bbc='bc'             ! Perfectly conducting walls
+ vbc='norm'           ! Free-slip walls
+ nbc='n'              ! Zero-flux walls for n
+ tbc='n'              ! Zero-flux walls for T
+ dt=2.E-6             ! Time step [s]
+ nsteps=450           ! Number of time steps
+ rst_freq=5           ! Restart file frequency
+ ittarget=60          ! Target linear iterations per step
+ xmhd_mfnk=T          ! Matrix-free Newton-Krylov
+ xmhd_prefreq=4       ! Preconditioner update frequency
+ lin_tol=1.E-10       ! Linear solver tolerance
+ nl_tol=1.E-8         ! Nonlinear solver tolerance
+ nclean=1000          ! Divergence cleaning frequency
+/
+
+&xmhd_plot_options
+ t0=0.
+ dt=1.E-5
+ rst_start=0
+ rst_end=1000
+/
