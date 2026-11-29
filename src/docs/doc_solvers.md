@@ -164,6 +164,34 @@ been tested with this preconditioner.
 The block-Jacobi option `loverlap` is not accepted for the native Schwarz preconditioner (use
 `overlap`). Values given as a list are taken per multigrid level.
 
+\subsection doc_solvers_basic_schur Physics-Based Block-Schur (MUG)
+
+For the 3-D mixed \f$ H(\text{curl}) + \nabla H^1 \f$ xMHD model (\ref xmhd), a physics-based
+Block-Schur preconditioner (\ref xmhd::oft_xmhd_schur_pre "oft_xmhd_schur_pre") separates the
+system into magnetic (\f$ B_c, B_g \f$, plus \f$ j_2 \f$ when hyper-resistivity is active),
+velocity (\f$ V_x, V_y, V_z \f$), and optional scalar (\f$ n, T \f$, plus \f$ T_e, n_2 \f$ when
+active) sub-blocks. The velocity block uses the SPD parabolized Schur complement
+\f$ S_V = J_{VV} + c (\theta \Delta t)^2 W(B_0, p_0) \f$ containing the Alfven and acoustic wave
+operators, allowing independent sub-block solvers or \f$ h+p \f$-multigrid on each physics block
+with either the native or PETSc linear algebra backend.
+
+**XML Spec:** `<pre type="block_schur">` (inside `<xmhd>`)
+
+| Group        | Description | Type | List |
+|--------------|-------------|------|------|
+| `schur_type` | Block factorization: `ldu` (default), `lower`, `upper`, or `diag` | str | No |
+| `sv_scale`   | Non-negative scaling factor \f$ c \f$ on the parabolized Alfven/acoustic term in \f$ S_V \f$ (default: `1.0`) | float | No |
+| `b_pre`      | Optional sub-block XML container (`<solver>` or `<pre>`, including `<pre type="mg">` or `<solver type="gmres\|cg"><pre type="mg">`) for \f$ J_{BB} \f$ | group | No |
+| `v_pre`      | Optional sub-block XML container for \f$ S_V \f$ | group | No |
+| `s_pre`      | Optional sub-block XML container for \f$ J_{SS} \f$ (used when density or temperature advance is active) | group | No |
+
+Each sub-block accepts any standard OFT solver/preconditioner (including `block_jacobi`,
+`add_schwarz` in graph or cell mode, `mg`, `lu`/`ilu`, and `<single_prec>T</single_prec>` for
+native FP32 direct/ILU sub-solvers). When `<pre type="mg">` is specified on a single-level mesh,
+it falls back to its `<smoother>` (or `<coarse>`) solver. If a sub-block element is omitted,
+default solvers are used (GMRES(2) + field-split block-Jacobi ILU for \f$ J_{BB} \f$ and
+\f$ J_{SS} \f$, and multigrid or GMRES(4) + block-Jacobi ILU for \f$ S_V \f$).
+
 \section doc_solvers_krylov Krylov Solvers
 
 \subsection doc_solvers_krylov_cg Conjugate Gradient

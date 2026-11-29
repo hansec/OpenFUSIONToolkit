@@ -220,12 +220,14 @@ def mug_command(exe, nlevels, order, minlev, petsc=False, xml=None):
     The tests do not need to exercise the default preconditioners, so native runs use a block-Jacobi/LU
     preconditioner: inside one GMRES iteration (`oft_in_xmhd.xml`) on a single level, or as the GMRES smoother of a
     multigrid preconditioner (`oft_in_xmhd_mg.xml`). The FE levels run from `minlev` to the mesh levels plus
-    `order-1`. PETSc runs keep the default preconditioners. `xml` replaces the XML file of native runs.
+    `order-1`. PETSc runs keep the default preconditioners unless an explicit `xml` file is provided.
     '''
+    if xml is not None:
+        if xml:
+            return "{0} oft.in {1}".format(exe, xml)
+        return exe
     if petsc:
         return exe
-    if xml is not None:
-        return "{0} oft.in {1}".format(exe, xml) if xml else exe
     if nlevels + order - 1 > minlev:
         return "{0} oft.in oft_in_xmhd_mg.xml".format(exe)
     return "{0} oft.in oft_in_xmhd.xml".format(exe)
@@ -276,7 +278,7 @@ def validate_sound(nerr_exp,terr_exp,verr_exp,steps_exp=11,linear=False,two_temp
 
 def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=False,mf=False,petsc=False,hex_mesh=False,
                  bdf2=True,vel_scale=None,temp_scale=None,lin_tol=None,nsteps=125,rst_ind=0,rst_freq=125,plot_t0='.9e-5',
-                 escale=None,eta='1.e-3',nu_visc='1.E-3',nclean=5000,maxextrap=2,xml=None):
+                 escale=None,eta='1.e-3',nu_visc='1.E-3',nclean=5000,maxextrap=2,xml=None,nparts=1,eta_hyper=None):
     '''Write the input for a traveling shear Alfven wave and run test_alfven (`representation` 'hcurl') or
     test_alfven_lag ('lagrange')
 
@@ -285,8 +287,9 @@ def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fa
     `temp_scale` set the optional scaling namelist options (`-1` for automatic balanced scaling); `lin_tol` overrides
     the default linear solver tolerance; `escale` enables energy rescaling in `xmhd_lin_run`; `eta`, `nu_visc`,
     `nclean`, `maxextrap`, and `xml` override the resistivity, viscosity, divergence-cleaning cadence, extrapolation
-    order, and XML solver configuration. Order 4 needs a tighter linear tolerance to reach the expected error,
-    otherwise MPI runs (with a different multigrid layout) do not reproduce the serial errors.
+    order, and XML solver configuration; `nparts` sets local partitions per process (`xmhd_nparts`); `eta_hyper`
+    enables hyper-resistivity. Order 4 needs a tighter linear tolerance to reach the expected error, otherwise MPI
+    runs (with a different multigrid layout) do not reproduce the serial errors.
     '''
     exe, rep_options, timeout = {'hcurl': ('./test_alfven', " bbc='bc'\n nu_visc={0}\n".format(nu_visc), 4000),
                                  'lagrange': ('./test_alfven_lag', " bbc='bc'\n nu_visc={0}\n k_db=1.\n".format(nu_visc), 2000)}[representation]
@@ -303,6 +306,11 @@ def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fa
         rep_options += " vel_scale={0}\n".format(vel_scale)
     if temp_scale is not None:
         rep_options += " temp_scale={0}\n".format(temp_scale)
+    if eta_hyper is not None:
+        rep_options += " eta_hyper={0}\n".format(eta_hyper)
+    nprocs = mpi_ranks(nbase, nlevels)
+    if nparts > 1:
+        rep_options += " xmhd_nparts={0}\n".format(','.join([str(nparts*nprocs)]*(nlevels+order-1)))
     # lin_tol is an absolute tolerance (solver%atol); automatic vel_scale reduces |dV/vel_scale| from ~1e-2 to
     # ~|dB| (~2e-6), so 1e-13 (1e-14 at order 4) corresponds to a ~5e-8 (~5e-9) relative residual
     if lin_tol is None:
@@ -322,7 +330,7 @@ def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fa
                                          mesh_type=(2 if hex_mesh else 1), test_options=test_options,
                                          rep_options=rep_options,
                                          plot_t0=plot_t0, rst_start=str(rst_ind), rst_end=str(rst_ind + nsteps)))
-    return run_OFT(mug_command(exe, nlevels, order, minlev, petsc, xml), mpi_ranks(nbase, nlevels), timeout)
+    return run_OFT(mug_command(exe, nlevels, order, minlev, petsc, xml), nprocs, timeout)
 
 
 def validate_alfven(berr_exp,verr_exp,steps_exp=11,linear=False):
