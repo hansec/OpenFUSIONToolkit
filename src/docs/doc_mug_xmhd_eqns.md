@@ -88,9 +88,33 @@ upwinding contribution, in which \f$ V^n \left( V \cdot \nabla V \right) \f$ is 
    is forced to `F` if the magnetic field is not advanced.
  - The pressure gradient is split into \f$ k (T_i + T_e) \nabla n \f$, which is included only if
    `xmhd_adv_den=T`, and \f$ n k \nabla (T_i + T_e) \f$, which is included only if `xmhd_adv_temp=T`.
+   With `xmhd_pres_group=T` (and both fields advanced) the group finite element form described in
+   \ref doc_mug_xmhd_eqns_pres is used instead.
  - \f$ g \f$ = `g_accel`, so gravity acts in the \f$ -\hat{z} \f$ direction for `g_accel>0`. Gravity is disabled
    by default (`g_accel=0`). This is a public module variable, not a namelist option.
  - The upwinding term (\f$ w_V \f$) is included only if `xmhd_upwind=T` and `xmhd_advec=T`.
+
+\subsection doc_mug_xmhd_eqns_pres Pressure discretization
+
+By default the pressure force is evaluated pointwise from the interpolated fields,
+\f$ k \left[ (T_i + T_e) \nabla n / n + \nabla (T_i + T_e) \right] / m_i \f$. With `xmhd_pres_group=T` it is evaluated
+from the interpolant of the nodal pressure,
+
+\f[ p_h = \sum_j k n_j \left( T_{i,j} + T_{e,j} \right) \phi_j, \qquad
+\frac{\nabla p_h}{m_i n_h} = \frac{k}{m_i n_h} \sum_j n_j \left( T_{i,j} + T_{e,j} \right) \nabla \phi_j \f]
+
+where \f$ T_{e,j} = f_{T_e} T_{i,j} \f$ in the single-temperature model. This is the group finite element form used by the
+2D implementation; its motivation and limitations are described in \ref doc_mug_xmhd_2d_eqns_pres. In short, with all
+Lagrange fields of the same order the pointwise form is unstable for any stratified state (non-uniform \f$ n \f$ and
+\f$ T \f$, even at uniform pressure and without gravity), through a spurious mode growing at a rate of order
+\f$ c_s / L_n \f$. The same mode is found in the 3D implementation, eg. in the Rayleigh-Taylor example
+(\ref doc_mug_rt_3d_ex), where the pointwise form drives the density negative within a few time steps. The group form
+removes it, so `xmhd_pres_group=T` should be used whenever the equilibrium density and temperature are both non-uniform.
+
+The Jacobian uses the exact derivatives of \f$ \nabla p_h / (m_i n_h) \f$ with respect to the nodal densities and
+temperatures. The nodal values are only available on the finest FE level, so coarser multigrid levels (which only
+precondition the solve) keep the pointwise form. The linearized model (\ref xmhd::xmhd_lin_run "xmhd_lin_run") also uses
+the group form when it is enabled.
 
 \subsection doc_mug_xmhd_eqns_visc Viscosity
 

@@ -45,6 +45,7 @@
  xmhd_visc_heat=F     ! No viscous heating (as in 2D)
  xmhd_upwind=F        ! No upwinding (as in 2D)
  xmhd_diss_centered=T ! Crank-Nicolson for all terms
+ xmhd_pres_group=T    ! Group FE pressure (required for stratified equilibria)
  visc_type='kin'      ! Kinematic viscosity (as in 2D)
  nu_visc=10.          ! Viscosity [m^2/s]
  eta=1.               ! Resistivity [m^2/s]
@@ -67,8 +68,8 @@
 /
 
 &xmhd_plot_options
- t0=0.
- dt=1.E-5
- rst_start=0
- rst_end=1000
+ t0=0.                ! First plot time [s]
+ dt=-1.               ! Plot every restart file
+ rst_start=0          ! First restart file
+ rst_end=100000       ! Last restart file
 /

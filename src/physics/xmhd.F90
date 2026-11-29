@@ -268,6 +268,7 @@ LOGICAL :: xmhd_monitor_div = .FALSE. !< Monitor div error?
 LOGICAL :: xmhd_two_temp = .FALSE. !< Run 2 Temperature model
 LOGICAL :: xmhd_therm_equil = .FALSE. !< Include cross-species thermalization
 LOGICAL :: xmhd_diss_centered = .FALSE. !< Time-center dissipation terms
+LOGICAL :: xmhd_pres_group = .FALSE. !< Use the group FE (nodal-product) pressure in the momentum equation
 LOGICAL :: xmhd_lin_bdf2 = .TRUE. !< Use BDF2 time integration for linear runs (otherwise backward Euler)
 LOGICAL :: xmhd_lin_euler_start = .FALSE. !< Start linear BDF2 runs with one backward Euler step
 LOGICAL :: xmhd_skip_update = .FALSE. !< Internal flag for skipping Jac update
@@ -404,6 +405,7 @@ CONTAINS
 !! | `xmhd_upwind=T`    | Use streamline upwinding for advection terms (see \ref doc_mug_xmhd_eqns_upwind). Ignored (always off) for linear runs | bool |
 !! | `xmhd_therm_equil=F` | Include thermal equilibration between electrons/ions | bool |
 !! | `xmhd_diss_centered=F` | Use time-centered dissipation terms for (V, Ti, Te) | bool |
+!! | `xmhd_pres_group=F` | Evaluate the pressure force from the nodal pressure interpolant \f$ p_h = \sum_j k n_j (T_{i,j} + T_{e,j}) \phi_j \f$ (group FE form, see \ref doc_mug_xmhd_eqns_pres). Recommended for stratified equilibria | bool |
 !! | `xmhd_lin_bdf2=T` | Linear runs only: use second-order BDF2 time integration (otherwise first-order backward Euler) | bool |
 !! | `xmhd_lin_euler_start=F` | Linear runs only: take one backward Euler step before BDF2, instead of using the initial condition for both BDF2 history levels (costs one extra preconditioner update) | bool |
 !! | `bbc="bc"`         | Magnetic field boundary condition ("bc", "ic") | str(2) |
@@ -465,7 +467,7 @@ namelist/xmhd_options/xmhd_jcb,xmhd_advec,xmhd_adv_den,xmhd_adv_temp,xmhd_hall,x
   eta_temp,nu_par,nu_visc,nu_perp,nu_gyro,d_dens,kappa_par,kappa_perp,nsteps,rst_freq,lin_tol,nl_tol,nu_xmhd, &
   xmhd_nparts,nclean,rst_ind,maxextrap,ittarget,nl_update,mu_ion,me_factor,te_factor,xmhd_prefreq, &
   xmhd_monitor_div,xmhd_mfnk,xmhd_diss_centered,eta_hyper,d2_dens,gmres_ninner,gmres_maxits, &
-  dt_max,xmhd_lin_bdf2,xmhd_lin_euler_start,vel_scale,temp_scale
+  dt_max,xmhd_lin_bdf2,xmhd_lin_euler_start,vel_scale,temp_scale,xmhd_pres_group
 DEBUG_STACK_PUSH
 !------------------------------------------------------------------------------
 ! Set defaults
@@ -813,6 +815,7 @@ IF(oft_env%head_proc)THEN
   WRITE(*,100)'Ohmic      = ',xmhd_ohmic
   WRITE(*,100)'Visc Heat  = ',xmhd_visc_heat
   WRITE(*,100)'Upwinding  = ',xmhd_upwind
+  WRITE(*,100)'Group pres = ',xmhd_pres_group
   WRITE(*,101)'B-BC       = ',bbc
   WRITE(*,101)'V-BC       = ',vbc
   IF(xmhd_adv_den)WRITE(*,101) 'N-BC       = ',nbc
@@ -1142,7 +1145,12 @@ end subroutine xmhd_run
 !! see \ref xmhd_run.
 !!
 !! @note This method assumes that [B0, V0, Ne0, Ti0, Te0] constitute an
-!! equilibrium.
+!! equilibrium. The force per unit mass is linearized as \f$ (\delta F) / (m_i n_0) \f$: the response
+!! to a density perturbation through the \f$ 1/n \f$ factors of the pressure and Lorentz forces,
+!! \f$ -\delta n \left( \nabla p_0 - J_0 \times B_0 / \mu_0 \right) / (m_i n_0^2) \f$, is not formed
+!! explicitly. For a static equilibrium this term is zero without gravity, and equal to the buoyancy force
+!! \f$ -g \, \delta n / n_0 \, \hat{z} \f$ with gravity (\ref xmhd::g_accel "g_accel"), which is added
+!! when `g_accel` is non-zero.
 !------------------------------------------------------------------------------
 subroutine xmhd_lin_run(equil_fields,pert_fields,escale)
 TYPE(xmhd_sub_fields), INTENT(inout) :: equil_fields !< Equilibrium fields
@@ -1422,6 +1430,7 @@ IF(oft_env%head_proc)THEN
   WRITE(*,100)'Hall       = ',xmhd_hall
   WRITE(*,100)'Ohmic      = ',xmhd_ohmic
   WRITE(*,100)'Visc Heat  = ',xmhd_visc_heat
+  WRITE(*,100)'Group pres = ',xmhd_pres_group
   WRITE(*,101)'B-BC       = ',bbc
   WRITE(*,101)'V-BC       = ',vbc
   IF(xmhd_adv_den)WRITE(*,101)'N-BC       = ',nbc
@@ -1724,8 +1733,9 @@ real(r8), allocatable :: hcurl_ropt(:,:),hcurl_copt(:,:)
 class(oft_vector), pointer :: tmp
 real(r8) :: goptmp(3,4),vol,b(1,1),eta_curr,u,c1,c2,c3,c4,divv,tgam_fac,fulltmp(40)
 real(r8) :: bhat(3),dvT(3,3),pt(3),diff_tmp,c_gyro,krok_delta
-real(r8) :: he,v0_mag,cgop(3,6),uten(3,3,3)
-logical :: curved
+real(r8) :: he,v0_mag,cgop(3,6),uten(3,3,3),dp_h(3)
+real(r8), allocatable :: n_nod(:),p_nod(:),tsum_nod(:)
+logical :: curved,use_group
 class(oft_matrix), pointer :: Jac
 type(oft_quad_type), pointer :: quad
 type(xmhd_loc_values) :: u0
@@ -1735,6 +1745,15 @@ IF(oft_debug_print(2))write(*,'(4X,A,I4)')'Building xMHD Jacobian: ',xmhd_level
 Jac=>oft_xmhd_ops%J
 quad=>xmhd_ML_hcurl%levels(xmhd_ML_hcurl%nlevels)%fe%quad !oft_hcurl%quad
 tgam_fac=temp_gamma - 1.d0
+!---The group FE pressure needs nodal values, which are only available on the finest FE level
+!   (coarser levels, used only for preconditioning, keep the pointwise form)
+use_group=xmhd_pres_group.AND.xmhd_adv_den.AND.xmhd_adv_temp
+SELECT TYPE(fullin)
+  TYPE IS(xmhd_interp)
+    IF(oft_lagrange%ne/=SIZE(fullin%lf_loc,DIM=1))use_group=.FALSE.
+  CLASS DEFAULT
+    use_group=.FALSE.
+END SELECT
 !------------------------------------------------------------------------------
 ! Reset matrices
 !------------------------------------------------------------------------------
@@ -1750,9 +1769,11 @@ END DO
 !$omp parallel private(det,j_lag,j_hgrad,j_hcurl,lag_rop,lag_gop,hgrad_rop,hcurl_rop, &
 !$omp hcurl_cop,curved,goptmp,vol,j,m,jr,jc,bhat,he,v0_mag,dvT,eta_curr,u,uvec,umat, &
 !$omp mtmp,mtmp_solid,chi_temp,bmag,c1,c2,c3,c4,divv,nu_tmp,ten1,cgop,fulltmp,lag_gopt,pt,diff_tmp, &
-!$omp hgrad_ropt,hcurl_ropt,hcurl_copt,uten,i,ii,iloc,u0,c_gyro,krok_delta,vi,vj,vl,vm,vk,vlc)
+!$omp hgrad_ropt,hcurl_ropt,hcurl_copt,uten,i,ii,iloc,u0,c_gyro,krok_delta,vi,vj,vl,vm,vk,vlc, &
+!$omp n_nod,p_nod,tsum_nod,dp_h)
 !---Thread local arrays
 allocate(j_lag(oft_lagrange%nce),j_hgrad(oft_hgrad%nce),j_hcurl(oft_hcurl%nce))
+IF(use_group)allocate(n_nod(oft_lagrange%nce),p_nod(oft_lagrange%nce),tsum_nod(oft_lagrange%nce))
 allocate(lag_rop(oft_lagrange%nce),lag_gop(3,oft_lagrange%nce))
 allocate(hgrad_rop(3,oft_hgrad%nce))
 allocate(hcurl_rop(3,oft_hcurl%nce),hcurl_cop(3,oft_hcurl%nce))
@@ -1792,6 +1813,13 @@ do ii=1,mesh%tloc_c(ip)%n
   call oft_lagrange%ncdofs(i,j_lag)
   call oft_hgrad%ncdofs(i,j_hgrad)
   call oft_hcurl%ncdofs(i,j_hcurl)
+  !---Nodal density, temperature sum and pressure for the group FE pressure force
+  IF(use_group)THEN
+    SELECT TYPE(fullin)
+      TYPE IS(xmhd_interp)
+        CALL xmhd_nodal_pressure(fullin,j_lag,p_nod,n_nod,tsum_nod)
+    END SELECT
+  END IF
   !---Zero local matrix
   CALL xmhd_rep%mat_zero_local(mtmp)
 !------------------------------------------------------------------------------
@@ -2258,9 +2286,27 @@ do ii=1,mesh%tloc_c(ip)%n
         c1 = 0.d0
         c2 = k_boltz*jac_dt*det/(u0%N*m_ion)
       END IF
+      IF(use_group)THEN
+        dp_h=0.d0
+        DO jc=1,oft_lagrange%nce
+          dp_h = dp_h + p_nod(jc)*lag_gop(:,jc)
+        END DO
+        c3 = jac_dt*det/(u0%N*m_ion)
+      END IF
+      !---Buoyancy in linear runs: for an equilibrium in force balance with gravity the 1/n parts of the
+      !   pressure and Lorentz forces (dropped above) add up to -g dn/n0 z_hat
+      c4 = 0.d0
+      IF(xmhd_linear)c4 = g_accel*jac_dt*det/u0%N
       do jc=1,oft_lagrange%nce
-        uvec = -lag_rop(jc)*u0%dN*c2 + lag_gop(:,jc)*c3
-        IF(xmhd_linear)uvec = lag_rop(jc)*(u0%dTi+u0%dTe)*c2 + lag_gop(:,jc)*c3
+        IF(use_group)THEN
+          !---Group FE pressure: d/dn_c [grad(p_h)/(m n)] (exact), or grad(dp_h)/(m n0) in linear runs
+          uvec = lag_gop(:,jc)*k_boltz*tsum_nod(jc)*c3
+          IF(.NOT.xmhd_linear)uvec = uvec - lag_rop(jc)*dp_h*c3/u0%N
+        ELSE
+          uvec = -lag_rop(jc)*u0%dN*c2 + lag_gop(:,jc)*c3
+          IF(xmhd_linear)uvec = lag_rop(jc)*(u0%dTi+u0%dTe)*c2 + lag_gop(:,jc)*c3
+        END IF
+        uvec(3) = uvec(3) + lag_rop(jc)*c4
         IF(xmhd_jcb)uvec = uvec + cross_product(u0%J,u0%B)*lag_rop(jc)*c1
         !$omp simd
         do jr=1,oft_lagrange%nce
@@ -2278,7 +2324,11 @@ do ii=1,mesh%tloc_c(ip)%n
       IF(.NOT.xmhd_two_temp)c2=c2*(1.d0+te_factor)
       c1 = c2/u0%N
       do jc=1,oft_lagrange%nce
-        uvec = lag_rop(jc)*u0%dN*c1 + lag_gop(:,jc)*c2
+        IF(use_group)THEN
+          uvec = lag_gop(:,jc)*n_nod(jc)*c1
+        ELSE
+          uvec = lag_rop(jc)*u0%dN*c1 + lag_gop(:,jc)*c2
+        END IF
         !$omp simd
         do jr=1,oft_lagrange%nce
           mtmp(3,7)%m(jr,jc) = mtmp(3,7)%m(jr,jc) + lag_rop(jr)*uvec(1)
@@ -2288,7 +2338,11 @@ do ii=1,mesh%tloc_c(ip)%n
       end do
       IF(xmhd_two_temp)THEN
         do jc=1,oft_lagrange%nce
-          uvec = lag_rop(jc)*u0%dN*c1 + lag_gop(:,jc)*c2
+          IF(use_group)THEN
+            uvec = lag_gop(:,jc)*n_nod(jc)*c1
+          ELSE
+            uvec = lag_rop(jc)*u0%dN*c1 + lag_gop(:,jc)*c2
+          END IF
           !$omp simd
           do jr=1,oft_lagrange%nce
             mtmp(3,te_ind)%m(jr,jc) = mtmp(3,te_ind)%m(jr,jc) + lag_rop(jr)*uvec(1)
@@ -2644,6 +2698,7 @@ do ii=1,mesh%tloc_c(ip)%n
 end do
 END DO
 !---Delete temporary matrices
+IF(use_group)deallocate(n_nod,p_nod,tsum_nod)
 deallocate(j_lag,j_hgrad,j_hcurl)
 deallocate(lag_rop,lag_gop,hgrad_rop)
 deallocate(hcurl_rop,hcurl_cop)
@@ -3253,7 +3308,9 @@ real(r8) :: f,diff,chi_temp(4),bmag,det
 real(r8) :: mloc(3,3),goptmp(3,4),vol,eta_curr,neg_vols(3),divv,diff_tmp
 real(r8) :: bhat(3),jp0q(3),np0q,vad(3),vad_mag,he,c1,cgop(3,6),nu_tmp(3),ten1(3,3)
 real(r8) :: diag_vals(7),pt(3),pt_r,floor_tmp(3),fulltmp(40),u,uvec(3),umat(3,3),ten2(3,3),ten3(3,3)
-real(r8), allocatable, dimension(:) :: bc_loc,bg_loc,jpin_loc,te_loc,j2_loc,n2_loc
+real(r8) :: dp_h(3)
+real(r8), allocatable, dimension(:) :: bc_loc,bg_loc,jpin_loc,te_loc,j2_loc,n2_loc,p_nod
+logical :: use_group
 real(r8), allocatable, dimension(:,:) :: vpin_loc,lag_loc
 real(r8), target, allocatable, dimension(:) :: lag_rop
 real(r8), target, allocatable, dimension(:,:) :: lag_gop,hgrad_rop,hcurl_rop,hcurl_cop
@@ -3268,6 +3325,7 @@ type(xmhd_loc_values) :: u0
 DEBUG_STACK_PUSH
 IF(oft_debug_print(1))write(*,'(2X,A)')'Apply xMHD non-linear function'
 quad=>oft_hcurl%quad
+use_group=xmhd_pres_group.AND.xmhd_adv_den.AND.xmhd_adv_temp
 neg_vols=0.d0
 !------------------------------------------------------------------------------
 ! Get local field values from source
@@ -3320,9 +3378,10 @@ IF(xmhd_taxis==2)ptind(2)=3
 !$omp parallel private(det,j_lag,j_hgrad,j_hcurl,lag_rop,lag_gop,hgrad_rop,hcurl_rop, &
 !$omp hcurl_cop,curved,goptmp,vol,j,m,jr,bhat,jp0q,vad,vad_mag,he,c1,cgop,divv,diff_tmp, &
 !$omp np0q,eta_curr,u,bc_loc,bg_loc,lag_loc,pt_r,vpin_loc,jpin_loc,chi_temp,te_loc, &
-!$omp j2_loc,n2_loc,bmag,uvec,umat,pt,nu_tmp,ten1,ten2,ten3,i,ii,floor_tmp,u0,fulltmp) &
+!$omp j2_loc,n2_loc,bmag,uvec,umat,pt,nu_tmp,ten1,ten2,ten3,i,ii,floor_tmp,u0,fulltmp,p_nod,dp_h) &
 !$omp reduction(+:neg_vols) reduction(+:diag_vals)
 allocate(j_lag(oft_lagrange%nce),j_hgrad(oft_hgrad%nce),j_hcurl(oft_hcurl%nce))
+IF(use_group)allocate(p_nod(oft_lagrange%nce))
 allocate(lag_rop(oft_lagrange%nce),lag_gop(3,oft_lagrange%nce))
 allocate(hgrad_rop(3,oft_hgrad%nce))
 allocate(hcurl_rop(3,oft_hcurl%nce),hcurl_cop(3,oft_hcurl%nce))
@@ -3355,6 +3414,8 @@ do ii=1,mesh%tloc_c(ip)%n
   IF(xmhd_two_temp)te_loc=0.d0
   IF(j2_ind>0)j2_loc=0.d0
   IF(n2_ind>0)n2_loc=0.d0
+  !---Nodal pressure for the group FE pressure force
+  IF(use_group)CALL xmhd_nodal_pressure(full_interp,j_lag,p_nod)
   !---Lagrange elements
   IF(back_step)THEN
     do jr=1,oft_lagrange%nce
@@ -3546,8 +3607,17 @@ do ii=1,mesh%tloc_c(ip)%n
     !---Advection
     IF(xmhd_advec)uvec = uvec + MATMUL(u0%V,u0%dV)
     !---Pressure
-    IF(xmhd_adv_den)uvec = uvec + u0%dN*(u0%Ti+u0%Te)*k_boltz/(u0%N*m_ion)
-    IF(xmhd_adv_temp)uvec = uvec + (u0%dTi+u0%dTe)*k_boltz/m_ion
+    IF(use_group)THEN
+      !---Gradient of the nodal pressure interpolant (group FE form)
+      dp_h=0.d0
+      DO jr=1,oft_lagrange%nce
+        dp_h = dp_h + p_nod(jr)*lag_gop(:,jr)
+      END DO
+      uvec = uvec + dp_h/(u0%N*m_ion)
+    ELSE
+      IF(xmhd_adv_den)uvec = uvec + u0%dN*(u0%Ti+u0%Te)*k_boltz/(u0%N*m_ion)
+      IF(xmhd_adv_temp)uvec = uvec + (u0%dTi+u0%dTe)*k_boltz/m_ion
+    END IF
     !---Viscosity
     IF((self%dt>0.d0).OR.xmhd_diss_centered)THEN
       SELECT CASE(visc_itype)
@@ -3802,6 +3872,7 @@ do ii=1,mesh%tloc_c(ip)%n
 end do
 end do
 !---Delete temporary matrices
+IF(use_group)deallocate(p_nod)
 deallocate(j_lag,j_hgrad,j_hcurl)
 deallocate(lag_rop,lag_gop,hgrad_rop)
 deallocate(hcurl_rop,hcurl_cop)
@@ -4599,6 +4670,30 @@ IF(j2_ind>0)THEN
 END IF
 DEBUG_STACK_POP
 end subroutine xmhd_interp_apply
+!------------------------------------------------------------------------------
+!> Nodal pressure \f$ k n_j (T_{i,j} + T_{e,j}) \f$ [Pa] of one cell, for the group FE pressure force
+!! (see \ref doc_mug_xmhd_eqns_pres)
+!------------------------------------------------------------------------------
+subroutine xmhd_nodal_pressure(interp_obj,j_lag,p_nod,n_nod,tsum_nod)
+class(xmhd_interp), intent(in) :: interp_obj !< Interpolation object holding the local field values
+integer(i4), intent(in) :: j_lag(:) !< Lagrange DOFs of the cell
+real(r8), intent(out) :: p_nod(:) !< Nodal pressure [Pa]
+real(r8), optional, intent(out) :: n_nod(:) !< Nodal density [m^-3]
+real(r8), optional, intent(out) :: tsum_nod(:) !< Nodal sum of the ion and electron temperatures [eV]
+integer(i4) :: jr
+real(r8) :: n_tmp,t_tmp
+do jr=1,SIZE(j_lag)
+  n_tmp=interp_obj%lf_loc(j_lag(jr),4)*den_scale
+  IF(xmhd_two_temp)THEN
+    t_tmp=(interp_obj%lf_loc(j_lag(jr),5)+interp_obj%Te_loc(j_lag(jr)))*temp_scale
+  ELSE
+    t_tmp=(1.d0+te_factor)*interp_obj%lf_loc(j_lag(jr),5)*temp_scale
+  END IF
+  p_nod(jr)=k_boltz*n_tmp*t_tmp
+  IF(PRESENT(n_nod))n_nod(jr)=n_tmp
+  IF(PRESENT(tsum_nod))tsum_nod(jr)=t_tmp
+end do
+end subroutine xmhd_nodal_pressure
 !------------------------------------------------------------------------------
 !> Unpack interpolation fields into xMHD field structure
 !------------------------------------------------------------------------------
