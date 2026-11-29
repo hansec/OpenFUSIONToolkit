@@ -2733,6 +2733,11 @@ do ii=1,mesh%tloc_c(ip)%n
     IF(xmhd_use_schur.AND.(.NOT.reg_solid(mesh%reg(i))))THEN
       IF(xmhd_jcb.AND.xmhd_adv_b.AND.(u0%N>0.d0))THEN
         c_sv = xmhd_schur_sv_scale*(jac_dt**2)*det/(u0%N*m_ion*mu0)
+        IF(mesh%cell_np==8)THEN
+          c_sv = c_sv/(1.d0 + (pi**2)*eta_curr*jac_dt*SUM(goptmp(:,1:3)**2))
+        ELSE
+          c_sv = c_sv/(1.d0 + (pi**2)*eta_curr*jac_dt*SUM(goptmp(:,1:4)**2))
+        END IF
         b2_sv = DOT_PRODUCT(u0%B, u0%B)
         DO jc=1,oft_lagrange%nce
           bg_c = DOT_PRODUCT(u0%B, lag_gop(:,jc))
@@ -6280,10 +6285,10 @@ IF(ierr==0)THEN
   CALL setup_subblock_solver(this%B_solver,sub_group,ml_JBB,levels,nlevels,xmhd_ml_b_vs)
 ELSE
   CALL create_gmres_solver(this%B_solver)
-  this%B_solver%its=2
+  this%B_solver%its=4
   SELECT TYPE(s=>this%B_solver)
     TYPE IS(oft_native_gmres_solver)
-      s%nrits=2
+      s%nrits=4
   END SELECT
   CALL create_bjacobi_pre(this%B_solver%pre,-1)
   IF(ASSOCIATED(this%B_solver%pre%pre))THEN

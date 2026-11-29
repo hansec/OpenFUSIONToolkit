@@ -189,8 +189,9 @@ Each sub-block accepts any standard OFT solver/preconditioner (including `block_
 `add_schwarz` in graph or cell mode, `mg`, `lu`/`ilu`, and `<single_prec>T</single_prec>` for
 native FP32 direct/ILU sub-solvers). When `<pre type="mg">` is specified on a single-level mesh,
 it falls back to its `<smoother>` (or `<coarse>`) solver. If a sub-block element is omitted,
-default solvers are used (GMRES(2) + field-split block-Jacobi ILU for \f$ J_{BB} \f$ and
-\f$ J_{SS} \f$, and multigrid or GMRES(4) + block-Jacobi ILU for \f$ S_V \f$).
+default solvers are used (GMRES(4) + field-split block-Jacobi ILU for \f$ J_{BB} \f$,
+GMRES(2) + field-split block-Jacobi ILU for \f$ J_{SS} \f$, and multigrid or GMRES(4) +
+block-Jacobi ILU for \f$ S_V \f$).
 
 \section doc_solvers_krylov Krylov Solvers
 
