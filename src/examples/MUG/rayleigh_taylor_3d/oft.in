@@ -71,5 +71,5 @@
  t0=0.                ! First plot time [s]
  dt=-1.               ! Plot every restart file
  rst_start=0          ! First restart file
- rst_end=100000       ! Last restart file
+ rst_end=450          ! Last restart file (nsteps)
 /

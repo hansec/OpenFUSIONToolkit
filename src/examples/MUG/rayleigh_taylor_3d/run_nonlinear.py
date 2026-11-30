@@ -14,7 +14,7 @@
 # options come from oft.in.
 #
 # Usage (from the directory containing MUG_rt_3d, oft.in and oft_in.xml):
-#   python run_nonlinear.py [--B_0 0. 2.E-4] [--nsteps_lin 400] [--plot] [--skip_run]
+#   python run_nonlinear.py [--B_0 0. 2.E-4] [--nsteps_lin 400] [--nsteps_nl 300] [--plot] [--skip_run]
 import argparse
 import os
 import shutil
@@ -41,6 +41,8 @@ def run(exe, text, run_dir, nprocs):
     cmd = run_command(exe, xml_file, nprocs)
     if os.path.isfile(os.path.join(run_dir, 'rt_modes.hist')):
         os.remove(os.path.join(run_dir, 'rt_modes.hist'))
+    # The plot run reads the restart files up to rst_end, which must be the last one written
+    text = set_option(text, 'rst_end', str(int(read_option(text, 'nsteps')[0])))
     for plot in ('F', 'T'):
         with open(os.path.join(run_dir, 'oft.in'), 'w') as fid:
             fid.write(set_option(text, 'plot_run', plot))
@@ -63,6 +65,8 @@ def main():
     parser = argparse.ArgumentParser(description='Linear vs nonlinear Rayleigh-Taylor growth (tanh layer)')
     parser.add_argument('--B_0', type=float, nargs='+', default=[0.0, 2.E-4], help='In-plane fields [T]')
     parser.add_argument('--nsteps_lin', type=int, default=400, help='Time steps for the linear runs')
+    parser.add_argument('--nsteps_nl', type=int, default=None,
+                        help='Time steps for the nonlinear runs (default: nsteps in oft.in)')
     parser.add_argument('--a_max', type=float, default=100.0,
                         help='Mode amplitude [m/s] that sets the fit window (0.03-0.3 a_max) in both runs')
     parser.add_argument('--np', type=int, default=1, help='Number of MPI processes per run')
@@ -90,6 +94,8 @@ def main():
             case = set_option(text, 'linear', 'T' if linear else 'F')
             if linear:
                 case = set_option(case, 'nsteps', str(options.nsteps_lin))
+            elif options.nsteps_nl is not None:
+                case = set_option(case, 'nsteps', str(options.nsteps_nl))
             if not options.skip_run:
                 run(exe, case, run_dir, options.np)
             curves[linear] = mode_amplitude(run_dir)

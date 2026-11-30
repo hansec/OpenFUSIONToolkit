@@ -34,11 +34,7 @@ def load_run(run_dir):
     files = plot_files(run_dir)
     if len(files) == 0:
         raise FileNotFoundError('No plot files in {0} (run with plot_run=T first)'.format(run_dir))
-    meshes = []
-    for filename in files:
-        group = XDMF_plot_file(filename)['mug']
-        meshes.append(group['mesh'] if 'mesh' in group.keys() else group[list(group.keys())[0]])
-    return meshes
+    return [XDMF_plot_file(filename)['mug']['vmesh'] for filename in files]
 
 
 def field_at(meshes, name, istep):

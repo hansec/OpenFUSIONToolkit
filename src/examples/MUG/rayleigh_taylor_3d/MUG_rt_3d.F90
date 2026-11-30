@@ -8,7 +8,77 @@
 !!
 !![TOC]
 !!
-!! DOCS_PLACEHOLDER
+!! This example uses the \ref xmhd "3D extended MHD" module (H(Curl) magnetic field, Lagrange fluid fields) to
+!! simulate the Rayleigh-Taylor (RT) instability of a plasma supported against gravity, with and without a
+!! magnetic field along the interchange direction. It is the 3D counterpart of the 2D example
+!! (\ref doc_mug2d_rt_ex), with the same equilibria, seed, parameters and diagnostics. The domain is periodic in
+!! both horizontal directions, and the input files provided here run the quasi-2D case: a slab one cell thick in
+!! \f$ y \f$, which reproduces the 2D results. The same driver runs fully 3D cases on thicker boxes.
+!!
+!! Two equilibria are available, as in 2D:
+!!  - An exponential profile (`profile='exp'`), whose growth rate is known exactly
+!!    ([S. Chandrasekhar, Hydrodynamic and Hydromagnetic Stability (1961)](https://store.doverpublications.com/products/9780486640716),
+!!    sections 92 and 97), used for the linear scan in field strength (\ref doc_mug_rt_3d_ex_scan).
+!!  - A transition layer (`profile='tanh'`) between two uniform plasmas, used for the linear/nonlinear comparison
+!!    and the nonlinear runs (\ref doc_mug_rt_3d_ex_nl).
+!!
+!! \note This example needs the group finite element pressure (`xmhd_pres_group=T`, \ref doc_mug_xmhd_eqns_pres).
+!! With the default pointwise pressure, both stratified equilibria are unstable to a spurious mode that drives the
+!! density negative within a few microseconds, even without gravity (see \ref doc_mug_rt_3d_ex_disc).
+!!
+!!\section doc_mug_rt_3d_ex_setup Problem setup
+!!
+!! The coordinates are \f$ x \f$ (periodic, along the in-plane field), \f$ y \f$ (periodic; the ignorable direction of the
+!! 2D example) and \f$ z \f$ (vertical, between the walls), with gravity along \f$ -\hat{z} \f$
+!! (\ref xmhd::g_accel "g_accel" \f$ = g > 0 \f$). The box is \f$ [-L_x/2, L_x/2] \times [-L_y/2, L_y/2] \times [-L_z/2, L_z/2] \f$,
+!! built with the cube mesh generator (`cad_type=92`) from hexahedra, periodic in \f$ x \f$ and \f$ y \f$ (`ref_per=T,T,F`).
+!! The pressure is \f$ p = 2 n e T \f$ (`te_factor=1`, so \f$ T_e = T_i = T \f$), and follows from total force balance,
+!! \f$ \frac{d}{dz} \left( p + B_x^2 / 2 \mu_0 \right) = -m_i n_0 g \f$, with \f$ p_0 = 2 e n_0 T_0 \f$ at \f$ z = 0 \f$. The
+!! driver stops if \f$ p \le 0 \f$ anywhere in the domain.
+!!
+!! The equilibria are those of the 2D example:
+!! \f[ n_0(z) = n_0 e^{z/L}, \quad B_x(z) = B_0 e^{z/2L} \quad \text{(exp)}, \qquad
+!!     n_0(z) = n_0 \left[ 1 + A \tanh(z/\delta) \right], \quad B_x = B_0 \quad \text{(tanh)} \f]
+!! with a uniform field \f$ B_y = b_{y0} \f$ that can be added to either, and the theoretical growth rates (exact
+!! for the exponential profile, a sharp-interface upper bound for the layer) are given in \ref doc_mug2d_rt_ex_exp and
+!! \ref doc_mug2d_rt_ex_tanh. The seed is the divergence-free velocity
+!! \f[ v_z = V_1 f(z) \cos(k x), \qquad v_x = -\frac{V_1}{k} f'(z) \sin(k x), \qquad v_y = 0, \qquad k = 2 \pi / L_x \f]
+!! with \f$ f(z) \f$ the \f$ m = 1 \f$ eigenmode (exp) or a Gaussian-weighted \f$ \cos(\pi z / L_z) \f$ on the layer (tanh).
+!!
+!!\subsection doc_mug_rt_3d_ex_map Mapping from the 2D example
+!!
+!! The case parameters (`profile`, `n_0`, `T_0`, `L_n`, `atwood`, `delta`, `sigma`, `g`, `B_0`, `by0`, `V1`) keep their 2D
+!! names and meanings in the `rt_3d_options` group. The transport, boundary conditions, time step and solver settings
+!! are read from the `xmhd_options` group of \ref xmhd::xmhd_run "xmhd_run":
+!!
+!! | 2D (`rt_2d_options`) | 3D (`xmhd_options`) | Notes |
+!! |------|------|------|
+!! | `nu` | `nu_visc`, `visc_type='kin'` | 2D: dynamic viscosity \f$ m_i n \nu \f$; 3D: \f$ m_i n_0 \nu \f$ (\f$ n_0 \f$ = `den_scale`) |
+!! | `eta` | `eta` | Same (diffusivity units) |
+!! | `D_diff` | `d_dens` | Same |
+!! | `chi` | `kappa_par=kappa_perp` | 2D: conductive flux \f$ n k \chi \nabla T \f$; 3D: \f$ n_0 k \kappa \nabla T \f$ |
+!! | `gamma` | (fixed at 5/3) | |
+!! | no heating | `xmhd_ohmic=F`, `xmhd_visc_heat=F` | |
+!! | no upwinding | `xmhd_upwind=F` | |
+!! | `timestep_cn=T` | `xmhd_diss_centered=T` | Crank-Nicolson for all terms (linear runs: BDF2 in both) |
+!! | `use_mfnk`, `pre_freq`, `ittarget` | `xmhd_mfnk`, `xmhd_prefreq`, `ittarget` | |
+!! | group FE pressure (always) | `xmhd_pres_group=T` | Required, see \ref doc_mug_xmhd_eqns_pres |
+!! | free-slip walls, natural \f$ n \f$, \f$ T \f$ | `vbc='norm'`, `nbc='n'`, `tbc='n'` | |
+!! | conducting walls (\f$ \psi \f$, \f$ B_y \f$ fixed) | `bbc='bc'` | |
+!! | single temperature, \f$ p = 2 n e T \f$ | `mu_ion=1`, `te_factor=1`, `xmhd_hall=F` | |
+!!
+!! The viscosity and conduction weightings differ only by \f$ n/n_0 \f$, which is within a factor of 3 of 1 for both
+!! profiles, and they are small corrections for the parameters used here. The 3D model has no separate
+!! `den_scale` input: it is set to `n_0` by default (`n_scale` overrides it).
+!!
+!!\subsection doc_mug_rt_3d_ex_linear Linear runs
+!!
+!! The linearized model (\ref xmhd::xmhd_lin_run "xmhd_lin_run", `linear=T`) divides the linearized force by
+!! \f$ m_i n_0 \f$. The response to a density perturbation through the \f$ 1/n \f$ factors of the pressure and Lorentz
+!! forces, \f$ -\delta n (\nabla p_0 - J_0 \times B_0 / \mu_0) / (m_i n_0^2) \f$, is replaced by its value for an equilibrium in
+!! force balance, the buoyancy force \f$ -g \, \delta n / n_0 \, \hat{z} \f$, so linear runs are valid for both profiles,
+!! with or without a field. The 2D linearized model uses the exact Jacobian instead; the two agree for an exact
+!! equilibrium.
 !!
 !!\section doc_mug_rt_3d_ex_code Code walk through
 !!
