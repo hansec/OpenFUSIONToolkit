@@ -555,3 +555,92 @@ CALL minv%delete
 DEALLOCATE(minv)
 END SUBROUTINE cleanup_solver
 END PROGRAM MUG_rt_3d
+!!\section doc_mug_rt_3d_ex_input Input files
+!!
+!! The default input file runs the nonlinear transition-layer case without a field on a \f$ 32 \times 1 \times 64 \f$ hexahedral
+!! mesh at second order (the slab is one cell, \f$ L_y = L_x / 32 \f$, thick), with an adaptive time step, up to the time the
+!! bubble has rolled up into a mushroom shape. `run_nonlinear.py` uses the same file for the linear/nonlinear comparison,
+!! and `run_scan.py` sets up the exponential profile for the linear scan (\ref doc_mug_rt_3d_ex_scan).
+!!
+! OFT_DOC_INCLUDE: oft.in
+!!
+!! The preconditioner is set in `oft_in.xml`, as in 2D: one GMRES iteration preconditioned by an LU factorization of the
+!! local Jacobian (block Jacobi, one block per process).
+!!
+! OFT_DOC_INCLUDE: oft_in.xml
+!!
+!! To plot a run, set `plot_run=T` in `oft.in` (with `rst_end` equal to `nsteps`) and run the executable again in the same
+!! directory. This writes XDMF/HDF5 files (`oft_xdmf.*.h5`) for VisIt or ParaView, which `plot_rt_3d.py` also reads to
+!! draw the density on a \f$ y = \f$ const plane, eg.
+!! \verbatim
+!! python plot_rt_3d.py --runs . --times 6.E-4 7.E-4 7.4E-4 7.6E-4
+!! \endverbatim
+!!
+!!\section doc_mug_rt_3d_ex_results Results
+!!
+!!\subsection doc_mug_rt_3d_ex_scan Linear growth rate scan (exponential profile)
+!!
+!! `run_scan.py` runs the linearized model with the settings of the 2D scan (\ref doc_mug2d_rt_ex_scan): an
+!! \f$ 8 \times 1 \times 8 \f$ mesh at third order, \f$ \Delta t = 2 \times 10^{-6} \f$ s, \f$ \nu = 1 \f$ m\f$^2\f$/s,
+!! \f$ \eta = 0.1 \f$ m\f$^2\f$/s, \f$ D = \chi = 0 \f$, \f$ V_1 = 1 \f$ m/s, to \f$ \gamma t = 6 \f$, with the same two fits:
+!!
+!! | \f$ B_0 / B_c \f$ | \f$ b_{y0} \f$ [T] | \f$ \gamma \f$ theory [s\f$^{-1}\f$] | 3D, \f$ \cosh^2 \f$ fit | 2D, \f$ \cosh^2 \f$ fit | 3D, \f$ \gamma t > 3 \f$ | 2D, \f$ \gamma t > 3 \f$ |
+!! |------|------|------------|------------|------------|------------|------------|
+!! | 0    | 0    | 1.2523e4   | 1.2495e4   | 1.2508e4   | 1.2503e4   | 1.2502e4   |
+!! | 0.25 | 0    | 1.2125e4   | 1.2098e4   | 1.2111e4   | 1.2106e4   | 1.2105e4   |
+!! | 0.5  | 0    | 1.0845e4   | 1.0822e4   | 1.0832e4   | 1.0828e4   | 1.0827e4   |
+!! | 0.75 | 0    | 8.2831e3   | 8.2699e3   | 8.2751e3   | 8.2732e3   | 8.2722e3   |
+!! | 0.9  | 0    | 5.4586e3   | 5.4633e3   | 5.4649e3   | 5.4655e3   | 5.4645e3   |
+!! | 1.1  | 0    | stable     | stable     | stable     |            |            |
+!! | 0    | 1e-2 | 1.2523e4   | 1.2494e4   | 1.2507e4   | 1.2502e4   | 1.2501e4   |
+!!
+!! The late-time growth rates agree with the 2D example to 0.02%, and the out-of-plane field again leaves \f$ \gamma \f$
+!! unchanged. The \f$ \cosh^2 \f$ fits, which also depend on the early kinetic energy history, are 0.1% lower than in 2D.
+!!
+!!\subsection doc_mug_rt_3d_ex_nl Transition layer: linear and nonlinear growth
+!!
+!! `run_nonlinear.py` runs the transition-layer case from the default input file, linearized and nonlinear, for
+!! \f$ B_0 = 0 \f$ and \f$ 2 \times 10^{-4} \f$ T, with the settings of the 2D comparison (\ref doc_mug2d_rt_ex_nl): \f$ V_1 = 1 \f$ m/s,
+!! \f$ \nu = 10 \f$ m\f$^2\f$/s, \f$ \eta = 1 \f$ m\f$^2\f$/s, \f$ D = \chi = 0 \f$, \f$ \Delta t = 2 \times 10^{-6} \f$ s, 300 steps.
+!! The amplitude of the \f$ \cos(kx) \f$ component of \f$ v_z \f$, written by the driver's probe to `rt_modes.hist`, is fit over
+!! the same time windows as in 2D:
+!!
+!! | Mesh | \f$ B_0 \f$ [T] | Window [\f$ \mu \f$s] | \f$ \gamma \f$ linear [s\f$^{-1}\f$] | \f$ \gamma \f$ nonlinear [s\f$^{-1}\f$] | Ratio |
+!! |------|--------|---------|----------|----------|--------|
+!! | \f$ 24 \times 1 \times 48 \f$ | 0    | 240-400 | 1.4010e4 | 1.3957e4 | 0.9962 |
+!! | \f$ 24 \times 1 \times 48 \f$ | 2e-4 | 310-520 | 1.0636e4 | 1.0609e4 | 0.9975 |
+!! | \f$ 32 \times 1 \times 64 \f$ | 0    | 240-400 | V2_32_B0_LIN | V2_32_B0_NL | V2_32_B0_R |
+!! | \f$ 32 \times 1 \times 64 \f$ | 2e-4 | 310-520 | V2_32_B2_LIN | V2_32_B2_NL | V2_32_B2_R |
+!! | 2D, \f$ 48 \times 96 \f$ | 0    | 240-400 | 1.4010e4 | 1.4004e4 | 0.9996 |
+!! | 2D, \f$ 48 \times 96 \f$ | 2e-4 | 310-520 | 1.0633e4 | 1.0632e4 | 0.9999 |
+!!
+!! V2_DISCUSSION
+!!
+!! The slab stays invariant in \f$ y \f$: the largest \f$ |v_y| \f$ in any of these runs is \f$ 3 \times 10^{-8} \f$ m/s, ten orders of
+!! magnitude below the mode amplitude.
+!!
+!!\subsection doc_mug_rt_3d_ex_nl_evol Nonlinear evolution
+!!
+!! V4_TEXT
+!!
+!!\subsection doc_mug_rt_3d_ex_cost Cost
+!!
+!! COST_TEXT
+!!
+!!\section doc_mug_rt_3d_ex_disc Discussion: pressure discretization and linear buoyancy
+!!
+!! Two changes to the 3D model were needed for this example; both are options or corrections that leave other uses unchanged.
+!!
+!! <b>Group FE pressure.</b> With equal-order Lagrange elements for \f$ n \f$, \f$ T \f$ and \f$ \mathbf{v} \f$, the default pointwise
+!! pressure force \f$ \nabla (n T) / n \f$ admits a spurious mode for stratified states, which grows at the rate \f$ c_s / L_n \f$
+!! of the equilibrium gradient scale. On a \f$ 16 \times 1 \times 32 \f$ mesh at second order, a nonlinear transition-layer run
+!! with the pointwise form raises the kinetic energy from \f$ 10^{-10} \f$ to \f$ 10^{-6} \f$ J in one step and drives \f$ n \f$ and \f$ T \f$
+!! negative by \f$ t = 12 \, \mu \f$s; the same happens with \f$ g = 0 \f$ in a stratified state with uniform pressure, while uniform
+!! \f$ n \f$ and \f$ T \f$ are stable. The 2D module avoids this by interpolating the pressure from its nodal values (the group
+!! finite element form, \f$ p_h = \sum_j n_j k (T_{i,j} + T_{e,j}) \phi_j \f$); `xmhd_pres_group=T` does the same in 3D
+!! (\ref doc_mug_xmhd_eqns_pres), with the matching Jacobian, and removes the spurious mode.
+!!
+!! <b>Buoyancy in linear runs.</b> The 3D linearized model drops the \f$ 1/n \f$ variation of the force per unit mass, which for an
+!! equilibrium in force balance is exactly the buoyancy force \f$ -g \, \delta n / n_0 \, \hat{z} \f$. Without it the linear runs show no RT
+!! growth (the kinetic energy decays and a spurious mode with \f$ \gamma \Delta t > 1 \f$ appears later); with it the linear growth
+!! rates match the theory and the 2D example (\ref doc_mug_rt_3d_ex_scan).
