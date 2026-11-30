@@ -629,11 +629,56 @@ END PROGRAM MUG_rt_3d
 !!
 !!\subsection doc_mug_rt_3d_ex_nl_evol Nonlinear evolution
 !!
-!! V4_TEXT
+!! The default input file runs the transition-layer case into the mushroom phase: \f$ B_0 = 0 \f$, \f$ D = \chi = 1 \f$
+!! m\f$^2\f$/s, 450 steps. The same case was run with the 2D example on a \f$ 32 \times 64 \f$ mesh, and the 3D density on
+!! the \f$ y = 0 \f$ plane was compared with it. Both fields were interpolated linearly in time and onto a common grid:
+!!
+!! | t [\f$ \mu \f$s] | \f$ \| n_{3D} - n_{2D} \| / \| n_{2D} - n_0 \| \f$ | max \f$ |n_{3D} - n_{2D}| / n_0 \f$ | Spike front 3D / 2D [m] | Bubble front 3D / 2D [m] |
+!! |-----|--------|-------|----------------|---------------|
+!! | 400 | 0.0016 | 0.004 | -0.010 / -0.010 | 0.010 / 0.005 |
+!! | 500 | 0.0024 | 0.008 | -0.035 / -0.035 | 0.030 / 0.030 |
+!! | 600 | 0.0066 | 0.025 | -0.130 / -0.135 | 0.110 / 0.115 |
+!! | 700 | 0.024  | 0.10  | -0.395 / -0.400 | 0.285 / 0.285 |
+!! | 740 | 0.048  | 0.26  | -0.550 / -0.540 | 0.360 / 0.360 |
+!! | 780 | 0.11   | 0.58  | -0.710 / -0.685 | 0.435 / 0.440 |
+!!
+!! The fronts are the outermost crossings of \f$ n = n_0 \f$ on the spike and bubble axes, found on a grid with 0.005 m
+!! spacing. They agree to within about one grid cell up to 740 \f$ \mu \f$s. The bubble then stays matched, while the 3D
+!! spike runs 3-4% deeper. The large pointwise differences after 740 \f$ \mu \f$s are confined to the Kelvin-Helmholtz
+!! roll-ups on the spike flanks, which are slightly tighter in 2D. This is consistent with the viscosity weighting
+!! described above: the heavy spike sees a factor \f$ n_0/n \approx 2/3 \f$ less viscous damping than in 2D, and the light
+!! fluid around it up to twice as much. The plane remains invariant in \f$ y \f$ (max \f$ |v_y| = 3 \times 10^{-7} \f$ m/s).
+!!
+!! To reproduce the 3D snapshots, run the default input files with `plot_run=F` and then `plot_run=T`, and use
+!! `python plot_rt_3d.py --times 6E-4 7E-4 7.4E-4 7.8E-4`.
 !!
 !!\subsection doc_mug_rt_3d_ex_cost Cost
 !!
-!! COST_TEXT
+!! The runs above used a 4-core, 15 GB VM, with UMFPACK as the direct preconditioner for GMRES. Times are wall-clock times
+!! per step:
+!!
+!! | Case | DOFs | Threads | Peak memory | Time per step |
+!! |------|------|---------|-------------|---------------|
+!! | 3D \f$ 24 \times 1 \times 48 \f$, linear | | 2 | 5.1 GB | 2.3 s |
+!! | 3D \f$ 24 \times 1 \times 48 \f$, nonlinear (\f$ D = \chi = 0 \f$) | | 2 | 5.1 GB | 8.5 s |
+!! | 3D \f$ 32 \times 1 \times 64 \f$, linear | 173k | 2 | 9.2 GB | 3.5 s |
+!! | 3D \f$ 32 \times 1 \times 64 \f$, nonlinear (\f$ D = \chi = 0 \f$) | 173k | 2 | 9.2 GB | 11 s |
+!! | 3D \f$ 32 \times 1 \times 64 \f$, nonlinear, steps 0-300 (default input) | 173k | 4 | 9.2 GB | 17 s |
+!! | 3D \f$ 32 \times 1 \times 64 \f$, nonlinear, steps 300-450 (default input) | 173k | 4 | 9.2 GB | 79 s |
+!! | 2D \f$ 32 \times 64 \f$, nonlinear (default input) | | 1 | 0.95 GB | 3.7 s |
+!! | 2D \f$ 48 \times 96 \f$, linear | | 1 | | 0.5 s |
+!! | 2D \f$ 48 \times 96 \f$, nonlinear (\f$ D = \chi = 0 \f$) | | 1 | 1.9 GB | 4-5 s |
+!!
+!! Some of the 4-thread timings overlapped with other runs on the same VM. The late steps of the default run are slower
+!! because the adaptive time step needs more nonlinear and GMRES iterations once the roll-ups form. ILU preconditioning
+!! did not converge for these cases.
+!!
+!! Memory is dominated by the assembled Jacobian and its working copies, not by the LU factors. The fill of a slab one
+!! cell thick is close to 2D. On a \f$ 16 \times 1 \times 32 \f$ mesh, the peak (2.7 GB) is reached during Jacobian assembly
+!! and factorization. It is the same with UMFPACK in double precision and with SuperLU-DIST in single precision without row
+!! permutation (wrapped in GMRES), and the time per step is also similar (6.0 and 6.4 s). Memory grows roughly linearly
+!! with the number of unknowns, so a \f$ 48 \times 1 \times 96 \f$ mesh would need about 21 GB. Single-precision factors
+!! should matter more for fully 3D meshes, where fill grows faster.
 !!
 !!\section doc_mug_rt_3d_ex_disc Discussion: pressure discretization and linear buoyancy
 !!
