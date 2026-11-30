@@ -614,7 +614,15 @@ END PROGRAM MUG_rt_3d
 !! | 2D, \f$ 48 \times 96 \f$ | 0    | 240-400 | 1.4010e4 | 1.4004e4 | 0.9996 |
 !! | 2D, \f$ 48 \times 96 \f$ | 2e-4 | 310-520 | 1.0633e4 | 1.0632e4 | 0.9999 |
 !!
-!! V2_DISCUSSION
+!! The linearized rates match 2D to 0.03%. The nonlinear rates are about 0.4% below the linear ones on both meshes, so
+!! the gap is not a resolution effect. Most of it comes from how the kinematic viscosity is weighted. The 3D module
+!! applies \f$ m n_0 \nu \nabla^2 \mathbf{v} \f$ with a constant reference density \f$ n_0 \f$. The force per unit mass is then
+!! \f$ \nu (n_0/n) \nabla^2 \mathbf{v} \f$ in a nonlinear run, while the linearized model and the 2D module both give exactly
+!! \f$ \nu \nabla^2 \mathbf{v} \f$. Here \f$ n_0 \f$ is the mid-layer density, so for an Atwood number of 0.5 the factor
+!! \f$ n_0/n \f$ runs from 2/3 in the heavy fluid to 2 in the light fluid. On a \f$ 16 \times 1 \times 32 \f$ mesh with \f$ B_0 = 0 \f$, doubling \f$ \nu \f$ from 10 to 20 m\f$^2\f$/s
+!! changes the nonlinear/linear ratio from 0.9959 to 0.9930 (fit window 250-410 \f$ \mu \f$s at \f$ \nu = 20 \f$). About
+!! 70% of the gap at \f$ \nu = 10 \f$ therefore scales with \f$ \nu \f$, and the remaining 0.1% is comparable to genuine
+!! nonlinear effects.
 !!
 !! The slab stays invariant in \f$ y \f$: the largest \f$ |v_y| \f$ in any of these runs is \f$ 3 \times 10^{-8} \f$ m/s, ten orders of
 !! magnitude below the mode amplitude.
