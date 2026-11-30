@@ -187,7 +187,7 @@ ALFVEN_TEMPLATE = """
  nclean={nclean}
  rst_ind={rst_ind}
  maxextrap={maxextrap}
- ittarget=100
+ ittarget={ittarget}
  xmhd_mfnk={mfnk}
 /
 
@@ -234,21 +234,24 @@ def mug_command(exe, nlevels, order, minlev, petsc=False, xml=None):
 
 
 def sound_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=False,mf=False,petsc=False,hex_mesh=False,two_temp=False,
-                periodic=True,xml=None,nparts=1):
+                periodic=True,xml=None,nparts=1,dt='1.e-6',nsteps=100,extra_options=''):
     '''Write the input for a traveling sound wave and run test_sound (`representation` 'hcurl') or test_sound_lag
     ('lagrange')
 
     `nu_mhd` gives the multigrid smoother iterations per level. Matrix-free Jacobian products (`mf`, nonlinear runs
     only) are finite-difference approximations, so the linear tolerance is relaxed. `periodic=False` replaces the
     triply periodic box by a box with walls (the wave is then no longer a solution, so errors are regression values
-    only), `xml` replaces the XML file of native runs and `nparts` sets the number of local partitions per process
-    (`xmhd_nparts`).
+    only), `xml` replaces the XML file of native runs, `nparts` sets the number of local partitions per process
+    (`xmhd_nparts`), and `dt`, `nsteps`, and `extra_options` override the time step, step count, and extra namelist
+    entries.
     '''
     exe, rep_options, timeout = {'hcurl': ('./test_sound', " bbc='bc'\n nu_visc=0.\n", 2000),
                                  'lagrange': ('./test_sound_lag', " bbc='bc'\n nu_visc=0.\n k_db=1.\n", 1000)}[representation]
     # Start linear BDF2 runs with a backward Euler step
     if linear:
         rep_options += " xmhd_lin_euler_start=T\n"
+    if extra_options:
+        rep_options += extra_options
     lin_tol = '1.E-12'
     mfnk = False
     if (not linear) and mf:
@@ -261,7 +264,7 @@ def sound_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fal
     os.chdir(test_dir)
     with open('oft.in','w+') as fid:
         fid.write(SOUND_TEMPLATE.format(nbase=nbase, nlevels=nlevels, order=order, minlev=minlev, nu_mhd=nu_mhd,
-                                        linear=namelist_flag(linear), dt='1.e-6', nsteps='100', lin_tol=lin_tol,
+                                        linear=namelist_flag(linear), dt=str(dt), nsteps=str(nsteps), lin_tol=lin_tol,
                                         mfnk=namelist_flag(mfnk), petsc=namelist_flag(petsc),
                                         mesh_type=(2 if hex_mesh else 1), two_temp=namelist_flag(two_temp),
                                         rep_options=rep_options, ref_per=('T,T,T' if periodic else 'F,F,F')))
@@ -278,7 +281,8 @@ def validate_sound(nerr_exp,terr_exp,verr_exp,steps_exp=11,linear=False,two_temp
 
 def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=False,mf=False,petsc=False,hex_mesh=False,
                  bdf2=True,vel_scale=None,temp_scale=None,lin_tol=None,nsteps=125,rst_ind=0,rst_freq=125,plot_t0='.9e-5',
-                 escale=None,eta='1.e-3',nu_visc='1.E-3',nclean=5000,maxextrap=2,xml=None,nparts=1,eta_hyper=None):
+                 escale=None,eta='1.e-3',nu_visc='1.E-3',nclean=5000,maxextrap=2,xml=None,nparts=1,eta_hyper=None,
+                 dt='8.E-7',ittarget=100,extra_options=''):
     '''Write the input for a traveling shear Alfven wave and run test_alfven (`representation` 'hcurl') or
     test_alfven_lag ('lagrange')
 
@@ -288,7 +292,8 @@ def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fa
     the default linear solver tolerance; `escale` enables energy rescaling in `xmhd_lin_run`; `eta`, `nu_visc`,
     `nclean`, `maxextrap`, and `xml` override the resistivity, viscosity, divergence-cleaning cadence, extrapolation
     order, and XML solver configuration; `nparts` sets local partitions per process (`xmhd_nparts`); `eta_hyper`
-    enables hyper-resistivity. Order 4 needs a tighter linear tolerance to reach the expected error, otherwise MPI
+    enables hyper-resistivity; `dt`, `ittarget`, and `extra_options` override the time step, iteration target, and
+    extra namelist entries. Order 4 needs a tighter linear tolerance to reach the expected error, otherwise MPI
     runs (with a different multigrid layout) do not reproduce the serial errors.
     '''
     exe, rep_options, timeout = {'hcurl': ('./test_alfven', " bbc='bc'\n nu_visc={0}\n".format(nu_visc), 4000),
@@ -308,6 +313,8 @@ def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fa
         rep_options += " temp_scale={0}\n".format(temp_scale)
     if eta_hyper is not None:
         rep_options += " eta_hyper={0}\n".format(eta_hyper)
+    if extra_options:
+        rep_options += extra_options
     nprocs = mpi_ranks(nbase, nlevels)
     if nparts > 1:
         rep_options += " xmhd_nparts={0}\n".format(','.join([str(nparts*nprocs)]*(nlevels+order-1)))
@@ -323,9 +330,9 @@ def alfven_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fa
     os.chdir(test_dir)
     with open('oft.in','w+') as fid:
         fid.write(ALFVEN_TEMPLATE.format(nbase=nbase, nlevels=nlevels, order=order, minlev=minlev, nu_mhd=nu_mhd,
-                                         linear=namelist_flag(linear), dt='8.E-7', eta=str(eta), nsteps=str(nsteps),
+                                         linear=namelist_flag(linear), dt=str(dt), eta=str(eta), nsteps=str(nsteps),
                                          rst_freq=str(rst_freq), rst_ind=str(rst_ind), lin_tol=lin_tol,
-                                         nclean=str(nclean), maxextrap=str(maxextrap),
+                                         nclean=str(nclean), maxextrap=str(maxextrap), ittarget=str(ittarget),
                                          mfnk=namelist_flag(mfnk), petsc=namelist_flag(petsc),
                                          mesh_type=(2 if hex_mesh else 1), test_options=test_options,
                                          rep_options=rep_options,

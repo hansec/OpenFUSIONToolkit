@@ -191,7 +191,10 @@ native FP32 direct/ILU sub-solvers). When `<pre type="mg">` is specified on a si
 it falls back to its `<smoother>` (or `<coarse>`) solver. If a sub-block element is omitted,
 default solvers are used (GMRES(4) + field-split block-Jacobi ILU for \f$ J_{BB} \f$,
 GMRES(2) + field-split block-Jacobi ILU for \f$ J_{SS} \f$, and multigrid or GMRES(4) +
-block-Jacobi ILU for \f$ S_V \f$).
+block-Jacobi ILU for \f$ S_V \f$). For extreme Alfven CFL numbers (\f$ \mathrm{CFL}_A \gg 10 \f$)
+in slow resistive/transport regimes, `<pre type="block_schur">` can be paired with the opt-in
+semi-implicit velocity stabilization namelist options (`xmhd_si`, `xmhd_si_sound`, `xmhd_si_full`
+in `xmhd_options`, see \ref doc_mug_xmhd_eqns_time).
 
 For general 3-D runs, `lower` avoids a second \f$ J_{BB} \f$ solve per outer iteration (use `ldu`
 when \f$ J_{BB} \f$ is solved accurately with a direct LU sub-solver), and omitting `<package>`

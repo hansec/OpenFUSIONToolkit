@@ -364,6 +364,24 @@ Additional details:
  - Rows of the auxiliary equations (\f$ N_2 \f$, \f$ J_2 \f$) are scaled by `n2_scale` and `j2_scale`. They are
    assembled only for the implicit solve, and the right-hand side uses the auxiliary fields from the
    previous step.
+ - **Opt-in semi-implicit velocity stabilization (`xmhd_si`, `xmhd_si_sound`, `xmhd_si_full`):** When
+   `xmhd_si>0` or `xmhd_si_sound>0` (default `0`, disabled), an \f$ O(\Delta t^2) \f$-consistent
+   parabolized ideal-MHD velocity increment is added to the momentum equation,
+   \f[ \left(\theta \Delta t\right)^2 W_{\text{ref}} \left( V^{n+1} - V^n \right) \f]
+   where \f$ \theta = 1/2 \f$ in Crank-Nicolson (\ref xmhd::xmhd_run "xmhd_run"), \f$ \theta = 2/3 \f$ in
+   linear BDF2, and \f$ \theta = 1 \f$ in linear backward Euler (\ref xmhd::xmhd_lin_run "xmhd_lin_run"),
+   with \f$ W_{\text{ref}} \f$ evaluated at the start-of-step state \f$ u^n \f$ (or equilibrium \f$ u_0 \f$
+   in linear runs). Its weak form is
+   \f[ \int \frac{s_A}{\mu_0 m_i n_{\text{ref}}} \left[ Q(\phi) \cdot Q(v) - \phi \cdot (J_{\mu,\text{ref}} \times Q(v)) \right]
+     + \frac{s_s}{m_i n_{\text{ref}}} (\nabla \cdot \phi) \left( \gamma_{\text{eff}} p_{\text{ref}} \nabla \cdot v + v \cdot \nabla p_{\text{ref}} \right) dV, \f]
+   with \f$ Q(v) = (B_{\text{ref}} \cdot \nabla) v - B_{\text{ref}} (\nabla \cdot v) \f$, \f$ s_A = \f$ `xmhd_si`,
+   \f$ s_s = \f$ `xmhd_si_sound`, and \f$ \gamma_{\text{eff}} = 1 \f$ (density only), \f$ \gamma - 1 \f$
+   (temperature only), or \f$ \gamma \f$ (both). The sign-indefinite \f$ J_{\mu,\text{ref}} \f$ and
+   \f$ \nabla p_{\text{ref}} \f$ terms are omitted by default (`xmhd_si_full=F`) so \f$ W_{\text{ref}} \f$ is
+   symmetric positive semidefinite and preserves unconditional stability. Pairing `xmhd_si > 0` with
+   `<pre type="block_schur">` bounds the velocity Schur spectrum away from zero at extreme Alfven CFL numbers
+   (\f$ \mathrm{CFL}_A \gg 10 \f$), at the cost of dispersive phase slowing \f$ \Delta \omega / \omega \propto -s (\omega \Delta t)^2 \f$
+   for resolved waves.
 
 \section doc_mug_xmhd_eqns_lag Lagrange-only variant
 
