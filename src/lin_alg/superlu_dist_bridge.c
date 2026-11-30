@@ -1,3 +1,4 @@
+#include <stdlib.h>
 /*-----------------------------------------------------------------------------
 * Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
 *
@@ -216,8 +217,9 @@ oft_superlu_dist_dgssv_c(int iopt, int_t n, int_t nnz, int nrhs,
 #else
 		options.RowPerm = LargeDiag;
 #endif
+		if (getenv("OFT_SLUD_NOROWPERM")) options.RowPerm = NOROWPERM; /* EXPERIMENT */
 		options.ColPerm = MMD_AT_PLUS_A;
-		options.ReplaceTinyPivot = NO;
+		options.ReplaceTinyPivot = getenv("OFT_SLUD_TINYPIV") ? YES : NO; /* EXPERIMENT */
 		if (!iter_refine) options.IterRefine = NO;
 		options.Trans = NOTRANS;
 		options.SolveInitialized = NO;
@@ -267,8 +269,9 @@ oft_superlu_dist_dgssv_c(int iopt, int_t n, int_t nnz, int nrhs,
 #else
 		options.RowPerm = LargeDiag;
 #endif
+		if (getenv("OFT_SLUD_NOROWPERM")) options.RowPerm = NOROWPERM; /* EXPERIMENT */
 		options.ColPerm = MMD_AT_PLUS_A;
-		options.ReplaceTinyPivot = NO;
+		options.ReplaceTinyPivot = getenv("OFT_SLUD_TINYPIV") ? YES : NO; /* EXPERIMENT */
 		if (!iter_refine) options.IterRefine = NO;
 		options.Trans = NOTRANS;
 		options.SolveInitialized = NO;
@@ -441,7 +444,8 @@ oft_superlu_dist_pdgssvx_c(int iopt, int_t n, int_t nnz_loc, int_t m_loc, int_t 
 #else
 			LUfactors->options.RowPerm = LargeDiag;
 #endif
-			LUfactors->options.ReplaceTinyPivot = NO;
+			if (getenv("OFT_SLUD_NOROWPERM")) LUfactors->options.RowPerm = NOROWPERM; /* EXPERIMENT */
+			LUfactors->options.ReplaceTinyPivot = getenv("OFT_SLUD_TINYPIV") ? YES : NO; /* EXPERIMENT */
 			if (!iter_refine) LUfactors->options.IterRefine = NOREFINE;
 			LUfactors->options.Trans = NOTRANS;
 			LUfactors->options.SolveInitialized = NO;
