@@ -179,7 +179,7 @@ with either the native or PETSc linear algebra backend.
 
 | Group        | Description | Type | List |
 |--------------|-------------|------|------|
-| `schur_type` | Block factorization: `ldu` (default), `lower`, `upper`, or `diag` | str | No |
+| `schur_type` | Block factorization: `lower` (default), `ldu`, `upper`, or `diag` | str | No |
 | `sv_scale`   | Non-negative scaling factor \f$ c \f$ on the parabolized Alfven/acoustic term in \f$ S_V \f$ (default: `1.0`) | float | No |
 | `b_pre`      | Optional sub-block XML container (`<solver>` or `<pre>`, including `<pre type="mg">` or `<solver type="gmres\|cg"><pre type="mg">`) for \f$ J_{BB} \f$ | group | No |
 | `v_pre`      | Optional sub-block XML container for \f$ S_V \f$ | group | No |
@@ -192,6 +192,14 @@ it falls back to its `<smoother>` (or `<coarse>`) solver. If a sub-block element
 default solvers are used (GMRES(4) + field-split block-Jacobi ILU for \f$ J_{BB} \f$,
 GMRES(2) + field-split block-Jacobi ILU for \f$ J_{SS} \f$, and multigrid or GMRES(4) +
 block-Jacobi ILU for \f$ S_V \f$).
+
+For general 3-D runs, `lower` avoids a second \f$ J_{BB} \f$ solve per outer iteration (use `ldu`
+when \f$ J_{BB} \f$ is solved accurately with a direct LU sub-solver), and omitting `<package>`
+inside `<solver type="ilu">` keeps XML configurations portable across both native (with optional
+`<single_prec>T</single_prec>`) and PETSc backends. For \f$ h+p \f$-multigrid on \f$ S_V \f$, an
+iterative coarse solver (`GMRES(20)` + `block_jacobi` ILU) avoids distributed-LU memory overhead
+while matching direct coarse solves at large mesh sizes; add `<pre type="mg">` on \f$ J_{BB} \f$
+for Hall/hyper-resistivity runs or on \f$ J_{SS} \f$ for strong anisotropic thermal conduction.
 
 \section doc_solvers_krylov Krylov Solvers
 

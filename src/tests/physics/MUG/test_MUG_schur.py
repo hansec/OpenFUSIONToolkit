@@ -29,7 +29,7 @@ def write_schur_xml(body):
     return SCHUR_XML_FILE
 
 
-def schur_mg_xml(schur_type='ldu', v_wrap_gmres=False, s_mg=False, b_mg=False):
+def schur_mg_xml(schur_type='lower', v_wrap_gmres=False, s_mg=False, b_mg=False):
     '''Build a portable Block-Schur XML working with both native and PETSc backends.'''
     b_block = """      <b_pre>
         <solver type="gmres">
@@ -171,7 +171,7 @@ def test_alfven_schur_defaults(order, minlev, nu_mhd, berr_exp, verr_exp):
 def test_alfven_schur_pmg_mpi(mf, petsc_flag, v_wrap_gmres):
     '''Nonlinear Alfven wave with 2-level p-MG Block-Schur on 2 MPI ranks (analytic, MFNK, PETSc, nested GMRES+MG).'''
     use_b_mg = (not petsc_flag) and (not mf) and (not v_wrap_gmres)
-    xml = write_schur_xml(schur_mg_xml(schur_type='ldu', v_wrap_gmres=v_wrap_gmres, b_mg=use_b_mg))
+    xml = write_schur_xml(schur_mg_xml(v_wrap_gmres=v_wrap_gmres, b_mg=use_b_mg))
     berr_exp = 4.2660712289547556E-002
     verr_exp = 2.124825E-02
     assert alfven_setup('hcurl', 1, 2, 2, 2, '0,2,2', mf=mf, petsc=petsc_flag, xml=xml)
@@ -184,7 +184,7 @@ def test_alfven_schur_pmg_mpi(mf, petsc_flag, v_wrap_gmres):
 @pytest.mark.parametrize("petsc_flag", (False, True))
 def test_alfven_schur_linear_mpi(petsc_flag):
     '''Linearized BDF2 Alfven wave (xmhd_lin_run) with Block-Schur on 2 MPI ranks (native and PETSc).'''
-    xml = write_schur_xml(schur_mg_xml(schur_type='ldu'))
+    xml = write_schur_xml(schur_mg_xml())
     berr_exp = 4.267325E-02
     verr_exp = 2.124325E-02
     assert alfven_setup('hcurl', 1, 2, 2, 3, linear=True, petsc=petsc_flag, xml=xml)
@@ -304,7 +304,7 @@ def test_alfven_schur_fp32_mpi():
 @pytest.mark.mpi
 def test_alfven_schur_p3_mpi():
     '''Nonlinear Alfven wave with cubic elements and p-MG Block-Schur on 2 MPI ranks.'''
-    xml = write_schur_xml(schur_mg_xml(schur_type='ldu'))
+    xml = write_schur_xml(schur_mg_xml())
     berr_exp = 6.370534E-03
     verr_exp = 2.357204E-03
     assert alfven_setup('hcurl', 1, 2, 3, 3, '0,0,2,2', xml=xml)
@@ -314,7 +314,7 @@ def test_alfven_schur_p3_mpi():
 @pytest.mark.coverage
 def test_alfven_schur_hyper_res():
     '''Nonlinear Alfven wave with hyper-resistivity (eta_hyper > 0), verifying 3-field B block (Bc, Bg, j2).'''
-    xml = write_schur_xml(schur_mg_xml(schur_type='ldu'))
+    xml = write_schur_xml(schur_mg_xml())
     berr_exp = 4.2660712289547556E-002
     verr_exp = 2.124825E-02
     assert alfven_setup('hcurl', 1, 1, 2, 2, eta_hyper='1.E-8', xml=xml)
@@ -332,7 +332,7 @@ def test_alfven_schur_hyper_res():
 ))
 def test_sound_schur_scalars_mpi(two_temp, petsc_flag):
     '''Nonlinear sound wave with Block-Schur on 2 MPI ranks, covering single- and two-temperature scalars.'''
-    xml = write_schur_xml(schur_mg_xml(schur_type='ldu'))
+    xml = write_schur_xml(schur_mg_xml())
     nerr_exp = 2.013407E-02
     terr_exp = 2.011765E-02
     verr_exp = 1.919561E-02
@@ -344,7 +344,7 @@ def test_sound_schur_scalars_mpi(two_temp, petsc_flag):
 @pytest.mark.coverage
 def test_sound_schur_hpmg_walls_mpi():
     '''Nonlinear sound wave in a box with walls using geometric h+p-MG on both S_V and J_SS (2 MPI ranks).'''
-    xml = write_schur_xml(schur_mg_xml(schur_type='ldu', s_mg=True))
+    xml = write_schur_xml(schur_mg_xml(s_mg=True))
     nerr_exp = 7.398874E-01
     terr_exp = 7.431498E-01
     verr_exp = 4.300015E+00
@@ -357,7 +357,7 @@ def test_sound_schur_hpmg_walls_mpi():
 @pytest.mark.coverage
 def test_visc_schur():
     '''Isotropic and parallel Braginskii viscosity damping with Block-Schur.'''
-    xml = write_schur_xml(schur_mg_xml(schur_type='ldu'))
+    xml = write_schur_xml(schur_mg_xml())
     assert test_MUG_visc.visc_case('iso', test_MUG_visc.nu_visc, -1., '0.,0.,1.', xml=xml)
     assert test_MUG_visc.validate_result(4.0*test_MUG_visc.nu_visc/3.0, 7.595011428105933E-003)
     assert test_MUG_visc.visc_case('kin', 0., test_MUG_visc.nu_visc, '0.,0.,1.', xml=xml)
@@ -368,7 +368,7 @@ def test_visc_schur():
 @pytest.mark.parametrize("linear", (False, pytest.param(True, marks=pytest.mark.linear)))
 def test_gyro_hall_schur(linear):
     '''Combined gyroviscosity and Hall polarization rotation with Block-Schur (nonlinear and linear).'''
-    xml = write_schur_xml(schur_mg_xml(schur_type='ldu'))
+    xml = write_schur_xml(schur_mg_xml())
     if linear:
         err_exp = 1.941121E-03
     else:
@@ -379,6 +379,6 @@ def test_gyro_hall_schur(linear):
 
 def test_hall_inertia_schur():
     '''Hall Alfven wave with strong electron inertia (me_factor=1000) and Block-Schur.'''
-    xml = write_schur_xml(schur_mg_xml(schur_type='ldu'))
+    xml = write_schur_xml(schur_mg_xml())
     assert test_MUG_gyro.gyro_case(-1., hall=True, me_factor=1000., xml=xml)
     assert test_MUG_gyro.validate_result(0.0, 9.079000E-04, hall=True, me_factor=1000.)

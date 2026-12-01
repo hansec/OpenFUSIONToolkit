@@ -286,7 +286,7 @@ END TYPE ml_xmhd_s_vecspace
 !! and the scalar block \f$ J_{SS} \f$.
 !------------------------------------------------------------------------------
 TYPE, EXTENDS(oft_solver) :: oft_xmhd_schur_pre
-  INTEGER(i4) :: schur_type = 3 !< Factorization type: 1=lower, 2=upper, 3=LDU, 4=diag
+  INTEGER(i4) :: schur_type = 1 !< Factorization type: 1=lower, 2=upper, 3=LDU, 4=diag
   LOGICAL :: has_scalars = .FALSE. !< Include scalar block (n,T[,Te,n2])
   INTEGER(i4) :: nb_fields = 2 !< Number of magnetic fields in B block (2 or 3 with j2)
   INTEGER(i4) :: nscalars = 0 !< Number of scalar fields in S block
