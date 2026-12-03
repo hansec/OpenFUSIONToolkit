@@ -661,6 +661,12 @@ DEBUG_STACK_POP
 end subroutine mesh_boundary
 !---------------------------------------------------------------------------------
 !> Perform local mesh decomposition (METIS)
+!!
+!! Cells are partitioned by METIS, and each point, edge and face is assigned to the
+!! part holding most of its neighbors. Ties are broken by a fixed fractional offset
+!! per part (not by the pRNG), so the decomposition depends only on the mesh and
+!! `nparts`, and not on earlier calls (eg. the per-thread decomposition of each mesh
+!! level, whose number of parts depends on the number of OpenMP threads).
 !---------------------------------------------------------------------------------
 SUBROUTINE mesh_local_partition(self,tloc_p,tloc_e,tloc_f,tloc_c,nparts,cpart_out)
 CLASS(oft_mesh), INTENT(inout) :: self !< Mesh to partition
@@ -684,7 +690,10 @@ ELSE
   cpart=1
 END IF
 ALLOCATE(trand(nparts),own_tmp(nparts))
-CALL RANDOM_NUMBER(trand)
+!---Tie-break offsets in [0,1), distinct for each part (golden ratio sequence)
+DO i=1,nparts
+  trand(i)=REAL(MODULO(REAL(i,r8)*0.6180339887498949d0,1.d0),r4)
+END DO
 !---Get cells
 DO i=1,nparts
   tloc_c(i)%n=0
