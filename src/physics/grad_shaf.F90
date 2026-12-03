@@ -5465,24 +5465,32 @@ CALL uz%delete()
 DEALLOCATE(vr,vt,vz,ur,ut,uz,kappa,Bfull)
 END SUBROUTINE gs_bcrosskappa
 !------------------------------------------------------------------------------
-!> Needs Docs
+!> Save Grad-Shafranov equilibrium fields in MUG transfer format
+!!
+!! Exports the 2D triangular mesh, FE order, magnetic field components
+!! (`BR`, `BT`, `BZ`), isotropic pressure (`P`), and poloidal flux (`PSI`).
+!! For anisotropic equilibria (`ASSOCIATED(self%P_ani)`), projects both
+!! \f$ P_\perp \f$ and \f$ P_\parallel \f$ and writes the isotropic pressure
+!! \f$ P = (P_\parallel + 2 P_\perp)/3 \f$ to `tokamaker/P` and the pressure
+!! anisotropy \f$ \Delta P = P_\perp - P_\parallel \f$ to `tokamaker/DP`.
 !------------------------------------------------------------------------------
-subroutine gs_save_mug(self,filename,legacy)
-class(gs_equil), target, intent(inout) :: self
-character(LEN=*), optional, intent(in) :: filename
-logical, optional, intent(in) :: legacy
-class(oft_vector), pointer :: v,br,bt,bz,press
-real(r8), pointer :: vals_tmp(:)
-class(oft_solver), pointer :: solver
-type(gs_prof_interp) :: field
-integer(4) :: i,io_unit
-real(8), allocatable :: Fout(:,:)
-logical :: pm_save,write_legacy
+SUBROUTINE gs_save_mug(self,filename,legacy)
+CLASS(gs_equil), TARGET, INTENT(inout) :: self !< Grad-Shafranov equilibrium object
+CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: filename !< Output filename
+LOGICAL, OPTIONAL, INTENT(in) :: legacy !< Write legacy ASCII format instead of HDF5? (default: `.FALSE.`)
+CLASS(oft_vector), POINTER :: v,br,bt,bz,press,press_par,dpress
+REAL(r8), POINTER :: vals_tmp(:)
+CLASS(oft_solver), POINTER :: solver
+TYPE(gs_prof_interp) :: field
+INTEGER(i4) :: i,io_unit
+REAL(r8), ALLOCATABLE :: Fout(:,:)
+LOGICAL :: pm_save,write_legacy
 !---
-NULLIFY(vals_tmp)
+NULLIFY(vals_tmp,press_par,dpress)
 write_legacy=.FALSE.
 IF(PRESENT(legacy).AND.PRESENT(filename))write_legacy=legacy
-IF(write_legacy)ALLOCATE(Fout(5,self%device%fe_rep%ne))
+IF(write_legacy.AND.ASSOCIATED(self%P_ani))CALL oft_abort( &
+  'Legacy format does not support anisotropic pressure','gs_save_mug',__FILE__)
 CALL self%psi%new(v)
 CALL self%psi%new(press)
 CALL self%psi%new(br)
@@ -5496,12 +5504,24 @@ CALL create_diag_pre(solver%pre)
 pm_save=oft_env%pm; oft_env%pm=.FALSE.
 !---Project B-field
 CALL gs_project_b(self,br,bt,bz,solver)
-!---Project pressure
+!---Project pressure (P for isotropic, P_perp for anisotropic)
 CALL field%setup(self)
 field%mode=3
 CALL oft_blag_project(self%device%fe_rep,field,v)
 CALL press%set(0.d0)
 CALL solver%apply(press,v)
+!---Handle anisotropic pressure: P = (P_par + 2*P_perp)/3, DP = P_perp - P_par
+IF(ASSOCIATED(self%P_ani))THEN
+  CALL self%psi%new(press_par)
+  CALL self%psi%new(dpress)
+  field%mode=5
+  CALL oft_blag_project(self%device%fe_rep,field,v)
+  CALL press_par%set(0.d0)
+  CALL solver%apply(press_par,v)
+  CALL dpress%set(0.d0)
+  CALL dpress%add(0.d0,1.d0,press,-1.d0,press_par)
+  CALL press%add(2.d0/3.d0,1.d0/3.d0,press_par)
+END IF
 !---Output
 IF(PRESENT(filename))THEN
   IF(write_legacy)THEN
@@ -5538,6 +5558,10 @@ IF(PRESENT(filename))THEN
     CALL hdf5_write(vals_tmp,filename,'tokamaker/BZ')
     CALL press%get_local(vals_tmp)
     CALL hdf5_write(vals_tmp,filename,'tokamaker/P')
+    IF(ASSOCIATED(self%P_ani))THEN
+      CALL dpress%get_local(vals_tmp)
+      CALL hdf5_write(vals_tmp,filename,'tokamaker/DP')
+    END IF
     CALL self%psi%get_local(vals_tmp)
     CALL hdf5_write(vals_tmp,filename,'tokamaker/PSI')
   END IF
@@ -5549,13 +5573,22 @@ CALL press%delete
 CALL br%delete
 CALL bt%delete
 CALL bz%delete
-DEALLOCATE(v,press,br,bt,bz,vals_tmp)
+DEALLOCATE(v,press,br,bt,bz)
+IF(ASSOCIATED(press_par))THEN
+  CALL press_par%delete
+  DEALLOCATE(press_par)
+END IF
+IF(ASSOCIATED(dpress))THEN
+  CALL dpress%delete
+  DEALLOCATE(dpress)
+END IF
+IF(ASSOCIATED(vals_tmp))DEALLOCATE(vals_tmp)
 CALL field%delete()
 CALL solver%pre%delete
 DEALLOCATE(solver%pre)
 CALL solver%delete
 DEALLOCATE(solver)
-end subroutine gs_save_mug
+END SUBROUTINE gs_save_mug
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------

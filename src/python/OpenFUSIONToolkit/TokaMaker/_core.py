@@ -2409,6 +2409,11 @@ class TokaMaker():
     def save_mug(self,filename):
         r'''! Save current equilibrium to MUG transfer format
 
+        For anisotropic equilibria, exports both the isotropic pressure
+        \f$ P = (P_\parallel + 2 P_\perp)/3 \f$ (`tokamaker/P`) and the
+        pressure anisotropy \f$ \Delta P = P_\perp - P_\parallel \f$
+        (`tokamaker/DP`).
+
         @param filename Filename to save equilibrium to
         '''
         if self._tMaker_equil is None:
@@ -4170,6 +4175,11 @@ class TokaMaker_equilibrium():
 
     def save_mug(self,filename):
         r'''! Save current equilibrium to MUG transfer format
+
+        For anisotropic equilibria, exports both the isotropic pressure
+        \f$ P = (P_\parallel + 2 P_\perp)/3 \f$ (`tokamaker/P`) and the
+        pressure anisotropy \f$ \Delta P = P_\perp - P_\parallel \f$
+        (`tokamaker/DP`).
 
         @param filename Filename to save equilibrium to
         '''

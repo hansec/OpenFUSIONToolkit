@@ -136,6 +136,34 @@ tau = 2.09d7*(T**1.5d0)*SQRT(mi)/(n*lambda/1.d6)
 nu = 0.96d0*n*elec_charge*T*tau
 END FUNCTION ion_visc
 !------------------------------------------------------------------------------
+!> Evaluate Braginskii/Kogan ion temperature isotropization rate
+!!
+!! Computes \f$ \nu_{\text{iso}} = \frac{6}{5 \tau_i} \f$, where
+!! \f$ \tau_i = 2.09 \times 10^{13} T_i^{3/2} \mu^{1/2} / (n \ln \Lambda) \f$
+!! is the Braginskii ion collision time for singly charged ions. In the
+!! collisional limit this reproduces the 1-moment Braginskii parallel viscosity
+!! \f$ \eta_0 = \frac{5}{6} n k T_i \tau_i \f$.
+!!
+!! @result Ion isotropization rate \f$ \nu_{\text{iso}} \f$ [s^-1]
+!------------------------------------------------------------------------------
+PURE FUNCTION ion_iso_rate(n,T,mu,lam) RESULT(nu_iso)
+REAL(r8), INTENT(in) :: n !< Density [m^-3]
+REAL(r8), INTENT(in) :: T !< Ion temperature [eV]
+REAL(r8), OPTIONAL, INTENT(in) :: mu !< Reduced ion mass (optional: default = 1.0)
+REAL(r8), OPTIONAL, INTENT(in) :: lam !< Coulomb logarithm (optional: default = @ref log_lambda)
+REAL(r8) :: nu_iso
+REAL(r8) :: tau,lambda,mi
+IF(PRESENT(lam))THEN
+  lambda=lam
+ELSE
+  lambda=log_lambda(T,n)
+END IF
+mi=1.d0
+IF(PRESENT(mu))mi=mu
+tau = 2.09d13*(T**1.5d0)*SQRT(mi)/(n*lambda)
+nu_iso = 1.2d0/tau
+END FUNCTION ion_iso_rate
+!------------------------------------------------------------------------------
 !> Evalute Spitzer resistivity
 !------------------------------------------------------------------------------
 PURE FUNCTION eta_spitzer(T,lam) RESULT(eta)

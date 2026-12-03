@@ -13,7 +13,7 @@
 !------------------------------------------------------------------------------
 MODULE gs_eq
 USE oft_base
-USE oft_io, ONLY: hdf5_read, hdf5_field_get_sizes
+USE oft_io, ONLY: hdf5_read, hdf5_field_get_sizes, hdf5_field_exist
 USE oft_mesh_type, ONLY: oft_mesh, bmesh_findcell
 USE oft_mesh_local, ONLY: bmesh_local_init
 USE oft_mesh_global, ONLY: smesh_global_init
@@ -33,12 +33,16 @@ PRIVATE
 TYPE, PUBLIC, EXTENDS(fem_interp) :: oft_gs_eq
   INTEGER(i4) :: cyl_axis = 3 !< Axis of cylindrical coorinate system
   INTEGER(i4) :: order = 1 !< Order of FE representation on input mesh
-  INTEGER(i4) :: interp_mode = 1 !< Interpolation mode (1 -> 'B', 2 -> 'P')
+  INTEGER(i4) :: interp_mode = 1 !< Interpolation mode (1 -> 'B', 2 -> 'P', 3 -> 'DP')
+  LOGICAL :: has_aniso = .FALSE. !< Anisotropic pressure data present?
   INTEGER(i4), POINTER, DIMENSION(:) :: pcell => NULL() !< Previous 2D cell
   INTEGER(i4), POINTER, DIMENSION(:) :: cell_tri => NULL() !< Current 2D cell
   REAL(r8) :: pmin = 0.d0 !< Minimum pressure
   REAL(r8) :: pmax = 0.d0 !< Maximum pressure
+  REAL(r8) :: dpmin = 0.d0 !< Minimum pressure anisotropy (P_perp - P_par)
+  REAL(r8) :: dpmax = 0.d0 !< Maximum pressure anisotropy (P_perp - P_par)
   REAL(r8), POINTER, DIMENSION(:) :: Pvals => NULL() !< Nodal pressure values
+  REAL(r8), POINTER, DIMENSION(:) :: DPvals => NULL() !< Nodal pressure anisotropy values (P_perp - P_par)
   REAL(r8), POINTER, DIMENSION(:,:) :: Bvals => NULL() !< Nodal B-Field values
   CHARACTER(LEN=OFT_PATH_SLEN) :: grid_file = 'none' !< File containing 2D grid
   CHARACTER(LEN=OFT_PATH_SLEN) :: field_file = 'none' !< File containing field data
@@ -46,6 +50,7 @@ TYPE, PUBLIC, EXTENDS(fem_interp) :: oft_gs_eq
   TYPE(oft_trimesh) :: tmesh !< 2D triangular grid
   CLASS(oft_afem_type), POINTER :: lagrange => NULL() !< FE representation on 2D grid
   TYPE(oft_lag_brinterp) :: P_interp !< Pressure field interpolation object
+  TYPE(oft_lag_brinterp) :: DP_interp !< Pressure anisotropy interpolation object
   TYPE(oft_lag_bvrinterp) :: B_interp !< B-Field interpolation object
 CONTAINS
   !> Load GS solution from file and setup interpolation
@@ -62,20 +67,21 @@ CONTAINS
 !! Load equilibrium from file and constructs mesh and FE objects
 !------------------------------------------------------------------------------
 SUBROUTINE gs_setup(self,mesh)
-CLASS(oft_gs_eq), INTENT(inout) :: self
-class(oft_mesh), target, intent(inout) :: mesh
+CLASS(oft_gs_eq), INTENT(inout) :: self !< Grad-Shafranov equilibrium object
+CLASS(oft_mesh), TARGET, INTENT(inout) :: mesh !< 3D target mesh for interpolation
 INTEGER(i4) :: i,io_unit
 REAL(r8), POINTER :: vals_tmp(:)
 DEBUG_STACK_PUSH
 self%mesh=>mesh
+self%has_aniso=.FALSE.
 IF(TRIM(self%eq_file)/='none')THEN
   !---Load GS grid
   CALL self%tmesh%setup(-1,.FALSE.)
   CALL self%tmesh%load_from_file(TRIM(self%eq_file))
-  call mesh_global_resolution(self%tmesh)
+  CALL mesh_global_resolution(self%tmesh)
   self%tmesh%dim=2
   CALL smesh_global_init(self%tmesh)
-  call bmesh_global_orient(self%tmesh)
+  CALL bmesh_global_orient(self%tmesh)
   ! CALL bmesh_local_init(self%tmesh)
   !---Load GS fields
   CALL hdf5_read(self%order,TRIM(self%eq_file),'tokamaker/FE_ORDER')
@@ -89,6 +95,14 @@ IF(TRIM(self%eq_file)/='none')THEN
   CALL hdf5_read(vals_tmp,TRIM(self%eq_file),'tokamaker/BZ')
   vals_tmp=>self%Pvals
   CALL hdf5_read(vals_tmp,TRIM(self%eq_file),'tokamaker/P')
+  IF(hdf5_field_exist(TRIM(self%eq_file),'tokamaker/DP'))THEN
+    self%has_aniso=.TRUE.
+    ALLOCATE(self%DPvals(self%lagrange%ne))
+    vals_tmp=>self%DPvals
+    CALL hdf5_read(vals_tmp,TRIM(self%eq_file),'tokamaker/DP')
+    self%dpmin=MINVAL(self%DPvals)
+    self%dpmax=MAXVAL(self%DPvals)
+  END IF
 ELSE
   !---Load GS grid
   CALL self%tmesh%load_from_file(TRIM(self%grid_file),ascii=.TRUE.)
@@ -111,10 +125,12 @@ self%pmax=MAXVAL(self%Pvals)
 !
 self%P_interp%vals=>self%Pvals
 self%B_interp%vals=>self%Bvals
+IF(self%has_aniso)self%DP_interp%vals=>self%DPvals
 SELECT TYPE(this=>self%lagrange)
 CLASS IS(oft_scalar_bfem)
   self%P_interp%lag_rep=>this
   self%B_interp%lag_rep=>this
+  IF(self%has_aniso)self%DP_interp%lag_rep=>this
 END SELECT
 !---
 IF(.NOT.ASSOCIATED(self%pcell))THEN
@@ -127,19 +143,20 @@ IF(oft_debug_print(1))THEN
   WRITE(*,*)'G-S Equilibrium loaded: ',self%field_file
   WRITE(*,*)'  Order:    ',self%order
   WRITE(*,*)'  Pressure: ',self%pmin,self%pmax
+  IF(self%has_aniso)WRITE(*,*)'  Anisotropy (DP): ',self%dpmin,self%dpmax
 END IF
 DEBUG_STACK_POP
 END SUBROUTINE gs_setup
 !------------------------------------------------------------------------------
 !> Reconstruct a Grad-Shafranov field
 !------------------------------------------------------------------------------
-subroutine gs_interp(self,cell,f,gop,val)
-class(oft_gs_eq), intent(inout) :: self
-integer(i4), intent(in) :: cell !< Cell for interpolation
-real(r8), intent(in) :: f(:) !< Position in cell in logical coord [4]
-real(r8), intent(in) :: gop(3,4) !< Logical gradient vectors at f [3,4]
-real(r8), intent(out) :: val(:) !< Reconstructed field at f [1]
-real(r8) :: rz(2),f_tri(3),goptmp(3,3),pt(3),b_axi(3),rhat(2),that(2)
+SUBROUTINE gs_interp(self,cell,f,gop,val)
+CLASS(oft_gs_eq), INTENT(inout) :: self !< Grad-Shafranov equilibrium object
+INTEGER(i4), INTENT(in) :: cell !< Cell for interpolation
+REAL(r8), INTENT(in) :: f(:) !< Position in cell in logical coord [4]
+REAL(r8), INTENT(in) :: gop(3,4) !< Logical gradient vectors at f [3,4]
+REAL(r8), INTENT(out) :: val(:) !< Reconstructed field at f [1 or 3]
+REAL(r8) :: rz(2),f_tri(3),goptmp(3,3),pt(3),b_axi(3),rhat(2),that(2)
 DEBUG_STACK_PUSH
 !---
 IF(.NOT.ASSOCIATED(self%Bvals))CALL oft_abort('Setup has not been called!', &
@@ -149,15 +166,27 @@ pt=self%mesh%log2phys(cell,f)
 IF(self%cyl_axis==1)THEN
   rz(1)=SQRT(SUM(pt([2,3])**2))
   rz(2)=pt(1)
-  rhat=pt([2,3])/rz(1)
+  IF(rz(1)>1.d-12)THEN
+    rhat=pt([2,3])/rz(1)
+  ELSE
+    rhat=[1.d0,0.d0]
+  END IF
 ELSE IF(self%cyl_axis==2)THEN
   rz(1)=SQRT(SUM(pt([1,3])**2))
   rz(2)=pt(2)
-  rhat=pt([1,3])/rz(1)
+  IF(rz(1)>1.d-12)THEN
+    rhat=pt([1,3])/rz(1)
+  ELSE
+    rhat=[1.d0,0.d0]
+  END IF
 ELSE IF(self%cyl_axis==3)THEN
   rz(1)=SQRT(SUM(pt([1,2])**2))
   rz(2)=pt(3)
-  rhat=pt([1,2])/rz(1)
+  IF(rz(1)>1.d-12)THEN
+    rhat=pt([1,2])/rz(1)
+  ELSE
+    rhat=[1.d0,0.d0]
+  END IF
 END IF
 that=[-rhat(2),rhat(1)]
 !---Get logical position on TRI-MESH
@@ -180,27 +209,42 @@ SELECT CASE(self%interp_mode)
     END IF
   CASE(2)
     CALL self%P_interp%interp(self%cell_tri(oft_tid),f_tri,goptmp,val)
+  CASE(3)
+    IF(self%has_aniso)THEN
+      CALL self%DP_interp%interp(self%cell_tri(oft_tid),f_tri,goptmp,val)
+    ELSE
+      val(1)=0.d0
+    END IF
   CASE DEFAULT
     CALL oft_abort('Invalid interpolation type','gs_interp',__FILE__)
 END SELECT
 DEBUG_STACK_POP
-end subroutine gs_interp
+END SUBROUTINE gs_interp
 !------------------------------------------------------------------------------
 !> Destroy temporary internal storage
 !------------------------------------------------------------------------------
-subroutine gs_delete(self)
-class(oft_gs_eq), intent(inout) :: self
+SUBROUTINE gs_delete(self)
+CLASS(oft_gs_eq), INTENT(inout) :: self !< Grad-Shafranov equilibrium object
 IF(.NOT.ASSOCIATED(self%lagrange))RETURN
 DEBUG_STACK_PUSH
-!---Destroy 2D mesh
-CALL self%mesh%delete
-!---Destroy 2D FE representation
-CALL self%lagrange%delete
-!---Destroy interpolation objects (destroys B,P)
+!---Destroy interpolation objects (deallocates Bvals, Pvals, DPvals)
 CALL self%P_interp%delete
 CALL self%B_interp%delete
+IF(self%has_aniso)CALL self%DP_interp%delete
+NULLIFY(self%Pvals,self%Bvals,self%DPvals)
+self%has_aniso=.FALSE.
+self%pmin=0.d0
+self%pmax=0.d0
+self%dpmin=0.d0
+self%dpmax=0.d0
+!---Destroy 2D FE representation
+CALL self%lagrange%delete
+DEALLOCATE(self%lagrange)
+!---Destroy 2D mesh
+CALL self%tmesh%delete
+NULLIFY(self%mesh)
 !---Destroy thread locals
-DEALLOCATE(self%pcell,self%cell_tri)
+IF(ASSOCIATED(self%pcell))DEALLOCATE(self%pcell,self%cell_tri)
 DEBUG_STACK_POP
-end subroutine gs_delete
+END SUBROUTINE gs_delete
 END MODULE gs_eq

@@ -161,6 +161,7 @@ type :: xmhd_interp_cache
   real(r8), contiguous, pointer, dimension(:) :: bcurl => NULL() !< HCurl values (Curl)
   real(r8), contiguous, pointer, dimension(:) :: bgrad => NULL() !< HCurl values (Grad)
   real(r8), contiguous, pointer, dimension(:) :: Te => NULL() !< Lagrange values
+  real(r8), contiguous, pointer, dimension(:) :: Ta => NULL() !< Temperature anisotropy values
   real(r8), contiguous, pointer, dimension(:) :: N2 => NULL() !< Hyper-diff aux values
   real(r8), contiguous, pointer, dimension(:) :: J2 => NULL() !< Hyper-res aux values (HCurl)
   real(r8), contiguous, pointer, dimension(:,:) :: lf => NULL() !< Lagrange values (N,V,Ti)
@@ -172,6 +173,7 @@ type, extends(fem_interp) :: xmhd_interp
   real(r8), contiguous, pointer, dimension(:) :: bcurl_loc => NULL() !< Local HCurl values (Curl)
   real(r8), contiguous, pointer, dimension(:) :: bgrad_loc => NULL() !< Local HCurl values (Grad)
   real(r8), contiguous, pointer, dimension(:) :: Te_loc => NULL() !< Local Te values
+  real(r8), contiguous, pointer, dimension(:) :: Ta_loc => NULL() !< Local Ta values
   real(r8), contiguous, pointer, dimension(:) :: N2_loc => NULL() !< Local hyper-diff aux values
   real(r8), contiguous, pointer, dimension(:) :: J2_loc => NULL() !< Local hyper-res aux values (HCurl)
   real(r8), contiguous, pointer, dimension(:,:) :: lf_loc => NULL() !< Local Lagrange values (V,N,Ti)
@@ -195,6 +197,7 @@ type :: xmhd_loc_values
   REAL(r8) :: N = 0.d0 !< Density
   REAL(r8) :: Ti = 0.d0 !< Ion temperature (T in single fluid)
   REAL(r8) :: Te = 0.d0 !< Electron temperature
+  REAL(r8) :: Ta = 0.d0 !< Temperature anisotropy (T_perp - T_par)
   REAL(r8) :: N2 = 0.d0 !< Hyper-diff aux field
   REAL(r8) :: B(3) = 0.d0 !< Magnetic field
   REAL(r8) :: V(3) = 0.d0 !< Velocity field
@@ -202,6 +205,7 @@ type :: xmhd_loc_values
   REAL(r8) :: dN(3) = 0.d0 !< Density gradient
   REAL(r8) :: dTi(3) = 0.d0 !< Ion temperature gradient (T in single fluid)
   REAL(r8) :: dTe(3) = 0.d0 !< Electron temperature gradient
+  REAL(r8) :: dTa(3) = 0.d0 !< Temperature anisotropy gradient
   REAL(r8) :: dN2(3) = 0.d0 !< Hyper-diff aux field gradient
   REAL(r8) :: J(3) = 0.d0 !< Current density (normalized, J = Curl(B))
   REAL(r8) :: J2c(3) = 0.d0 !< Hyper-res aux field curl
@@ -217,6 +221,7 @@ type, public :: xmhd_sub_fields
   CLASS(oft_vector), POINTER :: Ne => NULL() !< Electron density "Lagrange"
   CLASS(oft_vector), POINTER :: Ti => NULL() !< Ion temperature "Lagrange"
   CLASS(oft_vector), POINTER :: Te => NULL() !< Electron temperature "Lagrange"
+  CLASS(oft_vector), POINTER :: Ta => NULL() !< Temperature anisotropy "Lagrange"
   CLASS(oft_vector), POINTER :: N2 => NULL() !< Hyper-diff aux field "Lagrange"
   CLASS(oft_vector), POINTER :: J2 => NULL() !< Hyper-res aux field "H(Curl)"
 end type xmhd_sub_fields
@@ -341,6 +346,8 @@ LOGICAL :: xmhd_rw = .FALSE. !< Resistive wall present
 LOGICAL :: xmhd_monitor_div = .FALSE. !< Monitor div error?
 LOGICAL :: xmhd_two_temp = .FALSE. !< Run 2 Temperature model
 LOGICAL :: xmhd_therm_equil = .FALSE. !< Include cross-species thermalization
+LOGICAL :: xmhd_aniso = .FALSE. !< Enable anisotropic pressure (CGL/double-adiabatic + isotropization)
+LOGICAL :: xmhd_aniso_coll = .FALSE. !< Include Braginskii/Kogan temperature-dependent collisional isotropization
 LOGICAL :: xmhd_diss_centered = .FALSE. !< Time-center dissipation terms
 LOGICAL :: xmhd_lin_bdf2 = .TRUE. !< Use BDF2 time integration for linear runs (otherwise backward Euler)
 LOGICAL :: xmhd_lin_euler_start = .FALSE. !< Start linear BDF2 runs with one backward Euler step
@@ -350,6 +357,7 @@ LOGICAL :: xmhd_si_full = .FALSE. !< Include sign-indefinite J0 and grad(p0) ter
 CLASS(oft_vector), POINTER :: xmhd_si_ref => NULL() !< Start-of-step reference state for the semi-implicit operator
 LOGICAL :: xmhd_skip_update = .FALSE. !< Internal flag for skipping Jac update
 INTEGER(i4) :: te_ind = -1 !< Index of electron temperature field
+INTEGER(i4) :: ta_ind = -1 !< Index of temperature anisotropy field
 INTEGER(i4) :: n2_ind = -1 !< Index of hyper-diff aux field
 INTEGER(i4) :: j2_ind = -1 !< Index of hyper-res aux field
 INTEGER(i4), ALLOCATABLE, DIMENSION(:,:) :: xmhd_mat_mask !< Matrix block mask
@@ -383,6 +391,9 @@ REAL(r8) :: k_boltz = elec_charge !< Boltzmann constant
 REAL(r8) :: temp_gamma = 5.d0/3.d0 !< Ratio of specific heats
 REAL(r8) :: kappa_par(2) = 1.d0 !< Parallel thermal conductivity factor
 REAL(r8) :: kappa_perp(2) = 1.d0 !< Perpendicular thermal conductivity factor
+REAL(r8) :: kappa_aniso_par = 0.d0 !< Parallel diffusivity for temperature anisotropy [m^2/s]
+REAL(r8) :: kappa_aniso_perp = 0.d0 !< Perpendicular diffusivity for temperature anisotropy [m^2/s]
+REAL(r8) :: nu_iso = 0.d0 !< Constant collisional isotropization rate for temperature anisotropy [s^-1]
 !> Lower limit on the electron perpendicular diffusivity [m^2/s] with Braginskii conduction (two temperatures)
 REAL(r8), PARAMETER :: chi_perp_e_min = 0.d0
 REAL(r8), PUBLIC :: vel_scale = -1.d0 !< Velocity scale factor (<0 for automatic Alfven-balanced scaling)
@@ -507,7 +518,9 @@ CONTAINS
 !! | `xmhd_brag=F`      | Use Braginskii thermal conduction coefficients | bool |
 !! | `xmhd_upwind=T`    | Use streamline upwinding for advection terms (see \ref doc_mug_xmhd_eqns_upwind). Ignored (always off) for linear runs | bool |
 !! | `xmhd_therm_equil=F` | Include thermal equilibration between electrons/ions | bool |
-!! | `xmhd_diss_centered=F` | Use time-centered dissipation terms for (V, Ti, Te) | bool |
+!! | `xmhd_aniso=F`     | Enable anisotropic pressure model (\f$ \Delta T = T_\perp - T_\parallel \f$, single-temperature only; see \ref doc_mug_xmhd_eqns_aniso) | bool |
+!! | `xmhd_aniso_coll=F` | Include Braginskii/Kogan temperature-dependent collisional isotropization rate \f$ \nu_{\text{iso}} = 6 / (5 \tau_i) \f$ | bool |
+!! | `xmhd_diss_centered=F` | Use time-centered dissipation terms for (V, Ti, Te, Ta) | bool |
 !! | `xmhd_lin_bdf2=T` | Linear runs only: use second-order BDF2 time integration (otherwise first-order backward Euler) | bool |
 !! | `xmhd_lin_euler_start=F` | Linear runs only: take one backward Euler step before BDF2, instead of using the initial condition for both BDF2 history levels (costs one extra preconditioner update) | bool |
 !! | `xmhd_si=0`        | Semi-implicit scale factor \f$ s \f$ for the magnetic velocity increment term \f$ s (\theta \Delta t)^2 W (V^{n+1}-V^n) \f$ (0 to disable). Pairs with `<pre type="block_schur">` for large-CFL robustness (see \ref doc_mug_xmhd_eqns_time) | real |
@@ -530,6 +543,9 @@ CONTAINS
 !! | `d2_dens=-1`        | Plasma hyper-diffusivity, in diffusivity units (neg to disable) | real |
 !! | `kappa_par=1`      | Parallel thermal conduction (ion, electron), in diffusivity units or as a factor on Braginskii (`xmhd_brag=T`) | real [2] |
 !! | `kappa_perp=1`     | Perpendicular thermal conduction (ion, electron), in diffusivity units or as a factor on Braginskii (`xmhd_brag=T`) | real [2] |
+!! | `kappa_aniso_par=0` | Parallel diffusivity for temperature anisotropy \f$ T_a \f$, in diffusivity units | real |
+!! | `kappa_aniso_perp=0` | Perpendicular diffusivity for temperature anisotropy \f$ T_a \f$, in diffusivity units | real |
+!! | `nu_iso=0`         | Constant collisional isotropization rate for temperature anisotropy \f$ T_a \f$ [s^-1] | real |
 !! | `nsteps=2000`      | Number of time steps to take | int |
 !! | `rst_freq=10`      | Frequency of dump files | int |
 !! | `lin_tol=1E-9`     | Linear solver absolute tolerance | real |
@@ -576,8 +592,9 @@ CHARACTER(LEN=:), ALLOCATABLE :: pre_type,str_val
 TYPE(xml_node) :: sv_node,st_node
 !---
 namelist/xmhd_options/xmhd_jcb,xmhd_advec,xmhd_adv_den,xmhd_adv_temp,xmhd_hall,xmhd_ohmic, &
-  xmhd_visc_heat,xmhd_brag,xmhd_upwind,xmhd_therm_equil,bbc,vbc,nbc,tbc,visc_type,dt,eta, &
-  eta_temp,nu_par,nu_visc,nu_perp,nu_gyro,d_dens,kappa_par,kappa_perp,nsteps,rst_freq,lin_tol,lin_rtol,nl_tol,nu_xmhd, &
+  xmhd_visc_heat,xmhd_brag,xmhd_upwind,xmhd_therm_equil,xmhd_aniso,xmhd_aniso_coll,bbc,vbc,nbc,tbc,visc_type,dt,eta, &
+  eta_temp,nu_par,nu_visc,nu_perp,nu_gyro,d_dens,kappa_par,kappa_perp,kappa_aniso_par,kappa_aniso_perp,nu_iso, &
+  nsteps,rst_freq,lin_tol,lin_rtol,nl_tol,nu_xmhd, &
   xmhd_nparts,nclean,rst_ind,maxextrap,ittarget,nl_update,mu_ion,me_factor,te_factor,xmhd_prefreq, &
   xmhd_monitor_div,xmhd_mfnk,xmhd_diss_centered,eta_hyper,d2_dens,gmres_ninner,gmres_maxits, &
   dt_max,xmhd_lin_bdf2,xmhd_lin_euler_start,vel_scale,temp_scale, &
@@ -678,6 +695,12 @@ IF(xmhd_si<0.d0)CALL oft_abort('"xmhd_si" must be non-negative', &
   'xmhd_read_settings',__FILE__)
 IF(xmhd_si_sound<0.d0)CALL oft_abort('"xmhd_si_sound" must be non-negative', &
   'xmhd_read_settings',__FILE__)
+IF(kappa_aniso_par<0.d0)CALL oft_abort('"kappa_aniso_par" must be non-negative', &
+  'xmhd_read_settings',__FILE__)
+IF(kappa_aniso_perp<0.d0)CALL oft_abort('"kappa_aniso_perp" must be non-negative', &
+  'xmhd_read_settings',__FILE__)
+IF(nu_iso<0.d0)CALL oft_abort('"nu_iso" must be non-negative', &
+  'xmhd_read_settings',__FILE__)
 IF(lin_rtol<0.d0)CALL oft_abort('"lin_rtol" must be non-negative', &
   'xmhd_read_settings',__FILE__)
 IF(ew_forcing)THEN
@@ -706,6 +729,7 @@ IF(.NOT.xmhd_adv_b)THEN
 END IF
 IF(.NOT.xmhd_adv_den)d2_dens=-1.d0
 IF(.NOT.xmhd_two_temp)xmhd_therm_equil=.FALSE.
+IF(.NOT.xmhd_aniso)xmhd_aniso_coll=.FALSE.
 CALL xmhd_setup_regions
 DEBUG_STACK_POP
 END SUBROUTINE xmhd_read_settings
@@ -719,6 +743,11 @@ END SUBROUTINE xmhd_read_settings
 SUBROUTINE xmhd_check_settings()
 IF(nu_visc<0.d0)CALL oft_abort('Fluid viscosity "nu_visc" must be set (0 for none)', &
   'xmhd_check_settings',__FILE__)
+IF(xmhd_aniso.AND.xmhd_two_temp)CALL oft_abort( &
+  'Anisotropic pressure is not yet supported with two-temperature model', &
+  'xmhd_check_settings',__FILE__)
+IF(xmhd_aniso.AND.xmhd_hall)CALL oft_warn( &
+  'Electron pressure anisotropy is not included in Ohm''s law when xmhd_hall=T')
 IF(xmhd_upwind)THEN
   IF(xmhd_advec.AND.(nu_visc<=0.d0))CALL oft_abort('Upwinding requires "nu_visc>0" when advection is enabled', &
     'xmhd_check_settings',__FILE__)
@@ -788,7 +817,9 @@ force_refactor=.FALSE.
 ! Read-in Parameters
 !------------------------------------------------------------------------------
 IF(ASSOCIATED(initial_fields%Te))xmhd_two_temp=.TRUE.
+IF(ASSOCIATED(initial_fields%Ta))xmhd_aniso=.TRUE.
 CALL xmhd_read_settings(dt,lin_tol,nl_tol,rst_ind,nsteps,rst_freq,nclean,maxextrap,ittarget,nl_update)
+IF(ASSOCIATED(initial_fields%Ta))xmhd_aniso=.TRUE.
 CALL xmhd_check_settings
 IF(den_scale<0.d0)den_scale=SQRT(initial_fields%Ne%dot(initial_fields%Ne)/REAL(initial_fields%Ne%ng,8))
 IF(vel_scale<0.d0)THEN
@@ -891,6 +922,7 @@ ELSE
   CALL initial_fields%Ne%scale(1.d0/den_scale)
   IF(ASSOCIATED(initial_fields%Ti))CALL initial_fields%Ti%scale(1.d0/temp_scale)
   IF(xmhd_two_temp.AND.ASSOCIATED(initial_fields%Te))CALL initial_fields%Te%scale(1.d0/temp_scale)
+  IF(xmhd_aniso.AND.ASSOCIATED(initial_fields%Ta))CALL initial_fields%Ta%scale(1.d0/temp_scale)
   CALL oft_xmhd_push(initial_fields,u)
   t=0.d0
   !---Create initial conditions restart file
@@ -987,6 +1019,15 @@ IF(oft_env%head_proc)THEN
     WRITE(*,100)'Two Temp   = ',xmhd_two_temp
   ELSE
     WRITE(*,102)'Te/Ti    = ',te_factor
+  END IF
+  IF(xmhd_aniso)THEN
+    WRITE(*,100)'Aniso Pres = ',xmhd_aniso
+    WRITE(*,102)'  nu_iso   = ',nu_iso
+    WRITE(*,100)'  iso_coll = ',xmhd_aniso_coll
+    IF((kappa_aniso_par>0.d0).OR.(kappa_aniso_perp>0.d0))THEN
+      WRITE(*,102)'  ka_par   = ',kappa_aniso_par
+      WRITE(*,102)'  ka_perp  = ',kappa_aniso_perp
+    END IF
   END IF
   WRITE(*,100)'Hall       = ',xmhd_hall
   WRITE(*,100)'Ohmic      = ',xmhd_ohmic
@@ -1271,6 +1312,7 @@ DO i=1,nsteps
       CALL initial_fields%Ne%scale(den_scale)
       IF(ASSOCIATED(initial_fields%Ti))CALL initial_fields%Ti%scale(temp_scale)
       IF(xmhd_two_temp.AND.ASSOCIATED(initial_fields%Te))CALL initial_fields%Te%scale(temp_scale)
+      IF(xmhd_aniso.AND.ASSOCIATED(initial_fields%Ta))CALL initial_fields%Ta%scale(temp_scale)
       CALL probes%apply(initial_fields,t)
     END IF
 !------------------------------------------------------------------------------
@@ -1308,6 +1350,7 @@ CALL initial_fields%V%scale(vel_scale)
 CALL initial_fields%Ne%scale(den_scale)
 IF(ASSOCIATED(initial_fields%Ti))CALL initial_fields%Ti%scale(temp_scale)
 IF(xmhd_two_temp.AND.ASSOCIATED(initial_fields%Te))CALL initial_fields%Te%scale(temp_scale)
+IF(xmhd_aniso.AND.ASSOCIATED(initial_fields%Ta))CALL initial_fields%Ta%scale(temp_scale)
 !---Clear up memory
 CALL nksolver%delete
 CALL solver%delete
@@ -1394,7 +1437,11 @@ mesh=>oft_hcurl%mesh
 IF(ASSOCIATED(equil_fields%Te).AND.ASSOCIATED(pert_fields%Te))xmhd_two_temp=.TRUE.
 IF(ASSOCIATED(equil_fields%Te).NEQV.ASSOCIATED(pert_fields%Te))CALL oft_abort( &
   "Te0 and dTe ICs are required for two temp.", "xmhd_lin_run", __FILE__)
+IF(ASSOCIATED(equil_fields%Ta).AND.ASSOCIATED(pert_fields%Ta))xmhd_aniso=.TRUE.
+IF(ASSOCIATED(equil_fields%Ta).NEQV.ASSOCIATED(pert_fields%Ta))CALL oft_abort( &
+  "Ta0 and dTa ICs are required for anisotropic pressure.", "xmhd_lin_run", __FILE__)
 CALL xmhd_read_settings(dt,lin_tol,nl_tol,rst_ind,nsteps,rst_freq,nclean,maxextrap,ittarget,nl_update)
+IF(ASSOCIATED(equil_fields%Ta).AND.ASSOCIATED(pert_fields%Ta))xmhd_aniso=.TRUE.
 IF(den_scale<0.d0)den_scale=SQRT(equil_fields%Ne%dot(equil_fields%Ne)/REAL(equil_fields%Ne%ng,8))
 IF(vel_scale<0.d0)THEN
   IF((den_scale>0.d0).AND.(m_ion>0.d0))THEN
@@ -1522,17 +1569,20 @@ ELSE
     CALL pert_fields%Ne%scale(1.d0/den_scale)
     IF(ASSOCIATED(pert_fields%Ti))CALL pert_fields%Ti%scale(1.d0/temp_scale)
     IF(xmhd_two_temp.AND.ASSOCIATED(pert_fields%Te))CALL pert_fields%Te%scale(1.d0/temp_scale)
+    IF(xmhd_aniso.AND.ASSOCIATED(pert_fields%Ta))CALL pert_fields%Ta%scale(1.d0/temp_scale)
     CALL oft_xmhd_push(pert_fields,du)
   END IF
   CALL equil_fields%V%scale(1.d0/vel_scale)
   CALL equil_fields%Ne%scale(1.d0/den_scale)
   IF(ASSOCIATED(equil_fields%Ti))CALL equil_fields%Ti%scale(1.d0/temp_scale)
   IF(xmhd_two_temp.AND.ASSOCIATED(equil_fields%Te))CALL equil_fields%Te%scale(1.d0/temp_scale)
+  IF(xmhd_aniso.AND.ASSOCIATED(equil_fields%Ta))CALL equil_fields%Ta%scale(1.d0/temp_scale)
   CALL oft_xmhd_push(equil_fields,u0)
   CALL equil_fields%V%scale(vel_scale)
   CALL equil_fields%Ne%scale(den_scale)
   IF(ASSOCIATED(equil_fields%Ti))CALL equil_fields%Ti%scale(temp_scale)
   IF(xmhd_two_temp.AND.ASSOCIATED(equil_fields%Te))CALL equil_fields%Te%scale(temp_scale)
+  IF(xmhd_aniso.AND.ASSOCIATED(equil_fields%Ta))CALL equil_fields%Ta%scale(temp_scale)
   t=0.d0
   !---Create initial conditions restart file
   WRITE(rst_char,105)0
@@ -1619,6 +1669,15 @@ IF(oft_env%head_proc)THEN
   WRITE(*,100)'V-Advec    = ',xmhd_advec
   WRITE(*,100)'N-Adv      = ',xmhd_adv_den
   WRITE(*,100)'T-Adv      = ',xmhd_adv_temp
+  IF(xmhd_aniso)THEN
+    WRITE(*,100)'Aniso Pres = ',xmhd_aniso
+    WRITE(*,102)'  nu_iso   = ',nu_iso
+    WRITE(*,100)'  iso_coll = ',xmhd_aniso_coll
+    IF((kappa_aniso_par>0.d0).OR.(kappa_aniso_perp>0.d0))THEN
+      WRITE(*,102)'  ka_par   = ',kappa_aniso_par
+      WRITE(*,102)'  ka_perp  = ',kappa_aniso_perp
+    END IF
+  END IF
   WRITE(*,100)'Hall       = ',xmhd_hall
   WRITE(*,100)'Ohmic      = ',xmhd_ohmic
   WRITE(*,100)'Visc Heat  = ',xmhd_visc_heat
@@ -1840,6 +1899,7 @@ CALL pert_fields%V%scale(vel_scale)
 CALL pert_fields%Ne%scale(den_scale)
 IF(ASSOCIATED(pert_fields%Ti))CALL pert_fields%Ti%scale(temp_scale)
 IF(xmhd_two_temp.AND.ASSOCIATED(pert_fields%Te))CALL pert_fields%Te%scale(temp_scale)
+IF(xmhd_aniso.AND.ASSOCIATED(pert_fields%Ta))CALL pert_fields%Ta%scale(temp_scale)
 !---Clear up memory
 CALL solver%delete
 CALL divout%delete
@@ -1928,13 +1988,15 @@ integer(i4), allocatable, target :: j_lag(:),j_hgrad(:),j_hcurl(:)
 integer(i4), parameter :: lev_cevita(3,6)=RESHAPE([1,2,3, 1,3,2, 2,3,1, 2,1,3, 3,1,2, 3,2,1],[3,6])
 integer(KIND=omp_lock_kind), allocatable, dimension(:) :: tlocks,tlocks_b,tlocks_v,tlocks_s
 real(r8) :: f,diff,chi_temp(4),bmag,det,uvec(3),umat(3,3),nu_tmp(2),ten1(3,3)
-real(r8) :: c_sv,c_cs,si_ca,si_cs,si_gp0,si_dp0(3),sv_gp0,sv_dp0(3),fulltmp_ref(40)
+real(r8) :: c_sv,c_cs,si_ca,si_cs,si_gp0,si_dp0(3),sv_gp0,sv_dp0(3),fulltmp_ref(44)
+real(r8) :: b_dv_b,sym_dv_b(3),nu_iso_loc,nu_iso_coll,chi_a_par,chi_a_perp
+real(r8) :: c_ab,dn_part(3),gw,gb,dn_a0(3)
 real(r8), allocatable, target :: lag_rop(:),lag_gop(:,:),hgrad_rop(:,:)
 real(r8), allocatable, target :: hcurl_rop(:,:),hcurl_cop(:,:)
 real(r8), allocatable :: lag_gopt(:,:),hgrad_ropt(:,:)
 real(r8), allocatable :: hcurl_ropt(:,:),hcurl_copt(:,:)
 class(oft_vector), pointer :: tmp
-real(r8) :: goptmp(3,4),vol,b(1,1),eta_curr,u,c1,c2,c3,c4,divv,tgam_fac,fulltmp(40)
+real(r8) :: goptmp(3,4),vol,b(1,1),eta_curr,u,c1,c2,c3,c4,divv,tgam_fac,fulltmp(44)
 real(r8) :: bhat(3),dvT(3,3),pt(3),diff_tmp,c_gyro,krok_delta
 real(r8) :: he,v0_mag,cgop(3,6),uten(3,3,3)
 logical :: curved,build_si,si_ref,build_J,build_jvb,build_jvs,build_jbv,build_jsv
@@ -2025,7 +2087,8 @@ END IF
 !$omp chi_temp,bmag,c1,c2,c3,c4,divv,nu_tmp,ten1, &
 !$omp cgop,fulltmp,lag_gopt,pt,diff_tmp,hgrad_ropt,hcurl_ropt,hcurl_copt,uten,i,ii,iloc,iloc_b,iloc_v, &
 !$omp iloc_s,u0,c_gyro,krok_delta,vi,vj,vl,vm,vk,vlc,c_sv,c_cs,si_ca,si_cs, &
-!$omp si_gp0,si_dp0,sv_gp0,sv_dp0,fulltmp_ref,uref)
+!$omp si_gp0,si_dp0,sv_gp0,sv_dp0,fulltmp_ref,uref, &
+!$omp b_dv_b,sym_dv_b,nu_iso_loc,nu_iso_coll,chi_a_par,chi_a_perp,c_ab,dn_part,gw,gb,dn_a0)
 !---Thread local arrays
 allocate(j_lag(oft_lagrange%nce),j_hgrad(oft_hgrad%nce),j_hcurl(oft_hcurl%nce))
 allocate(lag_rop(oft_lagrange%nce),lag_gop(3,oft_lagrange%nce))
@@ -2046,6 +2109,7 @@ IF(build_J)THEN
     iloc(i)%v=>j_lag
   END DO
   IF(xmhd_two_temp)iloc(te_ind)%v=>j_lag
+  IF(xmhd_aniso)iloc(ta_ind)%v=>j_lag
   IF(n2_ind>0)iloc(n2_ind)%v=>j_lag
   IF(j2_ind>0)iloc(j2_ind)%v=>j_hcurl
 END IF
@@ -2161,6 +2225,10 @@ do ii=1,mesh%tloc_c(ip)%n
     divv = u0%dV(1,1) + u0%dV(2,2) + u0%dV(3,3)
     bmag = SQRT(SUM(u0%B**2)) + xmhd_B_eps
     bhat = u0%B/bmag
+    IF(xmhd_aniso)THEN
+      b_dv_b = DOT_PRODUCT(bhat,MATMUL(u0%dV,bhat))
+      sym_dv_b = MATMUL(u0%dV + dvT,bhat)
+    END IF
     !---Handle density and temperature floors
     IF(temp_floor>0.d0)u0%Ti=MAX(temp_floor,u0%Ti)
     IF(temp_floor>0.d0)u0%Te=MAX(temp_floor,u0%Te)
@@ -2419,6 +2487,42 @@ do ii=1,mesh%tloc_c(ip)%n
         end do
       end do
     END IF
+    !---Anisotropic stress magnetic-direction variation (3:5,1:2)
+    IF(xmhd_aniso.AND.xmhd_adv_b)THEN
+      c_ab = (1.d0 + te_factor)*k_boltz*u0%Ta*jac_dt*det/(m_ion*bmag)
+      DO jc=1,oft_hcurl%nce
+        uvec = hcurl_rop(:,jc) - DOT_PRODUCT(bhat,hcurl_rop(:,jc))*bhat
+        IF(xmhd_adv_den)THEN
+          dn_part = (DOT_PRODUCT(u0%dN,uvec)*bhat + DOT_PRODUCT(u0%dN,bhat)*uvec)*(c_ab/u0%N)
+        ELSE
+          dn_part = 0.d0
+        END IF
+        !$omp simd private(gw,gb)
+        DO jr=1,oft_lagrange%nce
+          gw = DOT_PRODUCT(lag_gopt(jr,:),uvec)
+          gb = DOT_PRODUCT(lag_gopt(jr,:),bhat)
+          mtmp(3,1)%m(jr,jc) = mtmp(3,1)%m(jr,jc) + c_ab*(gw*bhat(1) + gb*uvec(1)) - lag_rop(jr)*dn_part(1)
+          mtmp(4,1)%m(jr,jc) = mtmp(4,1)%m(jr,jc) + c_ab*(gw*bhat(2) + gb*uvec(2)) - lag_rop(jr)*dn_part(2)
+          mtmp(5,1)%m(jr,jc) = mtmp(5,1)%m(jr,jc) + c_ab*(gw*bhat(3) + gb*uvec(3)) - lag_rop(jr)*dn_part(3)
+        END DO
+      END DO
+      DO jc=1,oft_hgrad%nce
+        uvec = hgrad_rop(:,jc) - DOT_PRODUCT(bhat,hgrad_rop(:,jc))*bhat
+        IF(xmhd_adv_den)THEN
+          dn_part = (DOT_PRODUCT(u0%dN,uvec)*bhat + DOT_PRODUCT(u0%dN,bhat)*uvec)*(c_ab/u0%N)
+        ELSE
+          dn_part = 0.d0
+        END IF
+        !$omp simd private(gw,gb)
+        DO jr=1,oft_lagrange%nce
+          gw = DOT_PRODUCT(lag_gopt(jr,:),uvec)
+          gb = DOT_PRODUCT(lag_gopt(jr,:),bhat)
+          mtmp(3,2)%m(jr,jc) = mtmp(3,2)%m(jr,jc) + c_ab*(gw*bhat(1) + gb*uvec(1)) - lag_rop(jr)*dn_part(1)
+          mtmp(4,2)%m(jr,jc) = mtmp(4,2)%m(jr,jc) + c_ab*(gw*bhat(2) + gb*uvec(2)) - lag_rop(jr)*dn_part(2)
+          mtmp(5,2)%m(jr,jc) = mtmp(5,2)%m(jr,jc) + c_ab*(gw*bhat(3) + gb*uvec(3)) - lag_rop(jr)*dn_part(3)
+        END DO
+      END DO
+    END IF
 !------------------------------------------------------------------------------
 ! Compute dV/dt(V) matrix (3:5,3:5)
 !------------------------------------------------------------------------------
@@ -2603,6 +2707,38 @@ do ii=1,mesh%tloc_c(ip)%n
           mtmp(5,6)%m(jr,jc) = mtmp(5,6)%m(jr,jc) + lag_rop(jr)*uvec(3)
         end do
       end do
+      IF(xmhd_aniso)THEN
+        c1 = (1.d0 + te_factor)*k_boltz*u0%Ta*jac_dt*det/m_ion
+        DO j=1,3
+          ten1(:,j) = c1*bhat(j)*bhat
+          ten1(j,j) = ten1(j,j) - c1/3.d0
+        END DO
+        IF(xmhd_linear)THEN
+          dn_a0 = MATMUL(u0%dN,ten1)/(u0%N**2)
+          DO jc=1,oft_lagrange%nce
+            c2 = lag_rop(jc)
+            !$omp simd
+            DO jr=1,oft_lagrange%nce
+              mtmp(3,6)%m(jr,jc) = mtmp(3,6)%m(jr,jc) &
+                + (DOT_PRODUCT(lag_gopt(jr,:),ten1(:,1))/u0%N - lag_rop(jr)*dn_a0(1))*c2
+              mtmp(4,6)%m(jr,jc) = mtmp(4,6)%m(jr,jc) &
+                + (DOT_PRODUCT(lag_gopt(jr,:),ten1(:,2))/u0%N - lag_rop(jr)*dn_a0(2))*c2
+              mtmp(5,6)%m(jr,jc) = mtmp(5,6)%m(jr,jc) &
+                + (DOT_PRODUCT(lag_gopt(jr,:),ten1(:,3))/u0%N - lag_rop(jr)*dn_a0(3))*c2
+            END DO
+          END DO
+        ELSE
+          DO jc=1,oft_lagrange%nce
+            uvec = MATMUL(-lag_gop(:,jc)/u0%N + lag_rop(jc)*u0%dN/(u0%N**2),ten1)
+            !$omp simd
+            DO jr=1,oft_lagrange%nce
+              mtmp(3,6)%m(jr,jc) = mtmp(3,6)%m(jr,jc) + lag_rop(jr)*uvec(1)
+              mtmp(4,6)%m(jr,jc) = mtmp(4,6)%m(jr,jc) + lag_rop(jr)*uvec(2)
+              mtmp(5,6)%m(jr,jc) = mtmp(5,6)%m(jr,jc) + lag_rop(jr)*uvec(3)
+            END DO
+          END DO
+        END IF
+      END IF
     END IF
 !------------------------------------------------------------------------------
 ! Compute dV/dt(T) matrix (3:5,7) and dV/dt(Te) matrix (3:5,8)
@@ -2631,6 +2767,33 @@ do ii=1,mesh%tloc_c(ip)%n
           end do
         end do
       END IF
+    END IF
+!------------------------------------------------------------------------------
+! Compute dV/dt(Ta) matrix (3:5,ta_ind)
+!------------------------------------------------------------------------------
+    IF(xmhd_aniso.AND.xmhd_adv_temp)THEN
+      c2 = (1.d0 + te_factor)*k_boltz*jac_dt*det/m_ion
+      DO j=1,3
+        ten1(:,j) = c2*bhat(j)*bhat
+        ten1(j,j) = ten1(j,j) - c2/3.d0
+      END DO
+      IF(xmhd_adv_den)THEN
+        uvec = MATMUL(u0%dN,ten1)/u0%N
+      ELSE
+        uvec = 0.d0
+      END IF
+      DO jc=1,oft_lagrange%nce
+        c1 = lag_rop(jc)
+        !$omp simd
+        DO jr=1,oft_lagrange%nce
+          mtmp(3,ta_ind)%m(jr,jc) = mtmp(3,ta_ind)%m(jr,jc) &
+            + (DOT_PRODUCT(lag_gopt(jr,:),ten1(:,1)) - lag_rop(jr)*uvec(1))*c1
+          mtmp(4,ta_ind)%m(jr,jc) = mtmp(4,ta_ind)%m(jr,jc) &
+            + (DOT_PRODUCT(lag_gopt(jr,:),ten1(:,2)) - lag_rop(jr)*uvec(2))*c1
+          mtmp(5,ta_ind)%m(jr,jc) = mtmp(5,ta_ind)%m(jr,jc) &
+            + (DOT_PRODUCT(lag_gopt(jr,:),ten1(:,3)) - lag_rop(jr)*uvec(3))*c1
+        END DO
+      END DO
     END IF
 !------------------------------------------------------------------------------
 ! Compute dn/dt matrix
@@ -2708,6 +2871,25 @@ do ii=1,mesh%tloc_c(ip)%n
           end do
         end do
       END IF
+      IF(xmhd_aniso.AND.xmhd_adv_b)THEN
+        c1 = -tgam_fac*u0%Ta*jac_dt*det/bmag
+        DO jc=1,oft_hcurl%nce
+          uvec = hcurl_rop(:,jc) - DOT_PRODUCT(bhat,hcurl_rop(:,jc))*bhat
+          u = c1*DOT_PRODUCT(uvec,sym_dv_b)
+          !$omp simd
+          DO jr=1,oft_lagrange%nce
+            mtmp(7,1)%m(jr,jc) = mtmp(7,1)%m(jr,jc) + lag_rop(jr)*u
+          END DO
+        END DO
+        DO jc=1,oft_hgrad%nce
+          uvec = hgrad_rop(:,jc) - DOT_PRODUCT(bhat,hgrad_rop(:,jc))*bhat
+          u = c1*DOT_PRODUCT(uvec,sym_dv_b)
+          !$omp simd
+          DO jr=1,oft_lagrange%nce
+            mtmp(7,2)%m(jr,jc) = mtmp(7,2)%m(jr,jc) + lag_rop(jr)*u
+          END DO
+        END DO
+      END IF
 !------------------------------------------------------------------------------
 ! Compute dT/dt(V) matrix (7,3:5)
 !------------------------------------------------------------------------------
@@ -2749,6 +2931,8 @@ do ii=1,mesh%tloc_c(ip)%n
       END IF
       do jc=1,oft_lagrange%nce
         uvec = lag_gop(:,jc)*c1 + u0%dTi*lag_rop(jc)*c3
+        IF(xmhd_aniso)uvec = uvec + tgam_fac*u0%Ta*(lag_gop(:,jc)/3.d0 &
+          - bhat*DOT_PRODUCT(bhat,lag_gop(:,jc)))*c3
         uvec = uvec + MATMUL(lag_gop(:,jc),umat)
         !$omp simd
         do jr=1,oft_lagrange%nce
@@ -2890,6 +3074,109 @@ do ii=1,mesh%tloc_c(ip)%n
         end do
       end do
     END IF
+!------------------------------------------------------------------------------
+! Compute anisotropic temperature coupling (7,ta_ind) and dTa/dt matrix (ta_ind,*)
+!------------------------------------------------------------------------------
+    IF(xmhd_aniso)THEN
+      !---dT/dt(Ta) matrix (7,ta_ind)
+      c1 = tgam_fac*(divv/3.d0 - b_dv_b)*jac_dt*det
+      DO jc=1,oft_lagrange%nce
+        !$omp simd
+        DO jr=1,oft_lagrange%nce
+          mtmp(7,ta_ind)%m(jr,jc) = mtmp(7,ta_ind)%m(jr,jc) + lag_rop(jr)*lag_rop(jc)*c1
+        END DO
+      END DO
+      !---dTa/dt(B_c) and dTa/dt(B_g) matrices (ta_ind,1:2)
+      IF(xmhd_adv_b)THEN
+        c1 = -3.d0*(u0%Ti - u0%Ta/3.d0)*jac_dt*det/bmag
+        DO jc=1,oft_hcurl%nce
+          uvec = hcurl_rop(:,jc) - DOT_PRODUCT(bhat,hcurl_rop(:,jc))*bhat
+          u = c1*DOT_PRODUCT(uvec,sym_dv_b)
+          !$omp simd
+          DO jr=1,oft_lagrange%nce
+            mtmp(ta_ind,1)%m(jr,jc) = mtmp(ta_ind,1)%m(jr,jc) + lag_rop(jr)*u
+          END DO
+        END DO
+        DO jc=1,oft_hgrad%nce
+          uvec = hgrad_rop(:,jc) - DOT_PRODUCT(bhat,hgrad_rop(:,jc))*bhat
+          u = c1*DOT_PRODUCT(uvec,sym_dv_b)
+          !$omp simd
+          DO jr=1,oft_lagrange%nce
+            mtmp(ta_ind,2)%m(jr,jc) = mtmp(ta_ind,2)%m(jr,jc) + lag_rop(jr)*u
+          END DO
+        END DO
+      END IF
+      !---dTa/dt(V) matrix (ta_ind,3:5)
+      c1 = jac_dt*det
+      DO jc=1,oft_lagrange%nce
+        uvec = (u0%dTa*lag_rop(jc) + (u0%Ti + u0%Ta/3.d0)*lag_gop(:,jc) &
+          - 3.d0*(u0%Ti - u0%Ta/3.d0)*bhat*DOT_PRODUCT(bhat,lag_gop(:,jc)))*c1
+        !$omp simd
+        DO jr=1,oft_lagrange%nce
+          mtmp(ta_ind,3)%m(jr,jc) = mtmp(ta_ind,3)%m(jr,jc) + lag_rop(jr)*uvec(1)
+          mtmp(ta_ind,4)%m(jr,jc) = mtmp(ta_ind,4)%m(jr,jc) + lag_rop(jr)*uvec(2)
+          mtmp(ta_ind,5)%m(jr,jc) = mtmp(ta_ind,5)%m(jr,jc) + lag_rop(jr)*uvec(3)
+        END DO
+      END DO
+      !---Collisional isotropization and diffusivity setup
+      nu_iso_coll = 0.d0
+      IF(xmhd_aniso_coll)nu_iso_coll = ion_iso_rate(u0%N,u0%Ti,mu_ion)
+      nu_iso_loc = nu_iso + nu_iso_coll
+      chi_a_par = kappa_aniso_par*den_scale/u0%N
+      chi_a_perp = kappa_aniso_perp*den_scale/u0%N
+      IF(ASSOCIATED(cond_shaping))THEN
+        chi_a_par = chi_a_par*cond_shaping(pt)
+        chi_a_perp = chi_a_perp*cond_shaping(pt)
+      END IF
+      !---dTa/dt(n) matrix (ta_ind,6) from density dependence of collisional isotropization
+      IF(xmhd_aniso_coll.AND.xmhd_adv_den)THEN
+        c1 = (nu_iso_coll*u0%Ta/u0%N)*jac_dt*det
+        DO jc=1,oft_lagrange%nce
+          !$omp simd
+          DO jr=1,oft_lagrange%nce
+            mtmp(ta_ind,6)%m(jr,jc) = mtmp(ta_ind,6)%m(jr,jc) + lag_rop(jr)*lag_rop(jc)*c1
+          END DO
+        END DO
+      END IF
+      !---dTa/dt(T) matrix (ta_ind,7)
+      c1 = divv - 3.d0*b_dv_b
+      IF(xmhd_aniso_coll)c1 = c1 - 1.5d0*nu_iso_coll*u0%Ta/u0%Ti
+      c1 = c1*jac_dt*det
+      DO jc=1,oft_lagrange%nce
+        !$omp simd
+        DO jr=1,oft_lagrange%nce
+          mtmp(ta_ind,7)%m(jr,jc) = mtmp(ta_ind,7)%m(jr,jc) + lag_rop(jr)*lag_rop(jc)*c1
+        END DO
+      END DO
+      !---dTa/dt(Ta) matrix (ta_ind,ta_ind)
+      c1 = 0.d0
+      IF(xmhd_upwind)c1 = jac_dt*det*xmhd_upwind_weight(v0_mag,he,chi_a_perp)
+      c2 = divv/3.d0 + b_dv_b + nu_iso_loc
+      c3 = jac_dt*det
+      IF(.NOT.xmhd_diss_centered)THEN
+        c1 = 2.d0*c1; c3 = 2.d0*c3
+      END IF
+      DO jc=1,oft_lagrange%nce
+        u = (lag_rop(jc)*c2 + DOT_PRODUCT(u0%V,lag_gop(:,jc)))*jac_dt*det
+        u = u + lag_rop(jc)*det
+        !---Anisotropic diffusion
+        IF((chi_a_par>0.d0).OR.(chi_a_perp>0.d0))THEN
+          uvec = ((chi_a_par-chi_a_perp)*DOT_PRODUCT(lag_gop(:,jc),bhat)*bhat &
+            + chi_a_perp*lag_gop(:,jc))*c3
+          u = u - ((chi_a_par-chi_a_perp)*DOT_PRODUCT(u0%dN,bhat)*DOT_PRODUCT(bhat,lag_gop(:,jc)) &
+            + chi_a_perp*DOT_PRODUCT(u0%dN,lag_gop(:,jc)))*c3/u0%N
+        ELSE
+          uvec = 0.d0
+        END IF
+        !---Upwinding
+        IF(xmhd_upwind)uvec = uvec + u0%V*(DOT_PRODUCT(u0%V,lag_gop(:,jc)))*c1
+        !$omp simd
+        DO jr=1,oft_lagrange%nce
+          mtmp(ta_ind,ta_ind)%m(jr,jc) = mtmp(ta_ind,ta_ind)%m(jr,jc) + lag_rop(jr)*u &
+            + DOT_PRODUCT(lag_gopt(jr,:),uvec)
+        END DO
+      END DO
+    END IF
     END IF
     !------------------------------------------------------------------------------
     ! Compute parabolized velocity operator for semi-implicit increment and/or block-Schur S_V
@@ -2941,6 +3228,10 @@ do ii=1,mesh%tloc_c(ip)%n
       IF(ASSOCIATED(mtmp(te_ind,m)%m))mtmp(te_ind,m)%m = mtmp(te_ind,m)%m/temp_scale
       IF(ASSOCIATED(mtmp(m,te_ind)%m))mtmp(m,te_ind)%m = mtmp(m,te_ind)%m*temp_scale
     END IF
+    IF((ta_ind>0).AND.(m/=ta_ind))THEN
+      IF(ASSOCIATED(mtmp(ta_ind,m)%m))mtmp(ta_ind,m)%m = mtmp(ta_ind,m)%m/temp_scale
+      IF(ASSOCIATED(mtmp(m,ta_ind)%m))mtmp(m,ta_ind)%m = mtmp(m,ta_ind)%m*temp_scale
+    END IF
     IF((n2_ind>0).AND.(m/=n2_ind))THEN
       IF(ASSOCIATED(mtmp(n2_ind,m)%m))mtmp(n2_ind,m)%m = mtmp(n2_ind,m)%m/n2_scale
       IF(ASSOCIATED(mtmp(m,n2_ind)%m))mtmp(m,n2_ind)%m = mtmp(m,n2_ind)%m*n2_scale
@@ -2958,6 +3249,7 @@ do ii=1,mesh%tloc_c(ip)%n
   CALL xmhd_rep%mat_zero_local_rows(mtmp,oft_xmhd_ops%n_bc(j_lag),6)
   CALL xmhd_rep%mat_zero_local_rows(mtmp,oft_xmhd_ops%t_bc(j_lag),7)
   IF(xmhd_two_temp)CALL xmhd_rep%mat_zero_local_rows(mtmp,oft_xmhd_ops%t_bc(j_lag),te_ind)
+  IF(xmhd_aniso)CALL xmhd_rep%mat_zero_local_rows(mtmp,oft_xmhd_ops%t_bc(j_lag),ta_ind)
   !---Combine J_VV into parabolized S_V before velocity BCs
   IF(xmhd_use_schur.AND.(.NOT.reg_solid(mesh%reg(i))))THEN
     DO vj=1,3
@@ -3093,6 +3385,7 @@ IF(build_J)THEN
   CALL fem_dirichlet_diag(oft_lagrange,Jac,oft_xmhd_ops%n_bc,6)
   CALL fem_dirichlet_diag(oft_lagrange,Jac,oft_xmhd_ops%t_bc,7)
   IF(xmhd_two_temp)CALL fem_dirichlet_diag(oft_lagrange,Jac,oft_xmhd_ops%t_bc,te_ind)
+  IF(xmhd_aniso)CALL fem_dirichlet_diag(oft_lagrange,Jac,oft_xmhd_ops%t_bc,ta_ind)
 END IF
 IF(xmhd_use_schur)THEN
   CALL fem_dirichlet_diag(oft_hcurl,Jac_B,oft_xmhd_ops%b1_bc,1)
@@ -3101,6 +3394,7 @@ IF(xmhd_use_schur)THEN
     CALL fem_dirichlet_diag(oft_lagrange,Jac_S,oft_xmhd_ops%n_bc,1)
     CALL fem_dirichlet_diag(oft_lagrange,Jac_S,oft_xmhd_ops%t_bc,2)
     IF(xmhd_two_temp)CALL fem_dirichlet_diag(oft_lagrange,Jac_S,oft_xmhd_ops%t_bc,3)
+    IF(xmhd_aniso)CALL fem_dirichlet_diag(oft_lagrange,Jac_S,oft_xmhd_ops%t_bc,3)
   END IF
 END IF
 !---Velocity BC
@@ -3358,12 +3652,13 @@ ELSE
 END IF
 !---V rows
 DO j=0,2
-  IF(xmhd_jcb)xmhd_mat_mask(3+j,1:2)=1
+  IF(xmhd_jcb.OR.(xmhd_aniso.AND.xmhd_adv_b))xmhd_mat_mask(3+j,1:2)=1
   xmhd_mat_mask(3+j,3:5)=1
   IF(xmhd_adv_den)xmhd_mat_mask(3+j,6)=1
   IF(xmhd_adv_temp)THEN
     xmhd_mat_mask(3+j,7)=1
     IF(xmhd_two_temp)xmhd_mat_mask(3+j,te_ind)=1
+    IF(xmhd_aniso)xmhd_mat_mask(3+j,ta_ind)=1
   END IF
 END DO
 !---n rows
@@ -3396,9 +3691,20 @@ IF(xmhd_adv_temp)THEN
     IF(xmhd_ohmic.AND.xmhd_adv_b)xmhd_mat_mask(7,1)=1
     IF(xmhd_ohmic.AND.xmhd_adv_den)xmhd_mat_mask(7,6)=1
   END IF
+  !---Ta rows
+  IF(xmhd_aniso)THEN
+    xmhd_mat_mask(7,ta_ind)=1
+    IF(xmhd_adv_b)xmhd_mat_mask(7,1:2)=1
+    IF(xmhd_adv_b)xmhd_mat_mask(ta_ind,1:2)=1
+    xmhd_mat_mask(ta_ind,3:5)=1
+    IF(xmhd_aniso_coll.AND.xmhd_adv_den)xmhd_mat_mask(ta_ind,6)=1
+    xmhd_mat_mask(ta_ind,7)=1
+    xmhd_mat_mask(ta_ind,ta_ind)=1
+  END IF
 ELSE
   xmhd_mat_mask(7,7)=2
   IF(xmhd_two_temp)xmhd_mat_mask(te_ind,te_ind)=2
+  IF(xmhd_aniso)xmhd_mat_mask(ta_ind,ta_ind)=2
 END IF
 !------------------------------------------------------------------------------
 ! Create matrix objects for each level
@@ -3938,14 +4244,15 @@ integer(i4), allocatable, dimension(:) :: j_lag,j_hgrad,j_hcurl
 real(r8) :: f,diff,chi_temp(4),bmag,det
 real(r8) :: mloc(3,3),goptmp(3,4),vol,eta_curr,neg_vols(3),divv,diff_tmp
 real(r8) :: bhat(3),jp0q(3),np0q,vad(3),vad_mag,he,c1,cgop(3,6),nu_tmp(3),ten1(3,3)
-real(r8) :: diag_vals(7),pt(3),pt_r,floor_tmp(3),fulltmp(40),u,uvec(3),umat(3,3),ten2(3,3),ten3(3,3)
-real(r8) :: si_ca,si_cs,si_gp0,si_dp0(3),fulltmp_ref(40)
-real(r8), allocatable, dimension(:) :: bc_loc,bg_loc,jpin_loc,te_loc,j2_loc,n2_loc
+real(r8) :: diag_vals(7),pt(3),pt_r,floor_tmp(3),fulltmp(44),u,uvec(3),umat(3,3),ten2(3,3),ten3(3,3)
+real(r8) :: si_ca,si_cs,si_gp0,si_dp0(3),fulltmp_ref(44)
+real(r8) :: b_dv_b,nu_iso_loc,chi_a_par,chi_a_perp
+real(r8), allocatable, dimension(:) :: bc_loc,bg_loc,jpin_loc,te_loc,ta_loc,j2_loc,n2_loc
 real(r8), allocatable, dimension(:,:) :: vpin_loc,lag_loc
 real(r8), target, allocatable, dimension(:) :: lag_rop
 real(r8), target, allocatable, dimension(:,:) :: lag_gop,hgrad_rop,hcurl_rop,hcurl_cop
 real(r8), pointer, contiguous, dimension(:) :: jpin,npin
-REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: bcout,bgout,nout,tout,teout,j2out,n2out,vacc
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: bcout,bgout,nout,tout,teout,taout,j2out,n2out,vacc
 real(r8), pointer, contiguous, dimension(:,:) :: vpin,vout
 real(r8), pointer, dimension(:) :: vtmp
 logical :: curved,back_step,si_ref
@@ -3990,7 +4297,7 @@ END IF
 !------------------------------------------------------------------------------
 ! Get local field values for result
 !------------------------------------------------------------------------------
-NULLIFY(bcout,bgout,nout,tout,teout,j2out,n2out)
+NULLIFY(bcout,bgout,nout,tout,teout,taout,j2out,n2out)
 CALL b%set(0.d0)
 CALL b%borrow_local(bcout,OFT_ACCESS_ACCUMULATE,1)
 CALL b%borrow_local(bgout,OFT_ACCESS_ACCUMULATE,2)
@@ -4000,6 +4307,7 @@ CALL lagrange_vector_unpack(oft_lagrange,vout,.TRUE.)
 CALL b%borrow_local(nout,OFT_ACCESS_ACCUMULATE,6)
 CALL b%borrow_local(tout,OFT_ACCESS_ACCUMULATE,7)
 IF(xmhd_two_temp)CALL b%borrow_local(teout,OFT_ACCESS_ACCUMULATE,te_ind)
+IF(xmhd_aniso)CALL b%borrow_local(taout,OFT_ACCESS_ACCUMULATE,ta_ind)
 IF(j2_ind>0)CALL b%borrow_local(j2out,OFT_ACCESS_ACCUMULATE,j2_ind)
 IF(n2_ind>0)CALL b%borrow_local(n2out,OFT_ACCESS_ACCUMULATE,n2_ind)
 !---Zero diagnostic values
@@ -4012,9 +4320,9 @@ IF(xmhd_taxis==2)ptind(2)=3
 !------------------------------------------------------------------------------
 !$omp parallel private(det,j_lag,j_hgrad,j_hcurl,lag_rop,lag_gop,hgrad_rop,hcurl_rop, &
 !$omp hcurl_cop,curved,goptmp,vol,j,m,jr,bhat,jp0q,vad,vad_mag,he,c1,cgop,divv,diff_tmp, &
-!$omp np0q,eta_curr,u,bc_loc,bg_loc,lag_loc,pt_r,vpin_loc,jpin_loc,chi_temp,te_loc, &
+!$omp np0q,eta_curr,u,bc_loc,bg_loc,lag_loc,pt_r,vpin_loc,jpin_loc,chi_temp,te_loc,ta_loc, &
 !$omp j2_loc,n2_loc,bmag,uvec,umat,pt,nu_tmp,ten1,ten2,ten3,i,ii,floor_tmp,u0,fulltmp, &
-!$omp si_ca,si_cs,si_gp0,si_dp0,fulltmp_ref,uref) &
+!$omp si_ca,si_cs,si_gp0,si_dp0,fulltmp_ref,uref,b_dv_b,nu_iso_loc,chi_a_par,chi_a_perp) &
 !$omp reduction(+:neg_vols) reduction(+:diag_vals)
 allocate(j_lag(oft_lagrange%nce),j_hgrad(oft_hgrad%nce),j_hcurl(oft_hcurl%nce))
 allocate(lag_rop(oft_lagrange%nce),lag_gop(3,oft_lagrange%nce))
@@ -4023,6 +4331,7 @@ allocate(hcurl_rop(3,oft_hcurl%nce),hcurl_cop(3,oft_hcurl%nce))
 allocate(bc_loc(oft_hcurl%nce),bg_loc(oft_hgrad%nce))
 allocate(lag_loc(oft_lagrange%nce,5))
 IF(xmhd_two_temp)allocate(te_loc(oft_lagrange%nce))
+IF(xmhd_aniso)ALLOCATE(ta_loc(oft_lagrange%nce))
 IF(j2_ind>0)allocate(j2_loc(oft_hcurl%nce))
 IF(n2_ind>0)allocate(n2_loc(oft_lagrange%nce))
 IF(back_step)allocate(vpin_loc(oft_lagrange%nce,4),jpin_loc(oft_hcurl%nce))
@@ -4047,6 +4356,7 @@ do ii=1,mesh%tloc_c(ip)%n
 !------------------------------------------------------------------------------
   bc_loc=0.d0; bg_loc=0.d0; lag_loc=0.d0
   IF(xmhd_two_temp)te_loc=0.d0
+  IF(xmhd_aniso)ta_loc=0.d0
   IF(j2_ind>0)j2_loc=0.d0
   IF(n2_ind>0)n2_loc=0.d0
   !---Lagrange elements
@@ -4084,6 +4394,7 @@ do ii=1,mesh%tloc_c(ip)%n
     divv = u0%dV(1,1)+u0%dV(2,2)+u0%dV(3,3)
     bmag = SQRT(SUM(u0%B**2)) + xmhd_B_eps
     bhat = u0%B/bmag
+    IF(xmhd_aniso)b_dv_b = DOT_PRODUCT(bhat,MATMUL(u0%dV,bhat))
     !---Reconstruct previous step fields if necessary
     vad=u0%V; vad_mag = magnitude(vad)
     np0q=u0%N; jp0q=u0%J
@@ -4306,6 +4617,16 @@ do ii=1,mesh%tloc_c(ip)%n
         umat(:,3) = umat(:,3) + vad*u*DOT_PRODUCT(u0%V,u0%dV(:,3))
       END IF
     END IF
+    !---Anisotropic pressure stress (conservative, always time-centered)
+    IF(xmhd_aniso)THEN
+      c1 = (1.d0 + te_factor)*k_boltz/m_ion
+      DO j=1,3
+        ten1(:,j) = c1*u0%Ta*bhat(j)*bhat
+        ten1(j,j) = ten1(j,j) - c1*u0%Ta/3.d0
+      END DO
+      IF(xmhd_adv_den)uvec = uvec - MATMUL(u0%dN,ten1)/u0%N
+      umat = umat + ten1
+    END IF
     !---Mass and scale
     umat = TRANSPOSE(umat)*self%dt*det
     uvec = (uvec*self%dt + u0%V)*det
@@ -4405,6 +4726,7 @@ do ii=1,mesh%tloc_c(ip)%n
       !---Compression and advection
       u = u + DOT_PRODUCT(u0%V,u0%dTi)
       u = u + divv*u0%Ti*(temp_gamma-1.d0)
+      IF(xmhd_aniso)u = u + (temp_gamma-1.d0)*u0%Ta*(divv/3.d0 - b_dv_b)
       !---Thermal conduction
       IF((self%dt>0.d0).OR.xmhd_diss_centered)THEN
         c1 = 1.d0
@@ -4474,6 +4796,50 @@ do ii=1,mesh%tloc_c(ip)%n
       end do
     END IF
 !------------------------------------------------------------------------------
+! Compute F_Ta (u)
+!------------------------------------------------------------------------------
+    IF(xmhd_aniso.AND.xmhd_adv_temp)THEN
+      u = 0.d0; uvec = 0.d0
+      !---Advection and compression / mirror drive (Guo, Tang & McDevitt 2014, Eq. 18)
+      u = u + DOT_PRODUCT(u0%V,u0%dTa)
+      u = u + (u0%Ti + u0%Ta/3.d0)*divv - 3.d0*(u0%Ti - u0%Ta/3.d0)*b_dv_b
+      !---Collisional isotropization (time-centered)
+      nu_iso_loc = nu_iso
+      IF(xmhd_aniso_coll)nu_iso_loc = nu_iso_loc + ion_iso_rate(u0%N,u0%Ti,mu_ion)
+      IF(nu_iso_loc>0.d0)u = u + nu_iso_loc*u0%Ta
+      !---Anisotropic diffusion and upwinding
+      IF((self%dt>0.d0).OR.xmhd_diss_centered)THEN
+        chi_a_par = kappa_aniso_par*den_scale/u0%N
+        chi_a_perp = kappa_aniso_perp*den_scale/u0%N
+        IF(ASSOCIATED(cond_shaping))THEN
+          chi_a_par = chi_a_par*cond_shaping(pt)
+          chi_a_perp = chi_a_perp*cond_shaping(pt)
+        END IF
+        c1 = 1.d0
+        IF(.NOT.xmhd_diss_centered)c1 = 2.d0
+        IF((chi_a_par>0.d0).OR.(chi_a_perp>0.d0))THEN
+          uvec = uvec + ((chi_a_par-chi_a_perp)*bhat*DOT_PRODUCT(bhat,u0%dTa) &
+            + chi_a_perp*u0%dTa)*c1
+          u = u - ((chi_a_par-chi_a_perp)*DOT_PRODUCT(u0%dN,bhat)*DOT_PRODUCT(bhat,u0%dTa) &
+            + chi_a_perp*DOT_PRODUCT(u0%dN,u0%dTa))*c1/u0%N
+        END IF
+        !---Upwinding
+        IF(xmhd_upwind)THEN
+          c1 = xmhd_upwind_weight(vad_mag,he,chi_a_perp)
+          IF(.NOT.xmhd_diss_centered)c1 = 2.d0*c1
+          uvec = uvec + vad*c1*DOT_PRODUCT(u0%V,u0%dTa)
+        END IF
+      END IF
+      !---Mass and scale (Ta is signed: no positivity floor)
+      uvec = uvec*self%dt*det
+      u = (u*self%dt + u0%Ta)*det
+      !---Add contributions
+      DO jr=1,oft_lagrange%nce
+        ta_loc(jr) = ta_loc(jr) + lag_rop(jr)*u &
+          + DOT_PRODUCT(lag_gop(:,jr),uvec)
+      END DO
+    END IF
+!------------------------------------------------------------------------------
 ! End quadrature loop
 !------------------------------------------------------------------------------
   end do
@@ -4499,6 +4865,7 @@ do ii=1,mesh%tloc_c(ip)%n
       IF(xmhd_adv_temp)THEN
         tout(j_lag(jr)) = tout(j_lag(jr)) + lag_loc(jr,5)/temp_scale
         IF(xmhd_two_temp)teout(j_lag(jr)) = teout(j_lag(jr)) + te_loc(jr)/temp_scale
+        IF(xmhd_aniso)taout(j_lag(jr)) = taout(j_lag(jr)) + ta_loc(jr)/temp_scale
       END IF
       IF(n2_ind>0)n2out(j_lag(jr)) = n2out(j_lag(jr)) + n2_loc(jr)/n2_scale
     END DO
@@ -4512,6 +4879,7 @@ deallocate(lag_rop,lag_gop,hgrad_rop)
 deallocate(hcurl_rop,hcurl_cop)
 deallocate(bc_loc,bg_loc,lag_loc)
 IF(xmhd_two_temp)deallocate(te_loc)
+IF(xmhd_aniso)DEALLOCATE(ta_loc)
 IF(n2_ind>0)DEALLOCATE(n2_loc)
 IF(j2_ind>0)DEALLOCATE(j2_loc)
 IF(back_step)deallocate(vpin_loc,jpin_loc)
@@ -4526,6 +4894,7 @@ CALL fem_dirichlet_vec(oft_hgrad,full_interp%bgrad_loc,bgout,oft_xmhd_ops%b2_bc)
 CALL fem_dirichlet_vec(oft_lagrange,full_interp%lf_loc(:,4),nout,oft_xmhd_ops%n_bc)
 CALL fem_dirichlet_vec(oft_lagrange,full_interp%lf_loc(:,5),tout,oft_xmhd_ops%t_bc)
 IF(xmhd_two_temp)CALL fem_dirichlet_vec(oft_lagrange,full_interp%Te_loc,teout,oft_xmhd_ops%t_bc)
+IF(xmhd_aniso)CALL fem_dirichlet_vec(oft_lagrange,full_interp%Ta_loc,taout,oft_xmhd_ops%t_bc)
 !---Velocity BC
 IF(xmhd_vbcdir)THEN
   !$omp parallel do private(j,mloc)
@@ -4556,6 +4925,7 @@ CALL b%release_local(bcout,OFT_ACCESS_ACCUMULATE,.FALSE.,1)
 CALL b%release_local(bgout,OFT_ACCESS_ACCUMULATE,.FALSE.,2)
 CALL b%release_local(nout,OFT_ACCESS_ACCUMULATE,.FALSE.,6)
 IF(xmhd_two_temp)CALL b%release_local(teout,OFT_ACCESS_ACCUMULATE,.FALSE.,te_ind)
+IF(xmhd_aniso)CALL b%release_local(taout,OFT_ACCESS_ACCUMULATE,.FALSE.,ta_ind)
 IF(n2_ind>0)CALL b%release_local(n2out,OFT_ACCESS_ACCUMULATE,.FALSE.,n2_ind)
 IF(j2_ind>0)CALL b%release_local(j2out,OFT_ACCESS_ACCUMULATE,.FALSE.,j2_ind)
 CALL b%release_local(tout,OFT_ACCESS_ACCUMULATE,.TRUE.,7) ! Completes accumulation (sum across seams)
@@ -4591,15 +4961,15 @@ subroutine xmhd_massmatrix_apply(self,a,b)
 class(oft_xmhd_massmatrix), intent(inout) :: self !< Mass matrix object
 class(oft_vector), target, intent(inout) :: a !< Source field
 class(oft_vector), intent(inout) :: b !< Result of metric function
-real(r8), allocatable :: bc_loc(:),bg_loc(:),te_loc(:),lag_loc(:,:)
+real(r8), allocatable :: bc_loc(:),bg_loc(:),te_loc(:),ta_loc(:),lag_loc(:,:)
 integer(i4) :: i,ii,ip,j,m,jr,jc,jp,ptind(2)
 integer(i4), allocatable :: j_lag(:),j_hgrad(:),j_hcurl(:)
 real(r8), target, allocatable :: lag_rop(:),hgrad_rop(:,:),hcurl_rop(:,:),hcurl_cop(:,:)
-REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: neqin,bcout,bgout,nout,tout,teout,vacc
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: neqin,bcout,bgout,nout,tout,teout,taout,vacc
 real(r8), pointer, contiguous, dimension(:,:) :: vout
 real(r8), pointer, dimension(:) :: vtmp
-real(r8) :: mloc(3,3),goptmp(3,4),vol,f,det,cgop(3,6),fulltmp(40)
-real(r8) :: neq,diag_vals(7),pt(3),pt_r,fulltmp_eq(40),si_ca,si_cs,si_gp0,si_dp0(3),si_f(3),umat(3,3)
+real(r8) :: mloc(3,3),goptmp(3,4),vol,f,det,cgop(3,6),fulltmp(44)
+real(r8) :: neq,diag_vals(7),pt(3),pt_r,fulltmp_eq(44),si_ca,si_cs,si_gp0,si_dp0(3),si_f(3),umat(3,3)
 logical :: curved,neq_present,build_si
 type(oft_quad_type), pointer :: quad
 TYPE(xmhd_interp) :: full_interp,eq_interp
@@ -4627,7 +4997,7 @@ END IF
 !------------------------------------------------------------------------------
 ! Get local field values for result
 !------------------------------------------------------------------------------
-NULLIFY(bcout,bgout,nout,tout,teout)
+NULLIFY(bcout,bgout,nout,tout,teout,taout)
 CALL b%set(0.d0)
 CALL b%borrow_local(bcout,OFT_ACCESS_ACCUMULATE,1)
 CALL b%borrow_local(bgout,OFT_ACCESS_ACCUMULATE,2)
@@ -4637,6 +5007,7 @@ CALL lagrange_vector_unpack(oft_lagrange,vout,.TRUE.)
 CALL b%borrow_local(nout,OFT_ACCESS_ACCUMULATE,6)
 CALL b%borrow_local(tout,OFT_ACCESS_ACCUMULATE,7)
 IF(xmhd_two_temp)CALL b%borrow_local(teout,OFT_ACCESS_ACCUMULATE,te_ind)
+IF(xmhd_aniso)CALL b%borrow_local(taout,OFT_ACCESS_ACCUMULATE,ta_ind)
 !---Zero diagnostic values
 diag_vals=0.d0
 ptind=(/1,2/)
@@ -4646,7 +5017,7 @@ IF(xmhd_taxis==2)ptind(2)=3
 ! Apply metric function
 !------------------------------------------------------------------------------
 !$omp parallel private(det,j_lag,j_hgrad,j_hcurl,lag_rop,hgrad_rop,hcurl_rop, &
-!$omp hcurl_cop,u0,curved,goptmp,vol,j,m,jr,neq,pt,pt_r,cgop,bc_loc,bg_loc,te_loc, &
+!$omp hcurl_cop,u0,curved,goptmp,vol,j,m,jr,neq,pt,pt_r,cgop,bc_loc,bg_loc,te_loc,ta_loc, &
 !$omp lag_loc,i,ii,fulltmp,fulltmp_eq,ueq,si_ca,si_cs,si_gp0,si_dp0,si_f,umat) reduction(+:diag_vals)
 allocate(j_lag(oft_lagrange%nce),j_hgrad(oft_hgrad%nce),j_hcurl(oft_hcurl%nce))
 allocate(lag_rop(oft_lagrange%nce),hgrad_rop(3,oft_hgrad%nce),hcurl_rop(3,oft_hcurl%nce))
@@ -4654,6 +5025,7 @@ allocate(hcurl_cop(3,oft_hcurl%nce))
 allocate(bc_loc(oft_hcurl%nce),bg_loc(oft_hgrad%nce))
 allocate(lag_loc(oft_lagrange%nce,5))
 IF(xmhd_two_temp)allocate(te_loc(oft_lagrange%nce))
+IF(xmhd_aniso)ALLOCATE(ta_loc(oft_lagrange%nce))
 !---Setup caching
 xmhd_lag_rop=>lag_rop
 ALLOCATE(xmhd_lag_gop(3,oft_lagrange%nce))
@@ -4674,6 +5046,7 @@ do ii=1,mesh%tloc_c(ip)%n
   !---Init local entries
   bc_loc=0.d0; bg_loc=0.d0; lag_loc=0.d0
   IF(xmhd_two_temp)te_loc=0.d0
+  IF(xmhd_aniso)ta_loc=0.d0
 !------------------------------------------------------------------------------
 ! Quadrature Loop
 !------------------------------------------------------------------------------
@@ -4744,6 +5117,7 @@ do ii=1,mesh%tloc_c(ip)%n
       IF(xmhd_adv_den)lag_loc(jr,4) = lag_loc(jr,4) + lag_rop(jr)*u0%N*det
       IF(xmhd_adv_temp)lag_loc(jr,5) = lag_loc(jr,5) + lag_rop(jr)*u0%Ti*det
       IF(xmhd_two_temp)te_loc(jr) = te_loc(jr) + lag_rop(jr)*u0%Te*det
+      IF(xmhd_aniso.AND.xmhd_adv_temp)ta_loc(jr) = ta_loc(jr) + lag_rop(jr)*u0%Ta*det
     end do
     !---Semi-implicit modified velocity mass s*jac_dt^2*W(u_eq)*dV
     IF(build_si)THEN
@@ -4778,6 +5152,7 @@ do ii=1,mesh%tloc_c(ip)%n
     IF(xmhd_adv_den)nout(j_lag(jr)) = nout(j_lag(jr)) + lag_loc(jr,4)/den_scale
     IF(xmhd_adv_temp)tout(j_lag(jr)) = tout(j_lag(jr)) + lag_loc(jr,5)/temp_scale
     IF(xmhd_two_temp)teout(j_lag(jr)) = teout(j_lag(jr)) + te_loc(jr)/temp_scale
+    IF(xmhd_aniso.AND.xmhd_adv_temp)taout(j_lag(jr)) = taout(j_lag(jr)) + ta_loc(jr)/temp_scale
   end do
   !$omp end critical(xmhderr_red)
 end do
@@ -4787,6 +5162,7 @@ deallocate(j_lag,j_hgrad,j_hcurl)
 deallocate(lag_rop,hgrad_rop,hcurl_rop,hcurl_cop)
 deallocate(bc_loc,bg_loc,lag_loc)
 IF(xmhd_two_temp)deallocate(te_loc)
+IF(xmhd_aniso)DEALLOCATE(ta_loc)
 DEALLOCATE(xmhd_lag_gop)
 NULLIFY(xmhd_lag_rop,xmhd_hgrad_rop,xmhd_hcurl_rop,xmhd_hcurl_cop)
 !$omp end parallel
@@ -4799,6 +5175,7 @@ CALL fem_dirichlet_vec(oft_hgrad,full_interp%bgrad_loc,bgout,oft_xmhd_ops%b2_bc)
 CALL fem_dirichlet_vec(oft_lagrange,full_interp%lf_loc(:,4),nout,oft_xmhd_ops%n_bc)
 CALL fem_dirichlet_vec(oft_lagrange,full_interp%lf_loc(:,5),tout,oft_xmhd_ops%t_bc)
 IF(xmhd_two_temp)CALL fem_dirichlet_vec(oft_lagrange,full_interp%Te_loc,teout,oft_xmhd_ops%t_bc)
+IF(xmhd_aniso)CALL fem_dirichlet_vec(oft_lagrange,full_interp%Ta_loc,taout,oft_xmhd_ops%t_bc)
 !------------------------------------------------------------------------------
 ! Velocity BC
 !------------------------------------------------------------------------------
@@ -4832,6 +5209,7 @@ CALL b%release_local(bcout,OFT_ACCESS_ACCUMULATE,.FALSE.,1)
 CALL b%release_local(bgout,OFT_ACCESS_ACCUMULATE,.FALSE.,2)
 CALL b%release_local(nout,OFT_ACCESS_ACCUMULATE,.FALSE.,6)
 IF(xmhd_two_temp)CALL b%release_local(teout,OFT_ACCESS_ACCUMULATE,.FALSE.,te_ind)
+IF(xmhd_aniso)CALL b%release_local(taout,OFT_ACCESS_ACCUMULATE,.FALSE.,ta_ind)
 CALL b%release_local(tout,OFT_ACCESS_ACCUMULATE,.TRUE.,7) ! Completes accumulation (sum across seams)
 !---Pack diagnostics
 diag_vals(2)=diag_vals(2)
@@ -4860,7 +5238,7 @@ real(r8), target, allocatable :: lag_rop(:),hgrad_rop(:,:),hcurl_rop(:,:),hcurl_
 real(r8), pointer, contiguous, dimension(:) :: neqin
 real(r8), pointer, contiguous, dimension(:,:) :: vout
 real(r8), pointer, dimension(:) :: vtmp
-real(r8) :: mloc(3,3),goptmp(3,4),vol,f,det,cgop(3,6),fulltmp(40)
+real(r8) :: mloc(3,3),goptmp(3,4),vol,f,det,cgop(3,6),fulltmp(44)
 real(r8) :: neq,pt(3),pt_r
 logical :: curved,neq_present
 type(oft_quad_type), pointer :: quad
@@ -4987,6 +5365,10 @@ IF(xmhd_two_temp)THEN
   ML_xmhd_rep%nfields=ML_xmhd_rep%nfields+1
   te_ind=ML_xmhd_rep%nfields
 END IF
+IF(xmhd_aniso)THEN
+  ML_xmhd_rep%nfields=ML_xmhd_rep%nfields+1
+  ta_ind=ML_xmhd_rep%nfields
+END IF
 IF(d2_dens>0.d0)THEN
   ML_xmhd_rep%nfields=ML_xmhd_rep%nfields+1
   n2_ind=ML_xmhd_rep%nfields
@@ -5014,6 +5396,10 @@ ML_xmhd_rep%field_tags(7)='T'
 IF(xmhd_two_temp)THEN
   ML_xmhd_rep%ml_fields(te_ind)%ml=>xmhd_ML_lagrange
   ML_xmhd_rep%field_tags(te_ind)='Te'
+END IF
+IF(xmhd_aniso)THEN
+  ML_xmhd_rep%ml_fields(ta_ind)%ml=>xmhd_ML_lagrange
+  ML_xmhd_rep%field_tags(ta_ind)='Ta'
 END IF
 IF(n2_ind>0)THEN
   ML_xmhd_rep%ml_fields(n2_ind)%ml=>xmhd_ML_lagrange
@@ -5069,6 +5455,10 @@ IF(xmhd_use_schur)THEN
       xmhd_schur_ns=xmhd_schur_ns+1
       xmhd_schur_s_fields(xmhd_schur_ns)=te_ind
     END IF
+    IF(xmhd_aniso)THEN
+      xmhd_schur_ns=xmhd_schur_ns+1
+      xmhd_schur_s_fields(xmhd_schur_ns)=ta_ind
+    END IF
     IF(n2_ind>0)THEN
       xmhd_schur_ns=xmhd_schur_ns+1
       xmhd_schur_s_fields(xmhd_schur_ns)=n2_ind
@@ -5083,6 +5473,10 @@ IF(xmhd_use_schur)THEN
     IF(xmhd_two_temp)THEN
       ML_schur_S%ml_fields(3)%ml=>xmhd_ML_lagrange
       ML_schur_S%field_tags(3)='Te'
+    END IF
+    IF(xmhd_aniso)THEN
+      ML_schur_S%ml_fields(3)%ml=>xmhd_ML_lagrange
+      ML_schur_S%field_tags(3)='Ta'
     END IF
     IF(n2_ind>0)THEN
       ML_schur_S%ml_fields(xmhd_schur_ns)%ml=>xmhd_ML_lagrange
@@ -5151,6 +5545,7 @@ CALL self%u%get_local(self%bgrad_loc,2)
 IF(.NOT.ASSOCIATED(self%lf_loc))THEN
   ALLOCATE(self%lf_loc(self%lag_rep%ne,5))
   IF(xmhd_two_temp)ALLOCATE(self%Te_loc(self%lag_rep%ne))
+  IF(xmhd_aniso)ALLOCATE(self%Ta_loc(self%lag_rep%ne))
   IF(j2_ind>0)ALLOCATE(self%J2_loc(self%curl_rep%ne))
   IF(n2_ind>0)ALLOCATE(self%N2_loc(self%lag_rep%ne))
 END IF
@@ -5166,6 +5561,7 @@ CALL self%u%get_local(vtmp,6)
 vtmp=>self%lf_loc(:,5)
 CALL self%u%get_local(vtmp,7)
 IF(xmhd_two_temp)CALL self%u%get_local(self%Te_loc,te_ind)
+IF(xmhd_aniso)CALL self%u%get_local(self%Ta_loc,ta_ind)
 IF(j2_ind>0)CALL self%u%get_local(self%J2_loc,j2_ind)
 IF(n2_ind>0)CALL self%u%get_local(self%N2_loc,n2_ind)
 !---Allocate thread cache
@@ -5176,6 +5572,7 @@ IF(.NOT.ASSOCIATED(self%cache))THEN
     ALLOCATE(self%cache(i)%bgrad(self%grad_rep%nce))
     ALLOCATE(self%cache(i)%lf(self%lag_rep%nce,5))
     IF(xmhd_two_temp)ALLOCATE(self%cache(i)%Te(self%lag_rep%nce))
+    IF(xmhd_aniso)ALLOCATE(self%cache(i)%Ta(self%lag_rep%nce))
     IF(j2_ind>0)ALLOCATE(self%cache(i)%J2(self%curl_rep%nce))
     IF(n2_ind>0)ALLOCATE(self%cache(i)%N2(self%lag_rep%nce))
     self%cache(i)%cell=-1
@@ -5183,6 +5580,7 @@ IF(.NOT.ASSOCIATED(self%cache))THEN
     self%cache(i)%bgrad=0.d0
     self%cache(i)%lf=0.d0
     IF(xmhd_two_temp)self%cache(i)%Te=0.d0
+    IF(xmhd_aniso)self%cache(i)%Ta=0.d0
     IF(j2_ind>0)self%cache(i)%J2=0.d0
     IF(n2_ind>0)self%cache(i)%N2=0.d0
   END DO
@@ -5198,6 +5596,7 @@ INTEGER(i4) :: i
 IF(ASSOCIATED(self%bgrad_loc))THEN
   DEALLOCATE(self%bgrad_loc,self%bcurl_loc,self%lf_loc)
   IF(xmhd_two_temp)DEALLOCATE(self%Te_loc)
+  IF(xmhd_aniso)DEALLOCATE(self%Ta_loc)
   IF(j2_ind>0)DEALLOCATE(self%J2_loc)
   IF(n2_ind>0)DEALLOCATE(self%N2_loc)
 END IF
@@ -5207,6 +5606,7 @@ IF(ASSOCIATED(self%cache))THEN
     DEALLOCATE(self%cache(i)%bgrad)
     DEALLOCATE(self%cache(i)%lf)
     IF(xmhd_two_temp)DEALLOCATE(self%cache(i)%Te)
+    IF(xmhd_aniso)DEALLOCATE(self%cache(i)%Ta)
     IF(j2_ind>0)DEALLOCATE(self%cache(i)%J2)
     IF(n2_ind>0)DEALLOCATE(self%cache(i)%N2)
   END DO
@@ -5222,10 +5622,10 @@ class(xmhd_interp), intent(inout) :: self !< Interpolation object
 integer(i4), intent(in) :: cell !< Cell for interpolation
 real(r8), intent(in) :: f(:) !< Position in cell in logical coord [4]
 real(r8), intent(in) :: gop(3,4) !< Logical gradient vectors at f [3,4]
-real(r8), intent(out) :: val(:) !< Reconstructed field at f [26-40, depending on enabled fields]
+real(r8), intent(out) :: val(:) !< Reconstructed field at f [26-44, depending on enabled fields]
 integer(i4), allocatable :: j(:)
 integer(i4) :: jc,k
-real(r8) :: b0(3),j0(3),cgop(3,6),Te,dTe(3),tmp,vtmp(3)
+real(r8) :: b0(3),j0(3),cgop(3,6),Te,dTe(3),Ta,dTa(3),tmp,vtmp(3)
 real(r8) :: N2,dN2(3),J2(3),J2c(3),lf0(5),dlf0(3,5)
 real(r8), allocatable :: lag_rop(:),lag_gop(:,:)
 real(r8), allocatable :: hcurl_rop(:,:),hcurl_cop(:,:),hgrad_rop(:,:)
@@ -5254,6 +5654,7 @@ IF(tloc%cell/=cell)THEN
   do jc=1,self%lag_rep%nce
     tloc%lf(jc,:)=self%lf_loc(j(jc),:)
     IF(xmhd_two_temp)tloc%Te(jc)=self%Te_loc(j(jc))
+    IF(xmhd_aniso)tloc%Ta(jc)=self%Ta_loc(j(jc))
     IF(n2_ind>0)tloc%N2(jc)=self%N2_loc(j(jc))
   end do
   deallocate(j)
@@ -5262,6 +5663,7 @@ END IF
 !---
 lf0=0.d0; dlf0=0.d0; b0=0.d0; j0=0.d0;
 Te=0.d0; dTe=0.d0
+Ta=0.d0; dTa=0.d0
 N2=0.d0; dN2=0.d0
 J2=0.d0; J2c=0.d0
 IF(ASSOCIATED(xmhd_lag_rop))THEN
@@ -5282,6 +5684,13 @@ IF(ASSOCIATED(xmhd_lag_rop))THEN
     DO jc=1,self%lag_rep%nce
       Te = Te + tloc%Te(jc)*xmhd_lag_rop(jc)
       dTe = dTe + tloc%Te(jc)*xmhd_lag_gop(:,jc)
+    END DO
+  END IF
+  IF(xmhd_aniso)THEN
+    !!$omp simd reduction(+:Ta,dTa)
+    DO jc=1,self%lag_rep%nce
+      Ta = Ta + tloc%Ta(jc)*xmhd_lag_rop(jc)
+      dTa = dTa + tloc%Ta(jc)*xmhd_lag_gop(:,jc)
     END DO
   END IF
   IF(n2_ind>0)THEN
@@ -5330,6 +5739,13 @@ ELSE
     DO jc=1,self%lag_rep%nce
       Te = Te + tloc%Te(jc)*lag_rop(jc)
       dTe = dTe + tloc%Te(jc)*lag_gop(:,jc)
+    END DO
+  END IF
+  IF(xmhd_aniso)THEN
+    !!$omp simd reduction(+:Ta,dTa)
+    DO jc=1,self%lag_rep%nce
+      Ta = Ta + tloc%Ta(jc)*lag_rop(jc)
+      dTa = dTa + tloc%Ta(jc)*lag_gop(:,jc)
     END DO
   END IF
   IF(n2_ind>0)THEN
@@ -5390,13 +5806,17 @@ IF(j2_ind>0)THEN
   val(35:37) = J2
   val(38:40) = J2c
 END IF
+IF(xmhd_aniso)THEN
+  val(41) = Ta
+  val(42:44) = dTa
+END IF
 DEBUG_STACK_POP
 end subroutine xmhd_interp_apply
 !------------------------------------------------------------------------------
 !> Unpack interpolation fields into xMHD field structure
 !------------------------------------------------------------------------------
 subroutine xmhd_interp_unpack(vals,vloc)
-real(r8), intent(in) :: vals(40) !< Packed fields [40]
+real(r8), intent(in) :: vals(44) !< Packed fields [44]
 type(xmhd_loc_values), intent(out) :: vloc !< Unpacked fields
 !---Unpack
 vloc%V = vals(1:3)*vel_scale
@@ -5416,6 +5836,11 @@ END IF
 IF(j2_ind>0)THEN
   vloc%J2 = vals(35:37)*j2_scale
   vloc%J2c = vals(38:40)*j2_scale
+END IF
+IF(xmhd_aniso)THEN
+  vloc%Ta = vals(41)*temp_scale; vloc%dTa = vals(42:44)*temp_scale
+ELSE
+  vloc%Ta = 0.d0; vloc%dTa = 0.d0
 END IF
 end subroutine xmhd_interp_unpack
 !------------------------------------------------------------------------------
@@ -5456,6 +5881,7 @@ nfields=26
 IF(xmhd_two_temp)nfields=30
 IF(n2_ind>0)nfields=34
 IF(j2_ind>0)nfields=40
+IF(xmhd_aniso)nfields=44
 do i=levelin,minlev,-1
   call xmhd_set_level(i)
 !------------------------------------------------------------------------------
@@ -5599,6 +6025,11 @@ IF(scale_tmp/=temp_scale)THEN
     stmp=stmp*scale_tmp/temp_scale
     CALL u%restore_local(stmp, te_ind)
   END IF
+  IF(xmhd_aniso)THEN
+    CALL u%get_local(stmp, ta_ind)
+    stmp=stmp*scale_tmp/temp_scale
+    CALL u%restore_local(stmp, ta_ind)
+  END IF
   DEALLOCATE(stmp)
 END IF
 IF(rst_version>2)THEN
@@ -5671,16 +6102,20 @@ IF(ASSOCIATED(sub_fields%Ti))THEN
   CALL sub_fields%Ti%get_slice(vals)
   CALL u%restore_slice(vals,7)
 END IF
-IF(ASSOCIATED(sub_fields%Te))THEN
+IF((te_ind>0).AND.ASSOCIATED(sub_fields%Te))THEN
   CALL sub_fields%Te%get_slice(vals)
   CALL u%restore_slice(vals,te_ind)
 END IF
-IF(ASSOCIATED(sub_fields%N2))THEN
+IF((ta_ind>0).AND.ASSOCIATED(sub_fields%Ta))THEN
+  CALL sub_fields%Ta%get_slice(vals)
+  CALL u%restore_slice(vals,ta_ind)
+END IF
+IF((n2_ind>0).AND.ASSOCIATED(sub_fields%N2))THEN
   CALL sub_fields%N2%get_slice(vals)
   CALL u%restore_slice(vals,n2_ind)
 END IF
 IF(ASSOCIATED(vals))DEALLOCATE(vals)
-IF(ASSOCIATED(sub_fields%J2))THEN
+IF((j2_ind>0).AND.ASSOCIATED(sub_fields%J2))THEN
   CALL sub_fields%J2%get_slice(vals)
   CALL u%restore_slice(vals,j2_ind)
   DEALLOCATE(vals)
@@ -5725,16 +6160,21 @@ IF(ASSOCIATED(sub_fields%Ti))THEN
   CALL sub_fields%Ti%restore_slice(vals)
 END IF
 !---Extract electron temperature field
-IF(ASSOCIATED(sub_fields%Te))THEN
+IF((te_ind>0).AND.ASSOCIATED(sub_fields%Te))THEN
   CALL u%get_slice(vals,te_ind)
   CALL sub_fields%Te%restore_slice(vals)
 END IF
-IF(ASSOCIATED(sub_fields%N2))THEN
+!---Extract temperature anisotropy field
+IF((ta_ind>0).AND.ASSOCIATED(sub_fields%Ta))THEN
+  CALL u%get_slice(vals,ta_ind)
+  CALL sub_fields%Ta%restore_slice(vals)
+END IF
+IF((n2_ind>0).AND.ASSOCIATED(sub_fields%N2))THEN
   CALL u%get_slice(vals,n2_ind)
   CALL sub_fields%N2%restore_slice(vals)
 END IF
 IF(ASSOCIATED(vals))DEALLOCATE(vals)
-IF(ASSOCIATED(sub_fields%J2))THEN
+IF((j2_ind>0).AND.ASSOCIATED(sub_fields%J2))THEN
   CALL u%get_slice(vals,j2_ind)
   CALL sub_fields%J2%restore_slice(vals)
   DEALLOCATE(vals)
@@ -5869,6 +6309,13 @@ IF(te_ind>0)THEN
   END WHERE
   CALL acors%restore_local(vtmp,iblock=te_ind)
 END IF
+IF(ta_ind>0)THEN
+  CALL acors%get_local(vtmp,iblock=ta_ind)
+  WHERE(oft_xmhd_ops%t_bc)
+    vtmp = 0.d0
+  END WHERE
+  CALL acors%restore_local(vtmp,iblock=ta_ind)
+END IF
 DEALLOCATE(vtmp)
 DEBUG_STACK_POP
 end subroutine oft_xmhd_inject
@@ -5928,7 +6375,7 @@ real(r8) :: fac,lramp,tflux,tcurr,t,tp,td
 real(r8) :: ndens
 !---
 TYPE(xdmf_plot_file) :: xdmf
-LOGICAL :: rst,first
+LOGICAL :: rst,first,aniso_found
 character(LEN=XMHD_RST_LEN) :: rst_char
 CHARACTER(LEN=OFT_PATH_SLEN) :: file_tmp,file_prev
 !---Input variables
@@ -5994,6 +6441,8 @@ END IF
 !---Check for optional fields
 IF(oft_file_exist(file_tmp))THEN
   xmhd_two_temp=hdf5_field_exist(file_tmp,'U_Te')
+  aniso_found=hdf5_field_exist(file_tmp,'U_Ta')
+  xmhd_aniso=aniso_found
   IF(hdf5_field_exist(file_tmp,'U_n2'))d2_dens=1.d0
   IF(hdf5_field_exist(file_tmp,'U_j2'))eta_hyper=1.d0
 ELSE
@@ -6002,6 +6451,7 @@ END IF
 IF(oft_env%head_proc)THEN
   WRITE(*,'(4X,A,L1)')'Linear   = ',linear
   WRITE(*,'(4X,A,L1)')'Te found = ',xmhd_two_temp
+  WRITE(*,'(4X,A,L1)')'Ta found = ',xmhd_aniso
   WRITE(*,'(4X,A,L1)')'N2 found = ',(d2_dens>0.d0)
   WRITE(*,'(4X,A,L1)')'J2 found = ',(eta_hyper>0.d0)
   WRITE(*,'(A)')'============================'
@@ -6011,6 +6461,7 @@ END IF
 ! Read-in run parameters (only `rst_freq` is used)
 !------------------------------------------------------------------------------
 CALL xmhd_read_settings(dt_run,lin_tol,nl_tol,rst_ind,nsteps,rst_freq,nclean,maxextrap,ittarget,nl_update)
+xmhd_aniso=aniso_found
 rst_ind=rst_start
 nsteps=rst_end
 !------------------------------------------------------------------------------
@@ -6041,6 +6492,7 @@ call xmhd_ML_vlagrange%vec_create(sub_fields%V)
 call xmhd_ML_lagrange%vec_create(sub_fields%Ne)
 call xmhd_ML_lagrange%vec_create(sub_fields%Ti)
 IF(xmhd_two_temp)call xmhd_ML_lagrange%vec_create(sub_fields%Te)
+IF(xmhd_aniso)CALL xmhd_ML_lagrange%vec_create(sub_fields%Ta)
 IF(n2_ind>0)call xmhd_ML_lagrange%vec_create(sub_fields%N2)
 IF(j2_ind>0)call xmhd_ML_hcurl%vec_create(sub_fields%J2)
 !------------------------------------------------------------------------------
@@ -6067,6 +6519,7 @@ IF(linear)THEN
   CALL sub_fields%Ne%scale(den_scale)
   CALL sub_fields%Ti%scale(temp_scale)
   IF(xmhd_two_temp)CALL sub_fields%Te%scale(temp_scale)
+  IF(xmhd_aniso)CALL sub_fields%Ta%scale(temp_scale)
 !------------------------------------------------------------------------------
 ! Extract density and plot
 !------------------------------------------------------------------------------
@@ -6083,6 +6536,11 @@ IF(linear)THEN
   IF(xmhd_two_temp)THEN
     CALL sub_fields%Te%get_local(vals)
     CALL mesh%save_vertex_scalar(vals,xdmf,'Te0')
+  END IF
+  !---Temperature anisotropy
+  IF(xmhd_aniso)THEN
+    CALL sub_fields%Ta%get_local(vals)
+    CALL mesh%save_vertex_scalar(vals,xdmf,'Ta0')
   END IF
 !------------------------------------------------------------------------------
 ! Extract velocity and plot
@@ -6239,6 +6697,7 @@ DO
       CALL sub_fields%Ne%scale(den_scale)
       CALL sub_fields%Ti%scale(temp_scale)
       IF(xmhd_two_temp)CALL sub_fields%Te%scale(temp_scale)
+      IF(xmhd_aniso)CALL sub_fields%Ta%scale(temp_scale)
       IF(n2_ind>0)CALL sub_fields%N2%scale(n2_scale)
       IF(j2_ind>0)CALL sub_fields%J2%scale(j2_scale)
 !------------------------------------------------------------------------------
@@ -6271,6 +6730,11 @@ DO
       IF(xmhd_two_temp)THEN
         CALL sub_fields%Te%get_local(vals)
         CALL mesh%save_vertex_scalar(vals,xdmf,'Te')
+      END IF
+      !---Temperature anisotropy
+      IF(xmhd_aniso)THEN
+        CALL sub_fields%Ta%get_local(vals)
+        CALL mesh%save_vertex_scalar(vals,xdmf,'Ta')
       END IF
 !------------------------------------------------------------------------------
 ! Extract velocity and plot
@@ -6379,6 +6843,10 @@ DEALLOCATE(sub_fields%B,sub_fields%V,sub_fields%Ne,sub_fields%Ti)
 IF(xmhd_two_temp)THEN
   CALL sub_fields%Te%delete
   DEALLOCATE(sub_fields%Te)
+END IF
+IF(xmhd_aniso)THEN
+  CALL sub_fields%Ta%delete
+  DEALLOCATE(sub_fields%Ta)
 END IF
 IF(n2_ind>0)THEN
   CALL sub_fields%N2%delete
@@ -6592,7 +7060,7 @@ CALL acors%get_local(vtmp,iblock=2)
 WHERE(oft_xmhd_ops_ML(lev)%t_bc)
   vtmp = 0.d0
 END WHERE
-IF(xmhd_two_temp)THEN
+IF(xmhd_two_temp.OR.xmhd_aniso)THEN
   CALL acors%restore_local(vtmp,iblock=2,wait=.TRUE.)
   CALL acors%get_local(vtmp,iblock=3)
   WHERE(oft_xmhd_ops_ML(lev)%t_bc)

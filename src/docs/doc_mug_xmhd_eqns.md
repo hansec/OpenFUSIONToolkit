@@ -24,6 +24,7 @@ Runtime options referenced below are set in the `xmhd_options` group of the inpu
 | \f$ n \f$   | Lagrange | m^-3 | Stored scaled by `den_scale` |
 | \f$ T_i \f$ | Lagrange | eV | Ion temperature, stored scaled by `temp_scale` |
 | \f$ T_e \f$ | Lagrange | eV | Electron temperature, stored scaled by `temp_scale` (two-temperature model only, enabled by passing `Te` in the initial fields to \ref xmhd::xmhd_run "xmhd_run") |
+| \f$ T_a \f$ | Lagrange | eV | Temperature anisotropy \f$ \Delta T = T_\perp - T_\parallel \f$, stored scaled by `temp_scale` (single-temperature anisotropic pressure model only, enabled via `xmhd_aniso=T` or by passing `Ta` in the initial fields; see \ref doc_mug_xmhd_eqns_aniso) |
 | \f$ N_2 \f$ | Lagrange | m^-5 | Hyper-diffusion auxiliary field (`d2_dens>0` only) |
 | \f$ J_2 \f$ | H(Curl) | T/m^2 | Hyper-resistivity auxiliary field (`eta_hyper>0` only) |
 
@@ -88,6 +89,8 @@ upwinding contribution, in which \f$ V^n \left( V \cdot \nabla V \right) \f$ is 
    is forced to `F` if the magnetic field is not advanced.
  - The pressure gradient is split into \f$ k (T_i + T_e) \nabla n \f$, which is included only if
    `xmhd_adv_den=T`, and \f$ n k \nabla (T_i + T_e) \f$, which is included only if `xmhd_adv_temp=T`.
+ - When `xmhd_aniso=T`, the conservative anisotropic pressure stress \f$ -\frac{1}{m_i n} \nabla \cdot \Pi_{ani} \f$
+   is also included (see \ref doc_mug_xmhd_eqns_aniso).
  - \f$ g \f$ = `g_accel`, so gravity acts in the \f$ -\hat{z} \f$ direction for `g_accel>0`. Gravity is disabled
    by default (`g_accel=0`). This is a public module variable, not a namelist option.
  - The upwinding term (\f$ w_V \f$) is included only if `xmhd_upwind=T` and `xmhd_advec=T`.
@@ -247,6 +250,63 @@ receives all of the heating, and the conductive flux is \f$ (1 + f_{T_e}) q \f$.
    \f$ \ln \Lambda = 24 - \ln \left( \sqrt{n / 10^6} / T_e \right) \f$ (NRL formulary).
  - The temperature equations are advanced only if `xmhd_adv_temp=T`.
 
+\subsection doc_mug_xmhd_eqns_aniso Anisotropic pressure
+
+When `xmhd_aniso=T` (or when `Ta` is supplied in the initial fields), a single-temperature
+anisotropic pressure model following X. Z. Tang and Z. Guo (Z. Guo, X. Z. Tang, and C. J. McDevitt,
+Phys. Plasmas 21, 102512 (2014), Eqs. 15 and 18) is evolved. The scalar temperature \f$ T_i \f$
+represents the isotropic temperature \f$ T = (T_\parallel + 2 T_\perp) / 3 \f$, and the additional
+Lagrange field \f$ T_a \f$ represents the signed temperature anisotropy
+\f$ \Delta T = T_\perp - T_\parallel \f$, so that
+
+\f[ T_\parallel = T_i - \frac{2}{3} T_a, \quad T_\perp = T_i + \frac{1}{3} T_a \f]
+
+With the single-fluid electron temperature factor \f$ f_{T_e} \f$ (`te_factor`), the total pressure
+tensor is \f$ \mathbf{P} = P I + \Pi_{ani} \f$, where
+
+\f[ P = (1 + f_{T_e}) n k T_i, \quad \Delta P = (1 + f_{T_e}) n k T_a, \quad
+\Pi_{ani} = -\Delta P \left( \hat{b}\hat{b} - \frac{1}{3} I \right) \f]
+
+The momentum equation receives the conservative anisotropic stress force
+\f$ -\frac{1}{m_i n} \nabla \cdot \Pi_{ani} = \frac{1}{n} \nabla \cdot \left( n \mathcal{A} \right) \f$,
+where \f$ \mathcal{A} = -\Pi_{ani} / (m_i n) = \frac{(1 + f_{T_e}) k T_a}{m_i} \left( \hat{b}\hat{b} - \frac{1}{3} I \right) \f$.
+As with the viscous stress, the divergence is integrated by parts onto the velocity test function in
+weak form, and the \f$ \nabla n \cdot \mathcal{A} / n \f$ term is included when `xmhd_adv_den=T`.
+Because \f$ \Pi_{ani} \f$ is conservative, it is always time-centered in \f$ R_c \f$.
+
+The single-temperature equation (\ref doc_mug_xmhd_eqns_temp1) gains the anisotropic work term
+(Eq. 15 of Guo, Tang, and McDevitt, 2014) on the left-hand side:
+
+\f[ + (\gamma - 1) T_a \left( \frac{1}{3} \nabla \cdot V - \hat{b} \cdot \nabla V \cdot \hat{b} \right) \f]
+
+and the temperature anisotropy \f$ T_a \f$ is evolved by (Eq. 18):
+
+\f[ \begin{aligned}
+\frac{\partial T_a}{\partial t} + V \cdot \nabla T_a
++ \left( T_i + \frac{1}{3} T_a \right) \nabla \cdot V
+- 3 \left( T_i - \frac{1}{3} T_a \right) \hat{b} \cdot \nabla V \cdot \hat{b}
++ \nu_{\text{iso}} T_a = {}&
+\frac{1}{n} \nabla \cdot \left( n \chi_a \cdot \nabla T_a \right) \\
+&+ \nabla \cdot \left[ w_a V^n \left( V \cdot \nabla T_a \right) \right]
+\end{aligned} \f]
+
+ - The isotropization rate is \f$ \nu_{\text{iso}} = \nu_{\text{iso},0} + \nu_{\text{iso,coll}} \f$,
+   where \f$ \nu_{\text{iso},0} \f$ = `nu_iso` (s^-1, default 0) is a constant rate and, when
+   `xmhd_aniso_coll=T`, \f$ \nu_{\text{iso,coll}} = \frac{6}{5 \tau_i} \f$ is the Braginskii/Kogan
+   ion isotropization rate (\ref mhd_utils::ion_iso_rate "ion_iso_rate") with
+   \f$ \tau_i = 2.09 \times 10^{13} T_i^{3/2} \mu_{ion}^{1/2} / (n \ln \Lambda) \f$. In the
+   collisional limit this reproduces Braginskii's 1-moment parallel viscosity
+   \f$ \eta_0 = \frac{5}{6} n k T_i \tau_i \f$. Collisional isotropization is always time-centered.
+ - The optional diffusivity tensor is
+   \f$ \chi_a = \chi_{a,\parallel} \hat{b}\hat{b} + \chi_{a,\perp} \left( I - \hat{b}\hat{b} \right) \f$,
+   with \f$ \chi_{a,\parallel} = \kappa_{a,\parallel} (n_0 / n) f_\chi(\textbf{r}) \f$ (`kappa_aniso_par`, default 0)
+   and \f$ \chi_{a,\perp} = \kappa_{a,\perp} (n_0 / n) f_\chi(\textbf{r}) \f$ (`kappa_aniso_perp`, default 0),
+   where \f$ f_\chi \f$ is `cond_shaping`.
+ - \f$ T_a \f$ is a signed quantity and is not subject to `temp_floor`. It reuses the temperature
+   boundary condition `tbc` and is advanced only when `xmhd_adv_temp=T`.
+ - Anisotropic pressure is currently supported only with the single-temperature model (`xmhd_two_temp=F`).
+   When `xmhd_hall=T`, electron pressure anisotropy is not included in Ohm's law (a warning is emitted).
+
 \subsection doc_mug_xmhd_eqns_heat Heating
 
  - Ohmic heating, if `xmhd_ohmic=T`:
@@ -311,11 +371,12 @@ where \f$ p \f$ is the Lagrange element order.
 | Momentum | \f$ V \f$ | \f$ V^n \f$ | \f$ V \f$ | \f$ \nu_f n_0 / n \f$ |
 | Ion temperature | \f$ T_i \f$ | \f$ V^n \f$ | \f$ V \f$ | \f$ (\gamma - 1) \chi_{\perp} \f$ or \f$ (\gamma - 1) \chi_{\perp,i} \f$ |
 | Electron temperature | \f$ T_e \f$ | \f$ V_e^n \f$ | \f$ V_e \f$ | \f$ (\gamma - 1) \chi_{\perp,e} \f$ |
+| Temperature anisotropy | \f$ T_a \f$ | \f$ V^n \f$ | \f$ V \f$ | \f$ \chi_{a,\perp} \f$ |
 
  - Each term is included only when its equation is advanced, and the momentum term only if `xmhd_advec=T`.
  - The diffusivities of the upwinded fields (`nu_visc`, `d_dens`, and `kappa_perp`) must be positive, and the run
-   aborts otherwise. Where a shaping function makes \f$ \nu_{up} \f$ zero locally, full upwinding
-   (\f$ \beta = 1 \f$) is used.
+   aborts otherwise. `kappa_aniso_perp` may be zero; where a diffusivity or shaping function makes \f$ \nu_{up} \f$
+   zero locally, full upwinding (\f$ \beta = 1 \f$) is used.
  - Upwinding is always disabled in linearized runs (\ref xmhd::xmhd_lin_run "xmhd_lin_run").
 
 \section doc_mug_xmhd_eqns_floors Density and temperature floors
@@ -350,11 +411,11 @@ Terms in \f$ R_d \f$:
  - Hyper-resistivity
  - Viscosity (isotropic, parallel, and gyroviscosity) and velocity upwinding. Gyroviscosity is not
    dissipative but is grouped here (see \ref doc_mug_xmhd_eqns_visc).
- - Thermal conduction and temperature upwinding
+ - Thermal conduction and temperature upwinding (including \f$ T_a \f$ diffusion and upwinding)
  - Density hyper-diffusion
 
-All other terms, including resistivity, density diffusion, density upwinding, and Ohmic and viscous
-heating, are always time-centered.
+All other terms, including resistivity, density diffusion, density upwinding, Ohmic and viscous
+heating, anisotropic pressure stress, and collisional isotropization, are always time-centered.
 
 Additional details:
  - The upwinding velocities (\f$ V^n \f$, \f$ V_e^n \f$) are taken from the start of the step.
