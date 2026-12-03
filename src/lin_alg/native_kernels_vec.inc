@@ -161,7 +161,8 @@ END FUNCTION k_norm_inf
 !! With `nw=n`, entry `i` is weighted by the ownership weight `w(i)` (1 if owned by
 !! this process, 0 if owned by another); with `nw=0` all entries are owned. As for
 !! `nk_owned_dot`, only owned entries are summed (no cancellation of shared entries).
-!! No reduction across processes.
+!! No reduction across processes. The partial sums of the threads are combined in
+!! thread order, so the result is reproducible for a given number of threads.
 !---------------------------------------------------------------------------------
 FUNCTION k_owned_sum(n,x,nw,w) RESULT(c)
 INTEGER(i4), INTENT(in) :: n !< Number of entries
@@ -169,19 +170,32 @@ KT, INTENT(in) :: x(n) !< Array [n]
 INTEGER(i4), INTENT(in) :: nw !< Number of weights (`n`, or 0 if all entries are owned)
 INTEGER(c_int8_t), INTENT(in) :: w(nw) !< Ownership weight (1/0) of each entry [nw]
 KT :: c !< Local sum
-INTEGER(i4) :: i
+INTEGER(i4) :: i,i1,i2,it
+KT :: tmp
 c=KZERO
+!$omp parallel private(i,i1,i2,it,tmp) if(n>OFT_OMP_VTHRESH)
+CALL native_thread_range(n,i1,i2)
+tmp=KZERO
 IF(nw>0)THEN
-  !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-  DO i=1,n
-    c=c+x(i)*REAL(w(i),r8)
+  !$omp simd reduction(+:tmp)
+  DO i=i1,i2
+    tmp=tmp+x(i)*REAL(w(i),r8)
   END DO
 ELSE
-  !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-  DO i=1,n
-    c=c+x(i)
+  !$omp simd reduction(+:tmp)
+  DO i=i1,i2
+    tmp=tmp+x(i)
   END DO
 END IF
+! Combine in thread order (thread it runs iteration it of a static loop with chunk 1)
+!$omp do ordered schedule(static,1)
+DO it=0,omp_get_num_threads()-1
+  !$omp ordered
+  c=c+tmp
+  !$omp end ordered
+END DO
+!$omp end do
+!$omp end parallel
 END FUNCTION k_owned_sum
 !---------------------------------------------------------------------------------
 !> Local 1-norm over owned entries, \f$ \sum_{i \in owned} |x_i| \f$
@@ -194,19 +208,32 @@ KT, INTENT(in) :: x(n) !< Array [n]
 INTEGER(i4), INTENT(in) :: nw !< Number of weights (`n`, or 0 if all entries are owned)
 INTEGER(c_int8_t), INTENT(in) :: w(nw) !< Ownership weight (1/0) of each entry [nw]
 REAL(r8) :: c !< Local 1-norm
-INTEGER(i4) :: i
+INTEGER(i4) :: i,i1,i2,it
+REAL(r8) :: tmp
 c=0.d0
+!$omp parallel private(i,i1,i2,it,tmp) if(n>OFT_OMP_VTHRESH)
+CALL native_thread_range(n,i1,i2)
+tmp=0.d0
 IF(nw>0)THEN
-  !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-  DO i=1,n
-    c=c+ABS(x(i))*REAL(w(i),r8)
+  !$omp simd reduction(+:tmp)
+  DO i=i1,i2
+    tmp=tmp+ABS(x(i))*REAL(w(i),r8)
   END DO
 ELSE
-  !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-  DO i=1,n
-    c=c+ABS(x(i))
+  !$omp simd reduction(+:tmp)
+  DO i=i1,i2
+    tmp=tmp+ABS(x(i))
   END DO
 END IF
+! Combine in thread order (thread it runs iteration it of a static loop with chunk 1)
+!$omp do ordered schedule(static,1)
+DO it=0,omp_get_num_threads()-1
+  !$omp ordered
+  c=c+tmp
+  !$omp end ordered
+END DO
+!$omp end do
+!$omp end parallel
 END FUNCTION k_owned_norm1
 !---------------------------------------------------------------------------------
 !> Scatter entries by index, \f$ y_{idx(i)} = x_i \f$

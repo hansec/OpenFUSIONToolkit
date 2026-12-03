@@ -37,6 +37,14 @@
 !! OpenMP parallel region, conditional on the problem size exceeding
 !! `OFT_OMP_VTHRESH`, so kernels must be called from serial code.
 !!
+!! Sum reductions (dot products, sums and 1-norms) do not use the OpenMP `reduction`
+!! clause, which combines the partial results of the threads in an unspecified order
+!! and so gives results that can change from call to call with three or more threads.
+!! Instead each thread sums one contiguous range of entries
+!! (@ref oft_native_kernels_base::native_thread_range "native_thread_range") and the
+!! partial sums are combined in thread order, so results are reproducible for a given
+!! number of threads (they still depend on the number of threads through the ranges).
+!!
 !! @authors Chris Hansen
 !! @date November 2026
 !! @ingroup doxy_oft_native_la
@@ -67,7 +75,7 @@ END TYPE native_rvals_ptr
 TYPE, PUBLIC :: native_cvals_ptr
   COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: v => NULL() !< Values
 END TYPE native_cvals_ptr
-PUBLIC native_row_split, native_thread_rows, nk_jacobi_start, nk_jacobi_sweep, nk_jacobi_restart
+PUBLIC native_row_split, native_thread_rows, native_thread_range, nk_jacobi_start, nk_jacobi_sweep, nk_jacobi_restart
 CONTAINS
 !---------------------------------------------------------------------------------
 !> Get the first row of one part of a non-zero balanced, contiguous row partition
@@ -125,6 +133,27 @@ nthreads=omp_get_num_threads()
 ifirst=native_row_split(kr,nr,ithread,nthreads)
 ilast=native_row_split(kr,nr,ithread+1,nthreads)-1
 END SUBROUTINE native_thread_rows
+!---------------------------------------------------------------------------------
+!> Get the range of entries to be processed by the calling OpenMP thread
+!!
+!! Entries are split into one contiguous range per thread in the current team, in
+!! thread order, with the first `MOD(n,nthreads)` threads taking one extra entry (the
+!! split of an OpenMP `schedule(static)` loop). Outside of an active parallel region
+!! all entries are returned.
+!---------------------------------------------------------------------------------
+SUBROUTINE native_thread_range(n,ifirst,ilast)
+INTEGER(i4), INTENT(in) :: n !< Number of entries
+INTEGER(i4), INTENT(out) :: ifirst !< First entry for this thread
+INTEGER(i4), INTENT(out) :: ilast !< Last entry for this thread (`ilast<ifirst` if none)
+INTEGER(i4) :: ithread,nthreads,nper,nextra
+ithread=omp_get_thread_num()
+nthreads=omp_get_num_threads()
+nper=n/nthreads
+nextra=MOD(n,nthreads)
+ifirst=ithread*nper+MIN(ithread,nextra)+1
+ilast=ifirst+nper-1
+IF(ithread<nextra)ilast=ilast+1
+END SUBROUTINE native_thread_range
 !---------------------------------------------------------------------------------
 !> Start a damped Jacobi iteration from a zero guess
 !!

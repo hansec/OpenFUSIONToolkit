@@ -58,6 +58,9 @@ CONTAINS
 !! `nw=0` all entries are owned. Only owned entries are summed, rather than summing
 !! all entries and subtracting the shared ones, which avoids catastrophic
 !! cancellation when shared entries dominate. No reduction across processes.
+!!
+!! The partial sums of the threads are combined in thread order, so the result is
+!! reproducible for a given number of threads.
 !---------------------------------------------------------------------------------
 FUNCTION k_owned_dot(n,a,x,nw,w) RESULT(c)
 INTEGER(i4), INTENT(in) :: n !< Number of entries
@@ -66,19 +69,32 @@ KB, INTENT(in) :: x(n) !< Right operand [n]
 INTEGER(i4), INTENT(in) :: nw !< Number of weights (`n`, or 0 if all entries are owned)
 INTEGER(c_int8_t), INTENT(in) :: w(nw) !< Ownership weight (1/0) of each entry [nw]
 KR :: c !< Local dot product
-INTEGER(i4) :: i
+INTEGER(i4) :: i,i1,i2,it
+KR :: tmp
 c=KRZERO
+!$omp parallel private(i,i1,i2,it,tmp) if(n>OFT_OMP_VTHRESH)
+CALL native_thread_range(n,i1,i2)
+tmp=KRZERO
 IF(nw>0)THEN
-  !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-  DO i=1,n
-    c=c+KCONJ(a(i))*x(i)*REAL(w(i),r8)
+  !$omp simd reduction(+:tmp)
+  DO i=i1,i2
+    tmp=tmp+KCONJ(a(i))*x(i)*REAL(w(i),r8)
   END DO
 ELSE
-  !$omp parallel do simd reduction(+:c) if(n>OFT_OMP_VTHRESH)
-  DO i=1,n
-    c=c+KCONJ(a(i))*x(i)
+  !$omp simd reduction(+:tmp)
+  DO i=i1,i2
+    tmp=tmp+KCONJ(a(i))*x(i)
   END DO
 END IF
+! Combine in thread order (thread it runs iteration it of a static loop with chunk 1)
+!$omp do ordered schedule(static,1)
+DO it=0,omp_get_num_threads()-1
+  !$omp ordered
+  c=c+tmp
+  !$omp end ordered
+END DO
+!$omp end do
+!$omp end parallel
 END FUNCTION k_owned_dot
 !---------------------------------------------------------------------------------
 !> Local dot products with several arrays over owned entries
@@ -86,8 +102,9 @@ END FUNCTION k_owned_dot
 !! \f$ c_k = \sum_{i \in owned} \overline{a_i} x_{k,i} \f$, computed in a single pass
 !! over row blocks of @ref oft_native_kernels_base::native_vec_chunk "native_vec_chunk"
 !! entries, so each block of `a` is loaded once for all `m` products. Each thread
-!! processes one contiguous range of rows. See @ref k_owned_dot for the ownership
-!! weights.
+!! processes one contiguous range of rows, and the partial sums of the threads are
+!! combined in thread order, so the results are reproducible for a given number of
+!! threads. See @ref k_owned_dot for the ownership weights.
 !---------------------------------------------------------------------------------
 SUBROUTINE k_owned_mdot(n,m,a,x,nw,w,c)
 INTEGER(i4), INTENT(in) :: n !< Number of entries
@@ -97,13 +114,14 @@ TYPE(KBPTR), INTENT(in) :: x(m) !< Right operands, each [n] [m]
 INTEGER(i4), INTENT(in) :: nw !< Number of weights (`n`, or 0 if all entries are owned)
 INTEGER(c_int8_t), INTENT(in) :: w(nw) !< Ownership weight (1/0) of each entry [nw]
 KR, INTENT(out) :: c(m) !< Local dot products [m]
-INTEGER(i4) :: i,k,ib,ie,i1,i2
+INTEGER(i4) :: i,k,ib,ie,i1,i2,it
 KB, POINTER, CONTIGUOUS, DIMENSION(:) :: xv
-KR :: tmp
+KR :: tmp,cloc(m)
 c=KRZERO
 IF(m<1)RETURN
-!$omp parallel private(i1,i2,ib,ie,k,i,tmp,xv) reduction(+:c) if(n>OFT_OMP_VTHRESH)
+!$omp parallel private(i1,i2,ib,ie,k,i,it,tmp,xv,cloc) if(n>OFT_OMP_VTHRESH)
 CALL oft_thread_slice(omp_get_thread_num(),omp_get_num_threads(),n,i1,i2)
+cloc=KRZERO
 DO ib=i1,i2,native_vec_chunk
   ie=MIN(i2,ib+native_vec_chunk-1)
   DO k=1,m
@@ -120,9 +138,17 @@ DO ib=i1,i2,native_vec_chunk
         tmp=tmp+KCONJ(a(i))*xv(i)
       END DO
     END IF
-    c(k)=c(k)+tmp
+    cloc(k)=cloc(k)+tmp
   END DO
 END DO
+! Combine in thread order (thread it runs iteration it of a static loop with chunk 1)
+!$omp do ordered schedule(static,1)
+DO it=0,omp_get_num_threads()-1
+  !$omp ordered
+  c=c+cloc
+  !$omp end ordered
+END DO
+!$omp end do
 !$omp end parallel
 END SUBROUTINE k_owned_mdot
 !---------------------------------------------------------------------------------
