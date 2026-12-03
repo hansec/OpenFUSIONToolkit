@@ -148,6 +148,19 @@ def test_alfven_schur_types(schur_type):
     assert validate_alfven(berr_exp, verr_exp)
 
 
+@pytest.mark.mpi
+@pytest.mark.coverage
+@pytest.mark.parametrize("schur_type", ('lower', 'upper', 'ldu', 'diag'))
+def test_alfven_schur_mfnk_types_mpi(schur_type):
+    '''Matrix-free nonlinear Alfven wave on 2 MPI ranks with p-MG across all four Block-Schur types,
+    exercising off-diagonal-only coupling matrices with both coarse and fine monolithic J skipped.'''
+    xml = write_schur_xml(schur_mg_xml(schur_type=schur_type))
+    berr_exp = 4.2660712289547556E-002
+    verr_exp = 2.124825E-02
+    assert alfven_setup('hcurl', 1, 2, 2, 2, '0,2,2', mf=True, xml=xml)
+    assert validate_alfven(berr_exp, verr_exp)
+
+
 @pytest.mark.coverage
 @pytest.mark.parametrize("order,minlev,nu_mhd,berr_exp,verr_exp", (
     (2, 2, '-1', 4.2660712289547556E-002, 2.124825E-02),
@@ -188,6 +201,19 @@ def test_alfven_schur_linear_mpi(petsc_flag):
     berr_exp = 4.267325E-02
     verr_exp = 2.124325E-02
     assert alfven_setup('hcurl', 1, 2, 2, 3, linear=True, petsc=petsc_flag, xml=xml)
+    assert validate_alfven(berr_exp, verr_exp, linear=True)
+
+
+@pytest.mark.linear
+@pytest.mark.coverage
+@pytest.mark.parametrize("schur_type", ('lower', 'upper', 'ldu', 'diag'))
+def test_alfven_schur_linear_rtol(schur_type):
+    '''Linearized Alfven wave across all four Block-Schur types using relative linear tolerance lin_rtol.'''
+    xml = write_schur_xml(schur_mg_xml(schur_type=schur_type))
+    berr_exp = 4.267325E-02
+    verr_exp = 2.124325E-02
+    assert alfven_setup('hcurl', 1, 1, 2, 2, linear=True, lin_tol='1.E-20', xml=xml,
+                        extra_options=' lin_rtol=1.E-8\n')
     assert validate_alfven(berr_exp, verr_exp, linear=True)
 
 
@@ -349,6 +375,25 @@ def test_sound_schur_hpmg_walls_mpi():
     terr_exp = 7.431498E-01
     verr_exp = 4.300015E+00
     assert sound_setup('hcurl', 1, 3, 2, 2, '0,0,2,2', periodic=False, xml=xml)
+    assert validate_sound(nerr_exp, terr_exp, verr_exp)
+
+
+@pytest.mark.mpi
+@pytest.mark.coverage
+@pytest.mark.parametrize("schur_type,mf", (
+    ('lower', True),
+    ('upper', True),
+    ('ldu', True),
+    ('diag', True),
+    ('upper', False),
+))
+def test_sound_schur_coupling_mpi(schur_type, mf):
+    '''Nonlinear sound wave on 2 MPI ranks with p-MG testing J_VS and J_SV off-diagonal coupling under MFNK and analytic.'''
+    xml = write_schur_xml(schur_mg_xml(schur_type=schur_type, s_mg=True))
+    nerr_exp = 2.013407E-02
+    terr_exp = 2.011765E-02
+    verr_exp = 1.919561E-02
+    assert sound_setup('hcurl', 1, 2, 2, 2, '0,2,2', mf=mf, xml=xml)
     assert validate_sound(nerr_exp, terr_exp, verr_exp)
 
 

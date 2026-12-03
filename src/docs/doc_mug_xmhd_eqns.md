@@ -382,6 +382,12 @@ Additional details:
    `<pre type="block_schur">` bounds the velocity Schur spectrum away from zero at extreme Alfven CFL numbers
    (\f$ \mathrm{CFL}_A \gg 10 \f$), at the cost of dispersive phase slowing \f$ \Delta \omega / \omega \propto -s (\omega \Delta t)^2 \f$
    for resolved waves.
+ - **Adaptive Newton forcing (`ew_forcing`) and relative linear tolerance (`lin_rtol`):** Nonlinear runs
+   (\ref xmhd::xmhd_run "xmhd_run") support opt-in Eisenstat-Walker Choice 2 adaptive forcing
+   (`ew_forcing=T`, `ew_gamma`, `ew_alpha`, `ew_eta0`, `ew_eta_max`) to relax the GMRES relative
+   tolerance on early Newton iterations while preserving full nonlinear convergence to `nl_tol`. Both
+   nonlinear and linear runs also accept an optional relative linear tolerance `lin_rtol` (default `1E-14`,
+   also acting as a lower floor when `ew_forcing=T`).
 
 \section doc_mug_xmhd_eqns_lag Lagrange-only variant
 

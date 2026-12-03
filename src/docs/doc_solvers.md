@@ -199,10 +199,18 @@ in `xmhd_options`, see \ref doc_mug_xmhd_eqns_time).
 For general 3-D runs, `lower` avoids a second \f$ J_{BB} \f$ solve per outer iteration (use `ldu`
 when \f$ J_{BB} \f$ is solved accurately with a direct LU sub-solver), and omitting `<package>`
 inside `<solver type="ilu">` keeps XML configurations portable across both native (with optional
-`<single_prec>T</single_prec>`) and PETSc backends. For \f$ h+p \f$-multigrid on \f$ S_V \f$, an
-iterative coarse solver (`GMRES(20)` + `block_jacobi` ILU) avoids distributed-LU memory overhead
-while matching direct coarse solves at large mesh sizes; add `<pre type="mg">` on \f$ J_{BB} \f$
-for Hall/hyper-resistivity runs or on \f$ J_{SS} \f$ for strong anisotropic thermal conduction.
+`<single_prec>T</single_prec>`) and PETSc backends. When `<pre type="block_schur">` is enabled,
+coarse-level monolithic Jacobians are not allocated or assembled (and in matrix-free Newton-Krylov
+mode `xmhd_mfnk=T`, the fine monolithic Jacobian is skipped as well); instead, only the sparse
+off-diagonal coupling blocks required by `schur_type` (\f$ J_{VB}, J_{VS} \f$ for `lower`,
+\f$ J_{BV}, J_{SV} \f$ for `upper`, both for `ldu`, none for `diag`) are assembled on the finest
+level. For \f$ h+p \f$-multigrid on \f$ S_V \f$, an iterative coarse solver (`GMRES(20)` +
+`block_jacobi` ILU) avoids distributed-LU memory overhead while matching direct coarse solves at
+large mesh sizes; add `<pre type="mg">` on \f$ J_{BB} \f$ for Hall/hyper-resistivity runs or on
+\f$ J_{SS} \f$ for strong anisotropic thermal conduction. For multi-iteration nonlinear solves
+(\ref xmhd::xmhd_run "xmhd_run"), enabling Eisenstat-Walker Choice 2 adaptive linear tolerance
+forcing (`ew_forcing=T`, with `ew_gamma`, `ew_alpha`, `ew_eta0`, `ew_eta_max` in `xmhd_options`)
+avoids oversolving early Newton steps.
 
 \section doc_solvers_krylov Krylov Solvers
 
