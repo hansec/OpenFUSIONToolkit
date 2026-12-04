@@ -303,6 +303,8 @@ TYPE, EXTENDS(oft_solver) :: oft_xmhd_schur_pre
   CLASS(oft_matrix), POINTER :: J_VS => NULL() !< Off-diagonal V<-S coupling matrix (lower/LDU)
   CLASS(oft_matrix), POINTER :: J_BV => NULL() !< Off-diagonal B<-V coupling matrix (upper/LDU)
   CLASS(oft_matrix), POINTER :: J_SV => NULL() !< Off-diagonal S<-V coupling matrix (upper/LDU)
+  CLASS(oft_vector), POINTER :: w_full => NULL() !< Work full composite vector (assembled J path)
+  CLASS(oft_vector), POINTER :: tmp_full => NULL() !< Work full matvec result (assembled J path)
   CLASS(oft_vector), POINTER :: r_B => NULL() !< Work magnetic RHS
   CLASS(oft_vector), POINTER :: z_B => NULL() !< Work magnetic solution
   CLASS(oft_vector), POINTER :: dz_B => NULL() !< Work magnetic back-substitution update
@@ -533,7 +535,7 @@ CONTAINS
 !! | `nsteps=2000`      | Number of time steps to take | int |
 !! | `rst_freq=10`      | Frequency of dump files | int |
 !! | `lin_tol=1E-9`     | Linear solver absolute tolerance | real |
-!! | `lin_rtol=1E-14`   | Linear solver relative tolerance (also acts as a floor on adaptive forcing when `ew_forcing=T`) | real |
+!! | `lin_rtol=1E-14`   | Linear solver relative tolerance vs initial residual `||r_0||` (also acts as a floor on adaptive forcing when `ew_forcing=T`) | real |
 !! | `nl_tol=1E-5`      | Non-Linear solver tolerance | real |
 !! | `ew_forcing=F`     | Use Eisenstat-Walker Choice 2 adaptive linear tolerance forcing in Newton solver (`xmhd_run` only) | bool |
 !! | `ew_gamma=0.9`     | Eisenstat-Walker forcing scaling factor \f$ \gamma \in (0, 1] \f$ | real |
@@ -3426,7 +3428,7 @@ do level=levelin,xmhd_minlev,-1
         xmhd_mat_mask(xmhd_schur_s_fields(1:xmhd_schur_ns),xmhd_schur_s_fields(1:xmhd_schur_ns)))
       ml_JSS(level-xmhd_minlev+1)%m=>ops%J_SS
     END IF
-    IF(level==levelin)THEN
+    IF((level==levelin).AND.(.NOT.need_full_J))THEN
       IF(need_lower)THEN
         CALL xmhd_create_coupling_mat(ML_schur_V%current_level,ML_schur_B%current_level, &
           xmhd_mat_mask(3:5,xmhd_schur_b_fields(1:xmhd_schur_nb)),ops%J_VB)
@@ -6630,6 +6632,7 @@ this%B_fields=xmhd_schur_b_fields
 this%has_scalars=xmhd_schur_has_s
 this%nscalars=xmhd_schur_ns
 this%S_fields=xmhd_schur_s_fields
+this%A=>oft_xmhd_ops_ML(xmhd_nlevels)%J
 this%J_VB=>oft_xmhd_ops_ML(xmhd_nlevels)%J_VB
 this%J_VS=>oft_xmhd_ops_ML(xmhd_nlevels)%J_VS
 this%J_BV=>oft_xmhd_ops_ML(xmhd_nlevels)%J_BV
@@ -6807,6 +6810,10 @@ INTEGER(i4) :: b_sub_idx(3),s_sub_idx(4),i
 DEBUG_STACK_PUSH
 !---Allocate work vectors once
 IF(.NOT.self%initialized)THEN
+  IF(ASSOCIATED(self%A).AND.(self%schur_type/=4))THEN
+    CALL g%new(self%w_full)
+    CALL g%new(self%tmp_full)
+  END IF
   CALL ML_schur_B%vec_create(self%r_B)
   CALL ML_schur_B%vec_create(self%z_B)
   IF((self%schur_type==2).OR.(self%schur_type==3))CALL ML_schur_B%vec_create(self%dz_B)
@@ -6845,19 +6852,37 @@ ELSE IF(self%schur_type==2)THEN
   !---Upper-triangular: solve S_V first, then back-substitute B and S
   CALL self%z_V%set(0.d0)
   CALL self%V_solver%apply(self%z_V,self%r_V)
-  IF(ASSOCIATED(self%J_BV))THEN
-    CALL self%J_BV%apply(self%z_V,self%dz_B)
+  IF(ASSOCIATED(self%A))THEN
+    CALL self%w_full%set(0.d0)
+    CALL copy_vec_blocks(self%z_V,v_sub_idx,self%w_full,v_full_idx,.TRUE.)
+    CALL self%A%apply(self%w_full,self%tmp_full)
+    CALL copy_vec_blocks(self%tmp_full,self%B_fields(1:self%nb_fields), &
+      self%dz_B,b_sub_idx(1:self%nb_fields),.TRUE.)
     CALL self%r_B%add(1.d0,-1.d0,self%dz_B)
-  END IF
-  CALL self%z_B%set(0.d0)
-  CALL self%B_solver%apply(self%z_B,self%r_B)
-  IF(self%has_scalars)THEN
-    IF(ASSOCIATED(self%J_SV))THEN
-      CALL self%J_SV%apply(self%z_V,self%dz_S)
+    CALL self%z_B%set(0.d0)
+    CALL self%B_solver%apply(self%z_B,self%r_B)
+    IF(self%has_scalars)THEN
+      CALL copy_vec_blocks(self%tmp_full,self%S_fields(1:self%nscalars), &
+        self%dz_S,s_sub_idx(1:self%nscalars),.TRUE.)
       CALL self%r_S%add(1.d0,-1.d0,self%dz_S)
+      CALL self%z_S%set(0.d0)
+      CALL self%S_solver%apply(self%z_S,self%r_S)
     END IF
-    CALL self%z_S%set(0.d0)
-    CALL self%S_solver%apply(self%z_S,self%r_S)
+  ELSE
+    IF(ASSOCIATED(self%J_BV))THEN
+      CALL self%J_BV%apply(self%z_V,self%dz_B)
+      CALL self%r_B%add(1.d0,-1.d0,self%dz_B)
+    END IF
+    CALL self%z_B%set(0.d0)
+    CALL self%B_solver%apply(self%z_B,self%r_B)
+    IF(self%has_scalars)THEN
+      IF(ASSOCIATED(self%J_SV))THEN
+        CALL self%J_SV%apply(self%z_V,self%dz_S)
+        CALL self%r_S%add(1.d0,-1.d0,self%dz_S)
+      END IF
+      CALL self%z_S%set(0.d0)
+      CALL self%S_solver%apply(self%z_S,self%r_S)
+    END IF
   END IF
 ELSE
   !---Lower-triangular (1) or Full LDU (3): solve B & S, eliminate into V, solve S_V
@@ -6868,30 +6893,59 @@ ELSE
     CALL self%S_solver%apply(self%z_S,self%r_S)
   END IF
   !---Eliminate J_VB * z_B (+ J_VS * z_S) into velocity RHS
-  IF(ASSOCIATED(self%J_VB))THEN
-    CALL self%J_VB%apply(self%z_B,self%z_V)
+  IF(ASSOCIATED(self%A))THEN
+    CALL self%w_full%set(0.d0)
+    CALL copy_vec_blocks(self%z_B,b_sub_idx(1:self%nb_fields), &
+      self%w_full,self%B_fields(1:self%nb_fields),.NOT.self%has_scalars)
+    IF(self%has_scalars)CALL copy_vec_blocks(self%z_S,s_sub_idx(1:self%nscalars), &
+      self%w_full,self%S_fields(1:self%nscalars),.TRUE.)
+    CALL self%A%apply(self%w_full,self%tmp_full)
+    CALL copy_vec_blocks(self%tmp_full,v_full_idx,self%z_V,v_sub_idx,.TRUE.)
     CALL self%r_V%add(1.d0,-1.d0,self%z_V)
-  END IF
-  IF(self%has_scalars.AND.ASSOCIATED(self%J_VS))THEN
-    CALL self%J_VS%apply(self%z_S,self%z_V)
-    CALL self%r_V%add(1.d0,-1.d0,self%z_V)
+  ELSE
+    IF(ASSOCIATED(self%J_VB))THEN
+      CALL self%J_VB%apply(self%z_B,self%z_V)
+      CALL self%r_V%add(1.d0,-1.d0,self%z_V)
+    END IF
+    IF(self%has_scalars.AND.ASSOCIATED(self%J_VS))THEN
+      CALL self%J_VS%apply(self%z_S,self%z_V)
+      CALL self%r_V%add(1.d0,-1.d0,self%z_V)
+    END IF
   END IF
   !---Solve parabolized velocity Schur complement S_V * z_V = r_V*
   CALL self%z_V%set(0.d0)
   CALL self%V_solver%apply(self%z_V,self%r_V)
   !---Back-substitute B (and S) for full LDU
   IF(self%schur_type==3)THEN
-    IF(ASSOCIATED(self%J_BV))THEN
-      CALL self%J_BV%apply(self%z_V,self%r_B)
+    IF(ASSOCIATED(self%A))THEN
+      CALL self%w_full%set(0.d0)
+      CALL copy_vec_blocks(self%z_V,v_sub_idx,self%w_full,v_full_idx,.TRUE.)
+      CALL self%A%apply(self%w_full,self%tmp_full)
+      CALL copy_vec_blocks(self%tmp_full,self%B_fields(1:self%nb_fields), &
+        self%r_B,b_sub_idx(1:self%nb_fields),.TRUE.)
       CALL self%dz_B%set(0.d0)
       CALL self%B_solver%apply(self%dz_B,self%r_B)
       CALL self%z_B%add(1.d0,-1.d0,self%dz_B)
-    END IF
-    IF(self%has_scalars.AND.ASSOCIATED(self%J_SV))THEN
-      CALL self%J_SV%apply(self%z_V,self%r_S)
-      CALL self%dz_S%set(0.d0)
-      CALL self%S_solver%apply(self%dz_S,self%r_S)
-      CALL self%z_S%add(1.d0,-1.d0,self%dz_S)
+      IF(self%has_scalars)THEN
+        CALL copy_vec_blocks(self%tmp_full,self%S_fields(1:self%nscalars), &
+          self%r_S,s_sub_idx(1:self%nscalars),.TRUE.)
+        CALL self%dz_S%set(0.d0)
+        CALL self%S_solver%apply(self%dz_S,self%r_S)
+        CALL self%z_S%add(1.d0,-1.d0,self%dz_S)
+      END IF
+    ELSE
+      IF(ASSOCIATED(self%J_BV))THEN
+        CALL self%J_BV%apply(self%z_V,self%r_B)
+        CALL self%dz_B%set(0.d0)
+        CALL self%B_solver%apply(self%dz_B,self%r_B)
+        CALL self%z_B%add(1.d0,-1.d0,self%dz_B)
+      END IF
+      IF(self%has_scalars.AND.ASSOCIATED(self%J_SV))THEN
+        CALL self%J_SV%apply(self%z_V,self%r_S)
+        CALL self%dz_S%set(0.d0)
+        CALL self%S_solver%apply(self%dz_S,self%r_S)
+        CALL self%z_S%add(1.d0,-1.d0,self%dz_S)
+      END IF
     END IF
   END IF
 END IF
@@ -6977,6 +7031,12 @@ IF(ASSOCIATED(self%S_solver))THEN
   DEALLOCATE(self%S_solver)
 END IF
 NULLIFY(self%A,self%J_VB,self%J_VS,self%J_BV,self%J_SV)
+IF(ASSOCIATED(self%w_full))THEN
+  CALL self%w_full%delete; DEALLOCATE(self%w_full)
+END IF
+IF(ASSOCIATED(self%tmp_full))THEN
+  CALL self%tmp_full%delete; DEALLOCATE(self%tmp_full)
+END IF
 IF(ASSOCIATED(self%r_B))THEN
   CALL self%r_B%delete; DEALLOCATE(self%r_B)
 END IF

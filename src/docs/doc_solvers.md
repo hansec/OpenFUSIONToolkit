@@ -194,17 +194,22 @@ GMRES(2) + field-split block-Jacobi ILU for \f$ J_{SS} \f$, and multigrid or GMR
 block-Jacobi ILU for \f$ S_V \f$). For extreme Alfven CFL numbers (\f$ \mathrm{CFL}_A \gg 10 \f$)
 in slow resistive/transport regimes, `<pre type="block_schur">` can be paired with the opt-in
 semi-implicit velocity stabilization namelist options (`xmhd_si`, `xmhd_si_sound`, `xmhd_si_full`
-in `xmhd_options`, see \ref doc_mug_xmhd_eqns_time).
+in `xmhd_options`, see \ref doc_mug_xmhd_eqns_time). Keep `<sv_scale>` at its default `1.0` for
+general nonlinear transport and reconnection; on stiff resistive-edge, strongly anisotropic
+\f$ \kappa_\parallel \f$, or gyroviscous runs with `xmhd_si > 0` and `xmhd_si_sound = xmhd_si`,
+reducing `<sv_scale>` toward \f$ \max(0, 1 - \mathrm{xmhd\_si}) \f$ can substantially reduce outer
+iterations.
 
 For general 3-D runs, `lower` avoids a second \f$ J_{BB} \f$ solve per outer iteration (use `ldu`
 when \f$ J_{BB} \f$ is solved accurately with a direct LU sub-solver), and omitting `<package>`
 inside `<solver type="ilu">` keeps XML configurations portable across both native (with optional
 `<single_prec>T</single_prec>`) and PETSc backends. When `<pre type="block_schur">` is enabled,
-coarse-level monolithic Jacobians are not allocated or assembled (and in matrix-free Newton-Krylov
-mode `xmhd_mfnk=T`, the fine monolithic Jacobian is skipped as well); instead, only the sparse
+coarse-level monolithic Jacobians are not allocated or assembled; in matrix-free Newton-Krylov
+mode (`xmhd_mfnk=T`), the fine monolithic Jacobian is skipped as well and only the sparse
 off-diagonal coupling blocks required by `schur_type` (\f$ J_{VB}, J_{VS} \f$ for `lower`,
 \f$ J_{BV}, J_{SV} \f$ for `upper`, both for `ldu`, none for `diag`) are assembled on the finest
-level. For \f$ h+p \f$-multigrid on \f$ S_V \f$, an iterative coarse solver (`GMRES(20)` +
+level, whereas linear and assembled nonlinear runs (`xmhd_mfnk=F`) reuse the fine monolithic
+Jacobian directly to avoid duplicating off-diagonal storage. For \f$ h+p \f$-multigrid on \f$ S_V \f$, an iterative coarse solver (`GMRES(20)` +
 `block_jacobi` ILU) avoids distributed-LU memory overhead while matching direct coarse solves at
 large mesh sizes; add `<pre type="mg">` on \f$ J_{BB} \f$ for Hall/hyper-resistivity runs or on
 \f$ J_{SS} \f$ for strong anisotropic thermal conduction. For multi-iteration nonlinear solves
