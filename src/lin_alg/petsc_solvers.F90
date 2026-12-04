@@ -63,7 +63,16 @@ IMPLICIT NONE
 type :: oft_petsc_factordef
   CHARACTER(LEN=6) :: type = 'lu' !< Factor type
   CHARACTER(LEN=7) :: package = DEF_LU_PACK !< Factor package
+  !> Permute rows to place large entries on the diagonal before factorization
+  !! ("superd" [MC64, `-mat_superlu_dist_rowperm`] and "mumps" [`ICNTL(6)`] only).
+  !! Disabling the row permutation is often advantageous when the solver is used as a preconditioner.
+  LOGICAL :: row_perm = .TRUE.
+  !> Unique ID used to build the options prefix (`oft_rp<N>_`) when `row_perm` is disabled
+  !! (0 -> not yet assigned)
+  INTEGER(i4) :: rp_id = 0
 end type oft_petsc_factordef
+!> Counter for unique LU options prefix IDs (`oft_rp<N>_`) used when `row_perm` is disabled
+INTEGER(i4), PRIVATE :: petsc_lu_rp_count = 0
 !------------------------------------------------------------------------------
 !> PETSc abstract preconditioner class
 !!
@@ -238,7 +247,8 @@ contains
   !> Setup PETSc solver object
   PROCEDURE :: setup_ksp => direct_setup_ksp
 end type oft_petsc_direct_solver
-PRIVATE asm_set_local_subdomains, gasm_set_subdomains, petsc_solver_sync_tol, petsc_ksp_diverged
+PRIVATE asm_set_local_subdomains, gasm_set_subdomains, petsc_solver_sync_tol, petsc_ksp_diverged, &
+  lu_pc_set_row_perm
 !---Start subroutines
 contains
 !------------------------------------------------------------------------------
@@ -1159,6 +1169,7 @@ IF(oft_debug_print(1))THEN
   WRITE(*,*)'LU solver setup:'
   WRITE(*,*)' - Factor type:    ',self%pre_factor%type
   WRITE(*,*)' - Factor package: ',self%pre_factor%package
+  WRITE(*,*)' - Row perm:       ',self%pre_factor%row_perm
 END IF
 DEBUG_STACK_POP
 end subroutine direct_setup_xml
@@ -1171,6 +1182,7 @@ class(oft_petsc_direct_solver), intent(inout) :: self !< Solver object
 WRITE(*,*)'PETSc LU:'
 WRITE(*,*)'  Factor Type    = ',self%pre_factor%type
 WRITE(*,*)'  Factor Package = ',self%pre_factor%package
+WRITE(*,*)'  Row perm       = ',self%pre_factor%row_perm
 IF(ASSOCIATED(self%pre))THEN
   WRITE(*,*)'Preconditioner:'
   CALL self%pre%view
@@ -1837,8 +1849,75 @@ SELECT CASE(TRIM(self%package))
   CASE DEFAULT
     CALL oft_abort("Unknown solver package: "//TRIM(self%package),"create_lu_pc",__FILE__)
 END SELECT
+!---Disable pre-factorization row permutation if requested
+IF(.NOT.self%row_perm)CALL lu_pc_set_row_perm(self,pc)
 DEBUG_STACK_POP
 end subroutine create_lu_pc
+!---------------------------------------------------------------------------------
+!> Disable the pre-factorization row permutation for a PETSc LU PC object
+!!
+!! PETSc provides no API setter for the SuperLU-DIST row permutation, and settings
+!! applied directly to the factor matrix (eg. `MatMumpsSetIcntl`) are lost when the
+!! factor matrix is recreated (`PCSetUp_LU` on a nonzero pattern change). Instead the
+!! setting is placed in the global PETSc options database under the options prefix
+!! of the PC, which `PCSetUp_LU` copies to the factor matrix at every setup.
+!!
+!! To avoid leaking the setting to other solvers sharing the same prefix (all top-level
+!! OFT solvers share the empty prefix and all ASM sub-solvers share `sub_`), a unique
+!! suffix `oft_rp<N>_` is first appended to the PC prefix. One ID is used per OFT solver
+!! object (all sub-blocks of one solver share it). The options database and PC prefixes
+!! are local to each process, so IDs need not agree across MPI ranks.
+!!
+!! - "superd": `-<prefix>mat_superlu_dist_rowperm NOROWPERM`
+!! - "mumps": `-<prefix>mat_mumps_icntl_6 0` (MUMPS ignores `ICNTL(6)` for distributed matrices)
+!! - Other packages pivot during factorization and ignore this option
+!!
+!! @note For a solver with `row_perm` disabled, factor package options given on the
+!! command line for that PC must include the added `oft_rp<N>_` suffix in the prefix.
+!---------------------------------------------------------------------------------
+SUBROUTINE lu_pc_set_row_perm(self,pc)
+CLASS(oft_petsc_factordef), INTENT(inout) :: self !< Factor definition
+TYPE(tpc), INTENT(inout) :: pc !< PETSc PC object (type and package already set)
+INTEGER(i4) :: ierr
+CHARACTER(LEN=20) :: rp_tag
+CHARACTER(LEN=256) :: pc_prefix
+CHARACTER(LEN=:), ALLOCATABLE :: opt_name,opt_value
+DEBUG_STACK_PUSH
+!---Select option for package
+SELECT CASE(TRIM(self%package))
+  CASE('superd')
+    opt_name='mat_superlu_dist_rowperm'
+    opt_value='NOROWPERM'
+  CASE('mumps')
+    opt_name='mat_mumps_icntl_6'
+    opt_value='0'
+  CASE DEFAULT
+    DEBUG_STACK_POP
+    RETURN
+END SELECT
+!---Assign unique ID for this solver object
+IF(self%rp_id==0)THEN
+  petsc_lu_rp_count=petsc_lu_rp_count+1
+  self%rp_id=petsc_lu_rp_count
+END IF
+WRITE(rp_tag,'(A,I0,A)')'oft_rp',self%rp_id,'_'
+!---Append unique suffix to PC prefix (if not already present from a previous setup)
+pc_prefix=''
+CALL PCGetOptionsPrefix(pc,pc_prefix,ierr)
+IF(INDEX(pc_prefix,TRIM(rp_tag))==0)THEN
+  CALL PCAppendOptionsPrefix(pc,TRIM(rp_tag),ierr)
+  pc_prefix=''
+  CALL PCGetOptionsPrefix(pc,pc_prefix,ierr)
+END IF
+IF(INDEX(pc_prefix,TRIM(rp_tag))==0)CALL oft_abort("Failed to set LU options prefix", &
+  "lu_pc_set_row_perm",__FILE__)
+!---Set option in global options database
+CALL PetscOptionsSetValue(PETSC_NULL_OPTIONS,"-"//TRIM(pc_prefix)//opt_name,opt_value,ierr)
+IF(ierr/=0)CALL oft_abort("Failed to set PETSc option -"//TRIM(pc_prefix)//opt_name, &
+  "lu_pc_set_row_perm",__FILE__)
+IF(oft_debug_print(2))WRITE(*,'(2X,5A)')'Disabling LU row permutation: -',TRIM(pc_prefix),opt_name,' ',opt_value
+DEBUG_STACK_POP
+END SUBROUTINE lu_pc_set_row_perm
 !---------------------------------------------------------------------------------
 !> Setup LU preconditioner object from XML definition
 !---------------------------------------------------------------------------------
@@ -1848,6 +1927,7 @@ TYPE(xml_node), INTENT(in) :: solver_node !< XML element containing solver defin
 INTEGER(i4), OPTIONAL, INTENT(in) :: level !< Level in MG hierarchy (optional)
 !---
 INTEGER(i4) :: ierr
+LOGICAL :: row_perm
 TYPE(xml_node) :: current_node
 CHARACTER(LEN=:), ALLOCATABLE :: factor_package
 DEBUG_STACK_PUSH
@@ -1868,6 +1948,13 @@ IF(ierr==0)THEN
     END IF
     DEALLOCATE(factor_package)
   END IF
+END IF
+!---
+CALL xml_get_element(solver_node,"row_perm",current_node,ierr)
+IF(ierr==0)THEN
+  CALL xml_read_content(current_node,row_perm,iostat=ierr)
+  IF(ierr/=0)CALL oft_xml_abort("Error reading `row_perm` node","lu_pc_load_xml",__FILE__)
+  self%row_perm=row_perm
 END IF
 DEBUG_STACK_POP
 end subroutine lu_pc_load_xml

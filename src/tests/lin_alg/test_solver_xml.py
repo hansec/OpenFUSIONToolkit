@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import pytest
 test_dir = os.path.abspath(os.path.dirname(__file__))
@@ -34,7 +35,8 @@ xml_template = """
 """
 
 # Common setup function and process handling
-def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, test_type=1, direct_ilu=False, expect_abort=None):
+def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, test_type=1, direct_ilu=False, expect_abort=None,
+              require_pkg='', return_stdout=False):
     os.chdir(test_dir)
     petsc_flag=('T' if petsc else 'F')
     nbase = 3
@@ -42,15 +44,15 @@ def xml_setup(xml_file, petsc=False, nprocs=1, ppn=1, cell_parts=0, test_type=1,
         nbase = 2 # Distribute finest level for MPI runs
     with open('oft.in','w+') as fid:
         fid.write(oft_in_template.format(petsc_flag,nbase,ppn))
-        if cell_parts > 0 or test_type != 1 or direct_ilu:
+        if cell_parts > 0 or test_type != 1 or direct_ilu or require_pkg:
             direct_ilu_flag = 'T' if direct_ilu else 'F'
-            fid.write("\n&test_solver_xml_options\n cell_parts={0}\n test_type={1}\n direct_ilu={2}\n/\n".format(
-                cell_parts, test_type, direct_ilu_flag))
+            fid.write("\n&test_solver_xml_options\n cell_parts={0}\n test_type={1}\n direct_ilu={2}\n require_pkg='{3}'\n/\n".format(
+                cell_parts, test_type, direct_ilu_flag, require_pkg))
     if direct_ilu:
-        return run_OFT("./test_solver_xml oft.in", nprocs, 60, expect_abort=expect_abort)
+        return run_OFT("./test_solver_xml oft.in", nprocs, 60, expect_abort=expect_abort, return_stdout=return_stdout)
     with open('oft_in.xml','w+') as fid:
         fid.write(xml_template.format(xml_file))
-    return run_OFT("./test_solver_xml oft.in oft_in.xml", nprocs, 60, expect_abort=expect_abort)
+    return run_OFT("./test_solver_xml oft.in oft_in.xml", nprocs, 60, expect_abort=expect_abort, return_stdout=return_stdout)
 
 def validate_result(iteration_count,converged_error):
     #
@@ -257,6 +259,84 @@ def test_petsc_lu_xml_type_aborts():
     </solver>
     """
     assert xml_setup(xml_file, petsc=True, expect_abort="`type` element is no longer supported")
+
+#============================================================================
+# PETSc LU with the pre-factorization row permutation disabled (<row_perm>F</row_perm>)
+# for SuperLU-DIST and MUMPS, as a block Jacobi sub-solver and as a direct solver.
+# "-ksp_view" (from PETSC_OPTIONS) prints the options of the LU factor(s), which are used
+# to check that the setting was applied (MUMPS only prints ICNTL values in the detailed
+# format, while SuperLU-DIST only prints its options in the default format).
+_petsc_row_perm_xml = {
+    'bjacobi': """
+    <solver type="gmres">
+        <its>-3</its>
+        <nrits>20</nrits>
+        <pre type="block_jacobi">
+            <nlocal>1</nlocal>
+            <solver type="lu">
+                <package>{0}</package>
+                {1}
+            </solver>
+        </pre>
+    </solver>
+    """,
+    'direct': """
+    <solver type="lu">
+        <package>{0}</package>
+        {1}
+    </solver>
+    """
+}
+_petsc_row_perm_view = {
+    'superd': ('-ksp_view', r'^\s*Row permutation\s+(\S+)', 'NOROWPERM'),
+    'mumps': ('-ksp_view ::ascii_info_detail', r'^\s*ICNTL\(6\)[^\n:]*:\s*(-?\d+)', '0')
+}
+
+def _petsc_row_perm_run(package, solver_type, row_perm, nprocs, monkeypatch):
+    # Run test with row permutation set to `row_perm` (None -> default) and check the
+    # row permutation reported by "-ksp_view" for all LU factors
+    row_perm_xml = ''
+    if row_perm is not None:
+        row_perm_xml = '<row_perm>{0}</row_perm>'.format('T' if row_perm else 'F')
+    xml_file = _petsc_row_perm_xml[solver_type].format(package, row_perm_xml)
+    view_opts, view_regex, disabled_value = _petsc_row_perm_view[package]
+    monkeypatch.setenv('PETSC_OPTIONS', view_opts)
+    result, std_out = xml_setup(xml_file, petsc=True, nprocs=nprocs, require_pkg=package, return_stdout=True)
+    if not result:
+        return False
+    found = re.findall(view_regex, std_out, flags=re.MULTILINE)
+    if len(found) == 0:
+        print("FAILED: row permutation setting not found in KSP view")
+        return False
+    for value in found:
+        if (value == disabled_value) != (row_perm is False):
+            print("FAILED: unexpected row permutation setting {0} (row_perm = {1})".format(value, row_perm))
+            return False
+    return True
+
+@pytest.mark.parametrize("package", ("superd", "mumps"))
+@pytest.mark.parametrize("solver_type,iteration_count", (("bjacobi", 1), ("direct", None)))
+@pytest.mark.parametrize("row_perm", (None, False))
+def test_petsc_lu_row_perm(package, solver_type, iteration_count, row_perm, monkeypatch):
+    '''PETSc LU (SuperLU-DIST and MUMPS) with the row permutation left at the default or
+    disabled, as a block Jacobi sub-solver and as a direct solver.'''
+    assert _petsc_row_perm_run(package, solver_type, row_perm, 1, monkeypatch)
+    assert validate_result(iteration_count, 5.1147216970434615)
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("package", ("superd", "mumps"))
+@pytest.mark.parametrize("solver_type", ("bjacobi", "direct"))
+def test_petsc_lu_row_perm_mpi(package, solver_type, monkeypatch):
+    '''PETSc LU (SuperLU-DIST and MUMPS) with the row permutation disabled on 2 MPI
+    tasks, as a block Jacobi sub-solver and as a distributed direct solver, compared
+    to the default (MUMPS does not apply ICNTL(6) to distributed matrices).'''
+    converged_error = 0.6394036978170452
+    assert _petsc_row_perm_run(package, solver_type, None, 2, monkeypatch)
+    with open('xml.results', 'r') as fid:
+        iteration_count = int(fid.readline())
+    assert validate_result(None, converged_error)
+    assert _petsc_row_perm_run(package, solver_type, False, 2, monkeypatch)
+    assert validate_result(iteration_count, converged_error)
 
 #============================================================================
 # Native overlapping Schwarz selected from XML: blocks within the process grown by one layer

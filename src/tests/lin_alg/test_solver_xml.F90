@@ -43,8 +43,10 @@ INTEGER(i4) :: io_unit,ierr
 INTEGER(i4) :: cell_parts=0
 INTEGER(i4) :: test_type=1
 LOGICAL :: direct_ilu=.FALSE.
+LOGICAL :: have_pkg
+CHARACTER(LEN=8) :: require_pkg='' ! Skip test if this LU package is not available
 TYPE(oft_fem_cell_overlap), TARGET :: cbld
-NAMELIST/test_solver_xml_options/cell_parts,test_type,direct_ilu
+NAMELIST/test_solver_xml_options/cell_parts,test_type,direct_ilu,require_pkg
 TYPE(multigrid_mesh), TARGET :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange
 TYPE(oft_lag_zerob), TARGET :: lag_zerob
@@ -54,6 +56,24 @@ CALL oft_init
 OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
 READ(io_unit,test_solver_xml_options,IOSTAT=ierr)
 CLOSE(io_unit)
+!---Skip if required LU package is not available
+have_pkg=.TRUE.
+SELECT CASE(TRIM(require_pkg))
+  CASE('superd')
+    have_pkg=.FALSE.
+#ifdef HAVE_SUPERLU_DIST
+    have_pkg=.TRUE.
+#endif
+  CASE('mumps')
+    have_pkg=.FALSE.
+#ifdef HAVE_MUMPS
+    have_pkg=.TRUE.
+#endif
+END SELECT
+IF(.NOT.have_pkg)THEN
+  IF(oft_env%head_proc)WRITE(*,*)'SKIP TEST'
+  CALL oft_finalize
+END IF
 !---Setup grid
 CALL multigrid_construct(mg_mesh)
 IF(mg_mesh%mesh%cad_type/=mesh_cube_id)CALL oft_abort('Wrong mesh type, test for CUBE only.','main',__FILE__)
