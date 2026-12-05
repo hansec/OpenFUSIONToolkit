@@ -20,7 +20,7 @@
 MODULE oft_xml
 USE, INTRINSIC :: iso_c_binding, ONLY: c_int, c_ptr, c_char, c_null_char, &
   c_null_ptr, c_f_pointer, c_associated, c_double, c_loc
-USE oft_local, ONLY: i4, r8, string_to_upper
+USE oft_local, ONLY: i4, i8, r8, string_to_upper
 IMPLICIT NONE
 !------------------------------------------------------------------------------
 !> Libxml2 node wrapper
@@ -55,6 +55,19 @@ INTERFACE
     TYPE(c_ptr), INTENT(out) :: doc_ptr !< Pointer to parsed xmlDoc object
     INTEGER(c_int) :: ierr !< 0 on success, nonzero on error
   END FUNCTION oft_xml_parse_file_c
+!------------------------------------------------------------------------------
+!> Parse an XML document held in memory, returning a pointer to the corresponding xmlDoc
+!------------------------------------------------------------------------------
+  FUNCTION oft_xml_parse_memory_c(buffer,size,url,quiet,doc_ptr) BIND(C, NAME="oft_xml_parse_memory") &
+      RESULT(ierr)
+    IMPORT c_int, c_ptr, c_char
+    CHARACTER(KIND=c_char), INTENT(in) :: buffer(*) !< Document contents
+    INTEGER(c_int), VALUE, INTENT(in) :: size !< Number of bytes in buffer
+    CHARACTER(KIND=c_char), INTENT(in) :: url(*) !< Document name for parser messages (null-terminated)
+    INTEGER(c_int), VALUE, INTENT(in) :: quiet !< Suppress parser messages if nonzero
+    TYPE(c_ptr), INTENT(out) :: doc_ptr !< Pointer to parsed xmlDoc object
+    INTEGER(c_int) :: ierr !< 0 on success, nonzero on error
+  END FUNCTION oft_xml_parse_memory_c
 !------------------------------------------------------------------------------
 !> Retrieve a pointer to the root element of an xmlDoc object
 !------------------------------------------------------------------------------
@@ -225,6 +238,9 @@ xml_exception_depth=0
 END SUBROUTINE xml_clear_exceptions
 !---------------------------------------------------------------------------------
 !> Parse an XML file
+!!
+!! The file is opened and read by the calling process only. To read the file once
+!! and share it with all MPI tasks use \ref oft_base::oft_xml_parsefile_bcast instead.
 !---------------------------------------------------------------------------------
 SUBROUTINE xml_parsefile(filepath,doc,ierr)
 CHARACTER(LEN=*), INTENT(in) :: filepath !< Path to XML file
@@ -238,20 +254,92 @@ DO i=1,LEN_TRIM(filepath)
 END DO
 c_filepath(LEN_TRIM(filepath)+1) = c_null_char
 ierr = INT(oft_xml_parse_file_c(c_filepath, doc%doc), i4)
-IF(ierr/=0)THEN
-    doc%doc=c_null_ptr
-    doc%root=>NULL()
-  RETURN
-END IF
-ALLOCATE(doc%root)
-ierr = INT(oft_xml_get_root_c(doc%doc, doc%root%obj), i4)
-IF(ierr/=0)THEN
-    CALL oft_xml_free_doc_c(doc%doc)
-    doc%doc=c_null_ptr
-    doc%root=>NULL()
-  RETURN
-END IF
+CALL xml_doc_set_root(doc,ierr)
 END SUBROUTINE xml_parsefile
+!---------------------------------------------------------------------------------
+!> Parse an XML document from an in-memory buffer
+!!
+!! Produces the same document as \ref xml_parsefile would for a file holding
+!! `buffer`, without accessing any file.
+!---------------------------------------------------------------------------------
+SUBROUTINE xml_parsebuffer(buffer,doc,ierr,name,quiet)
+CHARACTER(LEN=*), INTENT(in) :: buffer !< Document contents
+TYPE(xml_doc), INTENT(out) :: doc !< XML document object
+INTEGER(i4), INTENT(out) :: ierr !< Error flag (0 on success)
+CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: name !< Document name for parser messages (eg. source file path)
+LOGICAL, OPTIONAL, INTENT(in) :: quiet !< Suppress parser error messages? (default: `.FALSE.`)
+CHARACTER(LEN=:), ALLOCATABLE :: c_name
+INTEGER(c_int) :: c_quiet
+c_name='buffer'
+IF(PRESENT(name))c_name=TRIM(name)
+c_name=c_name//c_null_char
+c_quiet=0
+IF(PRESENT(quiet))THEN
+  IF(quiet)c_quiet=1
+END IF
+doc%doc=c_null_ptr
+IF(LEN(buffer)==0)THEN
+  ierr=2
+ELSE
+  ierr = INT(oft_xml_parse_memory_c(buffer, INT(LEN(buffer),c_int), c_name, c_quiet, doc%doc), i4)
+END IF
+CALL xml_doc_set_root(doc,ierr)
+END SUBROUTINE xml_parsebuffer
+!---------------------------------------------------------------------------------
+!> Finish setting up a parsed XML document by locating its root node
+!!
+!! If `ierr` is nonzero on input, or the root node cannot be found, the document is
+!! freed and `doc` is left empty with `ierr` nonzero.
+!---------------------------------------------------------------------------------
+SUBROUTINE xml_doc_set_root(doc,ierr)
+TYPE(xml_doc), INTENT(inout) :: doc !< XML document object
+INTEGER(i4), INTENT(inout) :: ierr !< Error flag from parsing (0 on success)
+IF(ierr==0)THEN
+  ALLOCATE(doc%root)
+  ierr = INT(oft_xml_get_root_c(doc%doc, doc%root%obj), i4)
+  IF(ierr==0)RETURN
+  DEALLOCATE(doc%root)
+END IF
+IF(c_associated(doc%doc))CALL oft_xml_free_doc_c(doc%doc)
+doc%doc=c_null_ptr
+doc%root=>NULL()
+END SUBROUTINE xml_doc_set_root
+!---------------------------------------------------------------------------------
+!> Read the full contents of a file into memory
+!!
+!! Error codes: `-1` if the file does not exist, `-2` if it cannot be opened or read,
+!! or if it is too large (> 2 GiB) to be passed to the XML parser.
+!---------------------------------------------------------------------------------
+SUBROUTINE xml_readfile(filepath,buffer,ierr)
+CHARACTER(LEN=*), INTENT(in) :: filepath !< Path to file
+CHARACTER(LEN=:), ALLOCATABLE, INTENT(out) :: buffer !< File contents
+INTEGER(i4), INTENT(out) :: ierr !< Error flag (0 on success)
+INTEGER(i4) :: io_unit,ios
+INTEGER(i8) :: fsize
+LOGICAL :: exists
+INQUIRE(FILE=TRIM(filepath),EXIST=exists)
+IF(.NOT.exists)THEN
+  ierr=-1
+  RETURN
+END IF
+ierr=-2
+OPEN(NEWUNIT=io_unit,FILE=TRIM(filepath),ACCESS='STREAM',FORM='UNFORMATTED', &
+  STATUS='OLD',ACTION='READ',IOSTAT=ios)
+IF(ios/=0)RETURN
+INQUIRE(UNIT=io_unit,SIZE=fsize)
+IF((fsize<0).OR.(fsize>=INT(HUGE(1_i4),i8)))THEN
+  CLOSE(io_unit)
+  RETURN
+END IF
+ALLOCATE(CHARACTER(LEN=INT(fsize,i4)) :: buffer)
+IF(fsize>0)READ(io_unit,IOSTAT=ios)buffer
+CLOSE(io_unit)
+IF(ios/=0)THEN
+  DEALLOCATE(buffer)
+  RETURN
+END IF
+ierr=0
+END SUBROUTINE xml_readfile
 !---------------------------------------------------------------------------------
 !> Retrieve the i-th xml node with a given name contained within a parent node
 !---------------------------------------------------------------------------------

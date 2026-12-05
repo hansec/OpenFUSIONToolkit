@@ -31,6 +31,36 @@ int oft_xml_parse_file(const char* filepath, void** doc_ptr) {
 }
 
 /**
+ * Parse an XML document held in memory
+ *
+ * Equivalent to \ref oft_xml_parse_file, but parses an in-memory copy of the
+ * document (eg. file contents read on one MPI rank and broadcast to the
+ * others), so no file is accessed. The buffer is not modified or retained,
+ * and the returned document must be freed with \ref oft_xml_free_doc.
+ *
+ * @param buffer  Document contents (need not be null-terminated)
+ * @param size    Number of bytes in buffer
+ * @param url     Null-terminated name used for the document in parser
+ *                messages (eg. the source file path), or NULL
+ * @param quiet   If nonzero, suppress parser error and warning messages
+ * @param doc_ptr Output pointer to xmlDoc
+ * @return 0 on success, nonzero on error
+ */
+int oft_xml_parse_memory(const char* buffer, int size, const char* url,
+                         int quiet, void** doc_ptr) {
+    xmlDoc* doc;
+    int options = 0;
+    *doc_ptr = NULL;
+    if (buffer == NULL || size <= 0) return 1;
+    LIBXML_TEST_VERSION
+    if (quiet) options = XML_PARSE_NOERROR | XML_PARSE_NOWARNING;
+    doc = xmlReadMemory(buffer, size, url, NULL, options);
+    if (doc == NULL) return 2;
+    *doc_ptr = (void*)doc;
+    return 0;
+}
+
+/**
  * Retrieve a pointer to the root element of an XML document
  *
  * @param doc_ptr  Pointer to xmlDoc

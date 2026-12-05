@@ -83,21 +83,20 @@ CALL c_f_pointer(slens, slens_tmp, [4])
 slens_tmp=[OFT_MPI_PLEN,OFT_SLEN,OFT_PATH_SLEN,OFT_ERROR_SLEN]
 END SUBROUTINE oftpy_get_slens
 !---------------------------------------------------------------------------------
-!> Needs docs
+!> Load an XML file and return a pointer to its root node
+!!
+!! The file is read on rank 0 only and broadcast to other MPI tasks (if any), so
+!! this must be called by all tasks. If the file does not exist or cannot be parsed,
+!! `oft_node_ptr` is not set on any task.
 !---------------------------------------------------------------------------------
 SUBROUTINE oftpy_load_xml(xml_file,oft_node_ptr) BIND(C,NAME="oftpy_load_xml")
-CHARACTER(KIND=c_char), INTENT(in) :: xml_file(OFT_PATH_SLEN) !< Needs docs
-TYPE(c_ptr), INTENT(out) :: oft_node_ptr !< Needs docs
+CHARACTER(KIND=c_char), INTENT(in) :: xml_file(OFT_PATH_SLEN) !< Path to XML file
+TYPE(c_ptr), INTENT(out) :: oft_node_ptr !< Pointer to root node of the parsed document
 INTEGER(i4) :: ierr
-LOGICAL :: rst
 CHARACTER(LEN=OFT_PATH_SLEN) :: xml_filename = 'none'
 TYPE(xml_doc) :: doc
-TYPE(xml_node), POINTER :: oft_node
-!---Test for existence of XML file
 CALL copy_string_rev(xml_file,xml_filename)
-INQUIRE(FILE=TRIM(xml_filename),exist=rst)
-IF(.NOT.rst)RETURN
-CALL xml_parsefile(TRIM(xml_filename),doc,ierr)
+CALL oft_xml_parsefile_bcast(TRIM(xml_filename),doc,ierr)
 IF(ierr/=0)RETURN
 oft_node_ptr=C_LOC(doc%root)
 END SUBROUTINE oftpy_load_xml

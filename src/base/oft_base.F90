@@ -24,8 +24,9 @@ MODULE oft_base
 USE, INTRINSIC :: iso_fortran_env, ONLY: error_unit, output_unit
 USE omp_lib
 USE oft_local
-USE oft_xml, ONLY: xml_doc,xml_node,xml_nodelist,xml_parsefile,xml_get_element,xml_hasAttribute, &
-  xml_read_content,xml_read_attribute,xml_print_exceptions,xml_clear_exceptions
+USE oft_xml, ONLY: xml_doc,xml_node,xml_nodelist,xml_parsefile,xml_parsebuffer,xml_readfile, &
+  oft_xml_free,xml_get_element,xml_hasAttribute,xml_read_content,xml_read_attribute, &
+  xml_print_exceptions,xml_clear_exceptions
 USE oft_sort, ONLY: sort_array
 #ifdef HAVE_PETSC
 USE petscsys
@@ -101,8 +102,9 @@ INTERFACE oft_mpi_bcast
   MODULE PROCEDURE oft_mpi_bcasti8a
   MODULE PROCEDURE oft_mpi_bcastra
   MODULE PROCEDURE oft_mpi_bcastsa
+  MODULE PROCEDURE oft_mpi_bcasts
 END INTERFACE oft_mpi_bcast
-PRIVATE oft_mpi_bcastl, oft_mpi_bcasti4a, oft_mpi_bcasti8a, oft_mpi_bcastra, oft_mpi_bcastsa
+PRIVATE oft_mpi_bcastl, oft_mpi_bcasti4a, oft_mpi_bcasti8a, oft_mpi_bcastra, oft_mpi_bcastsa, oft_mpi_bcasts
 !------------------------------------------------------------------------------
 !> Blocking point-to-point send to another processor
 !------------------------------------------------------------------------------
@@ -328,13 +330,11 @@ IF(PRESENT(nthreads))THEN
   IF((nthreads>0).AND.(oft_env%nthreads/=MAX(omp_nthreads,1)))CALL oft_abort( &
   'Error setting number of threads','oft_init',__FILE__)
 END IF
-!---Parse xml file if necessary
+!---Parse xml file if necessary (read on rank 0 only and broadcast to all tasks)
 IF(oft_env%xml_file(1:4)/='none')THEN
-  !---Test for existence of XML file
-  INQUIRE(FILE=TRIM(oft_env%xml_file),exist=rst)
-  IF(.NOT.rst)CALL oft_abort('XML file specified but does not exist.','oft_init',__FILE__)
   ALLOCATE(oft_env%xml_doc)
-  CALL xml_parsefile(oft_env%xml_file,oft_env%xml_doc,ierr)
+  CALL oft_xml_parsefile_bcast(oft_env%xml_file,oft_env%xml_doc,ierr)
+  IF(ierr==-1)CALL oft_abort('XML file specified but does not exist.','oft_init',__FILE__)
   IF(ierr/=0)CALL oft_abort('Error parsing XML input file','oft_init',__FILE__)
   oft_env%xml=>oft_env%xml_doc%root
 END IF
@@ -552,6 +552,55 @@ CHARACTER(LEN=*), INTENT(in) :: fname !< Source file name
 CALL xml_print_exceptions()
 CALL oft_abort(error_str,sname,fname)
 END SUBROUTINE oft_xml_abort
+!---------------------------------------------------------------------------------
+!> Parse an XML file collectively, reading it on rank 0 only
+!!
+!! Rank 0 reads the whole file into memory and broadcasts it to all other MPI
+!! tasks, which then each parse the document from that buffer. This avoids every
+!! task opening the file, which can produce significant metadata load on
+!! parallel file systems at scale. Without MPI, or with a single task, this is
+!! equivalent to \ref oft_xml::xml_parsefile, except for the error codes below.
+!!
+!! Must be called by all tasks in `oft_env%COMM`. The file named by `filepath` on
+!! rank 0 is read, and only rank 0 prints parser messages. The error flag is the
+!! same on all tasks: `-1` if the file does not exist, `-2` if it could not be read,
+!! and positive if parsing failed.
+!---------------------------------------------------------------------------------
+SUBROUTINE oft_xml_parsefile_bcast(filepath,doc,ierr)
+CHARACTER(LEN=*), INTENT(in) :: filepath !< Path to XML file (only used on rank 0)
+TYPE(xml_doc), INTENT(out) :: doc !< XML document object
+INTEGER(i4), INTENT(out) :: ierr !< Error flag (0 on success, see above)
+INTEGER(i4) :: file_info(2)
+CHARACTER(LEN=:), ALLOCATABLE :: buffer
+DEBUG_STACK_PUSH
+!---Read file on rank 0 and share status and size
+file_info=0
+IF(oft_env%rank==0)THEN
+  CALL xml_readfile(filepath,buffer,file_info(1))
+  IF(file_info(1)==0)file_info(2)=LEN(buffer)
+END IF
+CALL oft_mpi_bcast(file_info,2)
+ierr=file_info(1)
+IF(ierr/=0)THEN
+  DEBUG_STACK_POP
+  RETURN
+END IF
+!---Share contents and parse from memory on all tasks
+IF(oft_env%rank/=0)ALLOCATE(CHARACTER(LEN=file_info(2)) :: buffer)
+CALL oft_mpi_bcast(buffer)
+CALL xml_parsebuffer(buffer,doc,ierr,name=filepath,quiet=(oft_env%rank/=0))
+DEALLOCATE(buffer)
+!---Ensure all tasks agree on the result
+IF(oft_env%nprocs>1)THEN
+  file_info(1)=oft_mpi_max(ierr)
+  IF((file_info(1)/=0).AND.(ierr==0))THEN
+    DEALLOCATE(doc%root)
+    CALL oft_xml_free(doc%doc)
+  END IF
+  ierr=file_info(1)
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE oft_xml_parsefile_bcast
 !------------------------------------------------------------------------------
 !> Standardized warning printing for Open FUSION Toolkit
 !------------------------------------------------------------------------------
@@ -1096,6 +1145,23 @@ IF(ierr/=0)CALL oft_abort('Error in MPI_BCAST','oft_mpi_bcastsa',__FILE__)
 DEBUG_STACK_POP
 #endif
 END SUBROUTINE oft_mpi_bcastsa
+!---------------------------------------------------------------------------------
+!> character scalar implementation of \ref oft_base::oft_mpi_bcast
+!!
+!! The string on rank 0 is copied to all other processors (no-op without MPI).
+!! The string must already have the same length on all processors.
+!---------------------------------------------------------------------------------
+SUBROUTINE oft_mpi_bcasts(a)
+CHARACTER(LEN=*), INTENT(inout) :: a !< String (input on rank 0, output elsewhere)
+#ifdef HAVE_MPI
+INTEGER(i4) :: ierr
+IF(oft_env%nprocs==1.OR.LEN(a)<=0)RETURN
+DEBUG_STACK_PUSH
+CALL MPI_BCAST(a,LEN(a),OFT_MPI_CHAR,0,oft_env%COMM,ierr)
+IF(ierr/=0)CALL oft_abort('Error in MPI_BCAST','oft_mpi_bcasts',__FILE__)
+DEBUG_STACK_POP
+#endif
+END SUBROUTINE oft_mpi_bcasts
 !---------------------------------------------------------------------------------
 !> integer(i8) array implementation of \ref oft_base::oft_mpi_send
 !!

@@ -24,7 +24,8 @@ TYPE(xml_node) :: root_node,current_node
 TYPE(xml_nodelist) :: child_nodes
 CHARACTER(LEN=:), ALLOCATABLE :: content
 INTEGER(i4) :: test_id=1
-NAMELIST/test_io_options/test_id
+INTEGER(i4) :: parse_mode=0
+NAMELIST/test_io_options/test_id,parse_mode
 !------------------------------------------------------------------------------
 ! Initialize enviroment
 !------------------------------------------------------------------------------
@@ -35,8 +36,22 @@ READ(iounit,test_io_options,IOSTAT=ierr)
 CLOSE(iounit)
 
 !---Parse test file
-CALL xml_parsefile('test_file.xml',doc,ierr)
-IF(ierr/=0)CALL oft_abort('Error parsing XML input file','test_xml',__FILE__)
+SELECT CASE(parse_mode)
+CASE(0)
+    ! Serial parse on each task
+    CALL xml_parsefile('test_file.xml',doc,ierr)
+    IF(ierr/=0)CALL oft_abort('Error parsing XML input file','test_xml',__FILE__)
+CASE(1)
+    ! Collective parse (read on rank 0 and broadcast)
+    CALL oft_xml_parsefile_bcast('test_file.xml',doc,ierr)
+    IF(ierr/=0)CALL oft_abort('Error parsing XML input file','test_xml',__FILE__)
+CASE(2)
+    ! Use document loaded by oft_init from the command line
+    IF(.NOT.ASSOCIATED(oft_env%xml))CALL oft_abort('No XML document loaded by oft_init','test_xml',__FILE__)
+    doc%root=>oft_env%xml
+CASE DEFAULT
+    CALL oft_abort('Unknown parse mode','test_xml',__FILE__)
+END SELECT
 
 SELECT CASE(test_id)
 CASE(1)
