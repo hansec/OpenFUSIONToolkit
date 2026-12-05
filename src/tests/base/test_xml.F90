@@ -30,6 +30,9 @@ NAMELIST/test_io_options/test_id,parse_mode
 ! Initialize enviroment
 !------------------------------------------------------------------------------
 CALL oft_init
+!---Check runtime options from the input file reached all tasks (read on rank 0 and broadcast)
+IF((.NOT.oft_env%test_run).OR.(oft_env%nparts/=2))CALL oft_abort( &
+  'Runtime options not set from input file','test_xml',__FILE__)
 !---Read in options
 OPEN(NEWUNIT=iounit,FILE=oft_env%ifile)
 READ(iounit,test_io_options,IOSTAT=ierr)

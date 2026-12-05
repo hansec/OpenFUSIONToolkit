@@ -11,6 +11,7 @@ oft_in_template = """
  ppn=1
  debug=0
  test_run=T
+ nparts=2
 /
 
 &test_io_options
@@ -52,6 +53,24 @@ def test_base(test_id, parse_mode):
 def test_base_mpi(test_id, parse_mode):
     """XML parsing on 2 MPI tasks: every task must see the full document when it is read on rank 0 and broadcast."""
     assert io_setup(test_id, parse_mode, nproc=2)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("nproc", (1, pytest.param(2, marks=pytest.mark.mpi)))
+@pytest.mark.parametrize("contents,message", (
+    (None, 'Input file does not exist.'),
+    ('&test_io_options\n test_id=1\n/\n', 'No runtime options found in input file.'),
+    ('&runtime_options\n bad_option=1\n/\n', 'Error parsing runtime options.'),
+))
+def test_bad_input_file(nproc, contents, message):
+    """A missing input file, or one with missing or invalid runtime options, must abort all tasks cleanly in oft_init."""
+    os.chdir(test_dir)
+    if os.path.exists('oft_bad.in'):
+        os.remove('oft_bad.in')
+    if contents is not None:
+        with open('oft_bad.in', 'w+') as fid:
+            fid.write(contents)
+    assert run_OFT("./test_xml oft_bad.in", nproc, 60, expect_abort=message)
 
 
 @pytest.mark.coverage

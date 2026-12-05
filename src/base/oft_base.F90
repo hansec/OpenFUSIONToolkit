@@ -231,6 +231,7 @@ SUBROUTINE oft_init(nthreads,quiet)
 INTEGER(i4), INTENT(in), OPTIONAL :: nthreads !< Number for threads to use (negative for default)
 LOGICAL, INTENT(in), OPTIONAL :: quiet !< If `True`, do not print OFT environment information on initialization
 INTEGER(i4) :: ierr,thrdtype,nargs,io_unit
+INTEGER(i4) :: runtime_info(8)
 REAL(r8) :: elapsed_time
 INTEGER(i4) :: ppn=1
 INTEGER(i4) :: debug=0
@@ -282,16 +283,35 @@ ELSE
     END IF
   END IF
 END IF
-!---Test for existence of settings file
-INQUIRE(file=oft_env%ifile,exist=rst)
-IF(.NOT.rst)CALL oft_abort('Input file does not exist.','oft_init',__FILE__)
-!---Read in node options
+!---Read in node options on rank 0 only and broadcast to all tasks
 test_run=.FALSE.
-OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
-READ(io_unit,runtime_options,IOSTAT=ierr)
-CLOSE(io_unit)
-IF(ierr<0)CALL oft_abort('No runtime options found in input file.','oft_init',__FILE__)
-IF(ierr>0)CALL oft_abort('Error parsing runtime options.','oft_init',__FILE__)
+runtime_info=0
+IF(oft_env%head_proc)THEN
+  !---Test for existence of settings file
+  INQUIRE(file=oft_env%ifile,exist=rst)
+  IF(rst)THEN
+    OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
+    READ(io_unit,runtime_options,IOSTAT=ierr)
+    CLOSE(io_unit)
+    IF(ierr<0)runtime_info(1)=2
+    IF(ierr>0)runtime_info(1)=3
+  ELSE
+    runtime_info(1)=1
+  END IF
+  runtime_info(2:)=[ppn,omp_nthreads,debug,nparts,MERGE(1,0,oft_stack_disabled), &
+    MERGE(1,0,use_petsc),MERGE(1,0,test_run)]
+END IF
+CALL oft_mpi_bcast(runtime_info,8)
+IF(runtime_info(1)==1)CALL oft_abort('Input file does not exist.','oft_init',__FILE__)
+IF(runtime_info(1)==2)CALL oft_abort('No runtime options found in input file.','oft_init',__FILE__)
+IF(runtime_info(1)==3)CALL oft_abort('Error parsing runtime options.','oft_init',__FILE__)
+ppn=runtime_info(2)
+omp_nthreads=runtime_info(3)
+debug=runtime_info(4)
+nparts=runtime_info(5)
+oft_stack_disabled=(runtime_info(6)==1)
+use_petsc=(runtime_info(7)==1)
+test_run=(runtime_info(8)==1)
 !---Seed pRNG if test run for repeatability (does not work on < GCC 9)
 #if !defined(__GNUC__) || (__GNUC__ > 9)
 IF(test_run)THEN
