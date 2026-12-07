@@ -28,7 +28,7 @@ USE oft_la_utils, ONLY: combine_matrices
 USE oft_solver_base, ONLY: oft_solver
 USE oft_solver_utils, ONLY: create_solver_xml, create_petsc_solver
 #ifdef HAVE_PETSC
-USE oft_petsc_solvers, ONLY: oft_petsc_direct_solver
+USE oft_petsc_solvers, ONLY: oft_petsc_direct_solver, oft_petsc_solver
 #endif
 !
 USE fem_base, ONLY: oft_ml_fem_type
@@ -45,8 +45,9 @@ INTEGER(i4) :: test_type=1
 LOGICAL :: direct_ilu=.FALSE.
 LOGICAL :: have_pkg
 CHARACTER(LEN=8) :: require_pkg='' ! Skip test if this LU package is not available
+INTEGER(i4) :: ksp_view=0 ! View PETSc solver after solve (0: no, 1: default format, 2: detailed format)
 TYPE(oft_fem_cell_overlap), TARGET :: cbld
-NAMELIST/test_solver_xml_options/cell_parts,test_type,direct_ilu,require_pkg
+NAMELIST/test_solver_xml_options/cell_parts,test_type,direct_ilu,require_pkg,ksp_view
 TYPE(multigrid_mesh), TARGET :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange
 TYPE(oft_lag_zerob), TARGET :: lag_zerob
@@ -145,6 +146,15 @@ CALL mop%apply(u,v)
 CALL lag_zerob%apply(v)
 CALL u%set(0.d0)
 CALL linv%apply(u,v)
+#ifdef HAVE_PETSC
+!---View PETSc solver (eg. to check LU factor options)
+IF(ksp_view>0)THEN
+  SELECT TYPE(linv)
+    CLASS IS(oft_petsc_solver)
+      CALL petsc_ksp_view(linv,ksp_view>1)
+  END SELECT
+END IF
+#endif
 uu=u%dot(u)
 IF(oft_env%head_proc)THEN
   OPEN(NEWUNIT=io_unit,FILE='xml.results')
@@ -263,4 +273,18 @@ IF(ASSOCIATED(linv%pre))CALL linv%pre%delete
 CALL linv%delete
 CALL comp_rep%delete
 END SUBROUTINE test_comp_bj
+#ifdef HAVE_PETSC
+!---------------------------------------------------------------------------------
+! View a PETSc solver's KSP object on stdout, optionally in detailed format
+!---------------------------------------------------------------------------------
+SUBROUTINE petsc_ksp_view(solver,detail)
+USE petscksp
+CLASS(oft_petsc_solver), INTENT(inout) :: solver
+LOGICAL, INTENT(in) :: detail
+INTEGER(i4) :: ierr
+IF(detail)CALL PetscViewerPushFormat(PETSC_VIEWER_STDOUT_WORLD,PETSC_VIEWER_ASCII_INFO_DETAIL,ierr)
+CALL KSPView(solver%solver,PETSC_VIEWER_STDOUT_WORLD,ierr)
+IF(detail)CALL PetscViewerPopFormat(PETSC_VIEWER_STDOUT_WORLD,ierr)
+END SUBROUTINE petsc_ksp_view
+#endif
 END PROGRAM test_solver_xml
