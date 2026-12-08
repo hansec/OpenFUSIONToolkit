@@ -1,0 +1,54 @@
+&runtime_options
+ debug=0                   ! Debug verbosity level
+/
+
+&mesh_options
+ meshname='cyl_tearing'    ! Name of mesh
+ cad_type=0                ! Native mesh format
+ nlevels=2                 ! Number of mesh levels (base mesh is distributed on level 2)
+ nbase=1                   ! Level to decompose mesh for MPI
+ grid_order=2              ! Use quadratic mesh mapping
+/
+
+&native_mesh_options
+ filename='MUG-cyl_tearing.h5' ! Mesh file
+ reflect=T                 ! Reflect mesh across z=0 plane
+ ref_periodic=T            ! Make mesh periodic in z after reflection
+ cyl_mesh=T                ! Place quadratic nodes on circles about the z-axis
+ cyl_rmin=0.07             ! Only curve entities with average radius > 0.07 m (outside unstructured core)
+/
+
+&cyl_tearing_options
+ order=2                   ! FE order
+ minlev=3                  ! Lowest FE level (single level, no multigrid)
+ eq_file='tearing_eq.dat'  ! Equilibrium profile file (from create_eq.py)
+ mm=1                      ! Poloidal mode number of perturbation
+ nn=1                      ! Axial mode number of perturbation
+ db=1.E-4                  ! Perturbation amplitude [T]
+ escale=1.E-2              ! Perturbation energy maintained by rescaling each step [J] (<= 0 to disable)
+ plot_run=F                ! Perform post-processing run?
+ pm=F                      ! Print solver progress?
+/
+
+&xmhd_options
+ xmhd_adv_den=F            ! Do not advance density
+ xmhd_adv_temp=F           ! Do not advance temperature (pressureless)
+ bbc='bc'                  ! Perfectly-conducting BC for B-field
+ vbc='all'                 ! Zero-flow BC for velocity
+ dt=1.3E-5                 ! Time step [s] (~20 tau_A)
+ eta=15.423                ! Resistivity [m^2/s] (S = 1E5)
+ visc_type='kin'           ! Kinematic viscosity (nu Lap V, as in Sovinec et al.)
+ nu_visc=1.5423E-2         ! Fluid viscosity [m^2/s] (Pm = 1E-3)
+ nsteps=150                ! Number of time steps to take
+ rst_freq=10               ! Restart file frequency
+ lin_tol=1.E-9             ! Linear solver tolerance
+ maxextrap=1               ! Disable extrapolation of the initial guess
+ mu_ion=2.                 ! Ion mass (atomic units)
+ xmhd_prefreq=1000         ! Preconditioner update frequency (> nsteps: factor once)
+/
+
+&xmhd_plot_options
+ t0=1.E-8                  ! Time of first plot (offset from 0 so roundoff does not skip samples)
+ dt=1.3E-4                 ! Time between plots
+ rst_end=150               ! Index of last restart file
+/

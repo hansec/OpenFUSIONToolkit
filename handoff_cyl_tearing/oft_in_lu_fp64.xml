@@ -1,0 +1,9 @@
+<oft>
+  <xmhd>
+    <!-- Distributed direct solve (FP64) (requires SuperLU-DIST) -->
+    <pre type="lu">
+      <package>superd</package>
+      <distributed>T</distributed>
+    </pre>
+  </xmhd>
+</oft>

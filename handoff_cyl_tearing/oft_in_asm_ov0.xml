@@ -1,0 +1,12 @@
+<oft>
+  <xmhd>
+    <!-- Additive Schwarz (cell mode, no overlap, one block per process) with local LU sub-solves -->
+    <pre type="add_schwarz">
+      <overlap_mode>cell</overlap_mode>
+      <overlap>0</overlap>
+      <solver type="lu">
+        <package>superd</package>
+      </solver>
+    </pre>
+  </xmhd>
+</oft>

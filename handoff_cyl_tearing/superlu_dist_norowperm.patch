@@ -1,0 +1,36 @@
+diff --git a/src/lin_alg/superlu_dist_bridge.c b/src/lin_alg/superlu_dist_bridge.c
+index fb0113eff..6a88f2ee6 100644
+--- a/src/lin_alg/superlu_dist_bridge.c
++++ b/src/lin_alg/superlu_dist_bridge.c
+@@ -436,11 +436,8 @@ oft_superlu_dist_pdgssvx_c(int iopt, int_t n, int_t nnz_loc, int_t m_loc, int_t
+ 			LUfactors->A_set = false;
+ 			set_default_options_dist(&LUfactors->options);
+ 			LUfactors->options.Equil = NO;
+-#if (SUPERLU_DIST_MAJOR_VERSION > 5) || ((SUPERLU_DIST_MAJOR_VERSION == 5) && (SUPERLU_DIST_MINOR_VERSION > 3))
+-			LUfactors->options.RowPerm = LargeDiag_MC64;
+-#else
+-			LUfactors->options.RowPerm = LargeDiag;
+-#endif
++			// TEMPORARY (tearing example test, do not commit): disable MC64 row permutation
++			LUfactors->options.RowPerm = NOROWPERM;
+ 			LUfactors->options.ReplaceTinyPivot = NO;
+ 			if (!iter_refine) LUfactors->options.IterRefine = NOREFINE;
+ 			LUfactors->options.Trans = NOTRANS;
+diff --git a/src/lin_alg/superlu_dist_s_bridge.c b/src/lin_alg/superlu_dist_s_bridge.c
+index fe5a75635..b8adf4092 100644
+--- a/src/lin_alg/superlu_dist_s_bridge.c
++++ b/src/lin_alg/superlu_dist_s_bridge.c
+@@ -199,11 +199,8 @@ oft_superlu_dist_psgssvx_c(int iopt, int_t n, int_t nnz_loc, int_t m_loc, int_t
+             LUfactors->A_set = false;
+             set_default_options_dist(&LUfactors->options);
+             LUfactors->options.Equil = NO;
+-#if (SUPERLU_DIST_MAJOR_VERSION > 5) || ((SUPERLU_DIST_MAJOR_VERSION == 5) && (SUPERLU_DIST_MINOR_VERSION > 3))
+-            LUfactors->options.RowPerm = LargeDiag_MC64;
+-#else
+-            LUfactors->options.RowPerm = LargeDiag;
+-#endif
++            // TEMPORARY (tearing example test, do not commit): disable MC64 row permutation
++            LUfactors->options.RowPerm = NOROWPERM;
+             LUfactors->options.ReplaceTinyPivot = NO;
+             if (!iter_refine) LUfactors->options.IterRefine = NOREFINE;
+             LUfactors->options.Trans = NOTRANS;

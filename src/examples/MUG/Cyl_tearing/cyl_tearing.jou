@@ -1,0 +1,54 @@
+reset
+undo off
+
+# Cylinder geometry [m]: radius of unstructured core (rc), resonant surface (rs),
+# outer radius of packed region (rp) and wall (a) radii
+# hz is half of the periodic length (L = 2*pi*R0 with R0 = 5/9 m)
+#{rc = 0.08}
+#{rs = 0.3859}
+#{rp = 0.55}
+#{a = 1.0}
+#{hz = PI*5.0/9.0}
+# Resolution: circumferential, radial (core, inside resonant surface, outside resonant surface, edge) and axial (half length)
+#{nth = 32}
+#{nr_core = 2}
+#{nr_in = 12}
+#{nr_out = 9}
+#{nr_edge = 9}
+#{nz = 2}
+# Radial packing toward the resonant surface (positive biases toward the outer radius of an annulus)
+#{bias_in = 2.0}
+#{bias_out = -1.6}
+
+create surface circle radius {a} zplane
+sweep surface 1 vector 0 0 1 distance {hz}
+# Volume 1: rp < r < a, Volume 2: rs < r < rp, Volume 3: rc < r < rs, Volume 4: r < rc
+webcut volume 1 with cylinder radius {rp} axis z center 0 0 0
+webcut volume 2 with cylinder radius {rs} axis z center 0 0 0
+webcut volume 3 with cylinder radius {rc} axis z center 0 0 0
+imprint all
+merge all
+# Mesh cross-section (z = 0) and sweep along z
+curve in surface 6 12 18 21 interval {nth}
+curve in surface 6 12 18 21 scheme equal
+surface 21 scheme circle interval {nr_core} fraction 0.5
+surface 18 scheme hole rad_intervals {nr_in} bias {bias_in}
+surface 12 scheme hole rad_intervals {nr_out} bias {bias_out}
+surface 6 scheme hole rad_intervals {nr_edge} bias 0
+mesh surface 6 12 18 21
+volume 1 2 3 4 interval {nz}
+volume 1 scheme sweep source surface 6 target surface 5
+volume 2 scheme sweep source surface 12 target surface 11
+volume 3 scheme sweep source surface 18 target surface 17
+volume 4 scheme sweep source surface 21 target surface 20
+mesh volume 1 2 3 4
+
+# Single block containing the full plasma
+set duplicate block elements off
+block 1 volume 1 2 3 4
+block all element type hex27
+# Periodic face (z = hz), matched to z = -hz following reflection
+nodeset 1 surface 5 11 17 20
+
+quality volume all shape
+export Genesis "MUG-cyl_tearing.g" overwrite
