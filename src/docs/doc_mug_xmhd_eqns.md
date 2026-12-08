@@ -368,8 +368,10 @@ Additional details:
    `xmhd_si>0` or `xmhd_si_sound>0` (default `0`, disabled), an \f$ O(\Delta t^2) \f$-consistent
    parabolized ideal-MHD velocity increment is added to the momentum equation,
    \f[ \left(\theta \Delta t\right)^2 W_{\text{ref}} \left( V^{n+1} - V^n \right) \f]
-   where \f$ \theta = 1/2 \f$ in Crank-Nicolson (\ref xmhd::xmhd_run "xmhd_run"), \f$ \theta = 2/3 \f$ in
-   linear BDF2, and \f$ \theta = 1 \f$ in linear backward Euler (\ref xmhd::xmhd_lin_run "xmhd_lin_run"),
+   where \f$ \theta = 1/2 \f$ in Crank-Nicolson (\ref xmhd::xmhd_run "xmhd_run",
+   \ref xmhd_lag::xmhd_run "xmhd_lag::xmhd_run"), \f$ \theta = 2/3 \f$ in
+   linear BDF2, and \f$ \theta = 1 \f$ in linear backward Euler (\ref xmhd::xmhd_lin_run "xmhd_lin_run",
+   \ref xmhd_lag::xmhd_lin_run "xmhd_lag::xmhd_lin_run"),
    with \f$ W_{\text{ref}} \f$ evaluated at the start-of-step state \f$ u^n \f$ (or equilibrium \f$ u_0 \f$
    in linear runs). Its weak form is
    \f[ \int \frac{s_A}{\mu_0 m_i n_{\text{ref}}} \left[ Q(\phi) \cdot Q(v) - \phi \cdot (J_{\mu,\text{ref}} \times Q(v)) \right]
@@ -383,7 +385,8 @@ Additional details:
    (\f$ \mathrm{CFL}_A \gg 10 \f$), at the cost of dispersive phase slowing \f$ \Delta \omega / \omega \propto -s (\omega \Delta t)^2 \f$
    for resolved waves.
  - **Adaptive Newton forcing (`ew_forcing`) and relative linear tolerance (`lin_rtol`):** Nonlinear runs
-   (\ref xmhd::xmhd_run "xmhd_run") support opt-in Eisenstat-Walker Choice 2 adaptive forcing
+   (\ref xmhd::xmhd_run "xmhd_run", \ref xmhd_lag::xmhd_run "xmhd_lag::xmhd_run") support opt-in
+   Eisenstat-Walker Choice 2 adaptive forcing
    (`ew_forcing=T`, `ew_gamma`, `ew_alpha`, `ew_eta0`, `ew_eta_max`) to relax the GMRES relative
    tolerance on early Newton iterations while preserving full nonlinear convergence to `nl_tol`. Both
    nonlinear and linear runs also accept an optional relative linear tolerance `lin_rtol` (default `1E-14`,
@@ -394,8 +397,9 @@ Additional details:
 \section doc_mug_xmhd_eqns_lag Lagrange-only variant
 
 The Lagrange-only variant (\ref xmhd_lag) solves the system above, with the same options, time
-discretization, and boundary conditions, but represents the magnetic field using vector Lagrange
-elements (the same basis as \f$ V \f$). The differences are:
+discretization (including `xmhd_si`, `xmhd_si_sound`, `xmhd_si_full`, `ew_forcing`, `lin_rtol`,
+and `<pre type="block_schur">`), and boundary conditions, but represents the magnetic field using
+vector Lagrange elements (the same basis as \f$ V \f$). The differences are:
  - As the nodal magnetic field is not divergence free by construction, a divergence cleaning term is
    added to the induction equation (including solid regions)
    \f[ \frac{\partial B}{\partial t} = - \nabla \times E + \kappa_{db} \nabla \nabla \cdot B \f]

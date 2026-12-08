@@ -166,9 +166,11 @@ The block-Jacobi option `loverlap` is not accepted for the native Schwarz precon
 
 \subsection doc_solvers_basic_schur Physics-Based Block-Schur (MUG)
 
-For the 3-D mixed \f$ H(\text{curl}) + \nabla H^1 \f$ xMHD model (\ref xmhd), a physics-based
-Block-Schur preconditioner (\ref xmhd::oft_xmhd_schur_pre "oft_xmhd_schur_pre") separates the
-system into magnetic (\f$ B_c, B_g \f$, plus \f$ j_2 \f$ when hyper-resistivity is active),
+For both 3-D xMHD models -- the mixed \f$ H(\text{curl}) + \nabla H^1 \f$ model (\ref xmhd,
+\ref xmhd::oft_xmhd_schur_pre "oft_xmhd_schur_pre") and the Lagrange-only model (\ref xmhd_lag,
+\ref xmhd_lag::oft_xmhd_schur_pre "oft_xmhd_schur_pre") -- a physics-based Block-Schur
+preconditioner separates the system into magnetic (\f$ B_c, B_g \f$ in \ref xmhd or
+\f$ B_x, B_y, B_z \f$ in \ref xmhd_lag, plus \f$ j_2 \f$ when hyper-resistivity is active),
 velocity (\f$ V_x, V_y, V_z \f$), and optional scalar (\f$ n, T \f$, plus \f$ T_e, n_2 \f$ when
 active) sub-blocks. The velocity block uses the SPD parabolized Schur complement
 \f$ S_V = J_{VV} + c (\theta \Delta t)^2 W(B_0, p_0) \f$ containing the Alfven and acoustic wave
@@ -189,9 +191,11 @@ Each sub-block accepts any standard OFT solver/preconditioner (including `block_
 `add_schwarz` in graph or cell mode, `mg`, `lu`/`ilu`, and `<single_prec>T</single_prec>` for
 native FP32 direct/ILU sub-solvers). When `<pre type="mg">` is specified on a single-level mesh,
 it falls back to its `<smoother>` (or `<coarse>`) solver. If a sub-block element is omitted,
-default solvers are used (GMRES(4) + field-split block-Jacobi ILU for \f$ J_{BB} \f$,
-GMRES(2) + field-split block-Jacobi ILU for \f$ J_{SS} \f$, and multigrid or GMRES(4) +
-block-Jacobi ILU for \f$ S_V \f$). For extreme Alfven CFL numbers (\f$ \mathrm{CFL}_A \gg 10 \f$)
+default solvers are used: GMRES(4) + field-split block-Jacobi ILU (`nlocal=-1`) for \f$ J_{BB} \f$
+in \ref xmhd, or GMRES(4) + coupled block-Jacobi ILU (`nlocal=1`) for \f$ J_{BB} \f$ in
+\ref xmhd_lag (preserving cross-component \f$ \nabla \times \nabla \times B + \kappa_{db} \nabla \nabla \cdot B \f$
+coupling), GMRES(2) + field-split block-Jacobi ILU for \f$ J_{SS} \f$, and multigrid or GMRES(4) +
+coupled block-Jacobi ILU for \f$ S_V \f$. For extreme Alfven CFL numbers (\f$ \mathrm{CFL}_A \gg 10 \f$)
 in slow resistive/transport regimes, `<pre type="block_schur">` can be paired with the opt-in
 semi-implicit velocity stabilization namelist options (`xmhd_si`, `xmhd_si_sound`, `xmhd_si_full`
 in `xmhd_options`, see \ref doc_mug_xmhd_eqns_time). Keep `<sv_scale>` at its default `1.0` for
@@ -213,9 +217,9 @@ Jacobian directly to avoid duplicating off-diagonal storage. For \f$ h+p \f$-mul
 `block_jacobi` ILU) avoids distributed-LU memory overhead while matching direct coarse solves at
 large mesh sizes; add `<pre type="mg">` on \f$ J_{BB} \f$ for Hall/hyper-resistivity runs or on
 \f$ J_{SS} \f$ for strong anisotropic thermal conduction. For multi-iteration nonlinear solves
-(\ref xmhd::xmhd_run "xmhd_run"), enabling Eisenstat-Walker Choice 2 adaptive linear tolerance
-forcing (`ew_forcing=T`, with `ew_gamma`, `ew_alpha`, `ew_eta0`, `ew_eta_max` in `xmhd_options`)
-avoids oversolving early Newton steps.
+(\ref xmhd::xmhd_run "xmhd_run", \ref xmhd_lag::xmhd_run "xmhd_lag::xmhd_run"), enabling
+Eisenstat-Walker Choice 2 adaptive linear tolerance forcing (`ew_forcing=T`, with `ew_gamma`,
+`ew_alpha`, `ew_eta0`, `ew_eta_max` in `xmhd_options`) avoids oversolving early Newton steps.
 
 \section doc_solvers_krylov Krylov Solvers
 
