@@ -57,7 +57,8 @@ USE tracing, ONLY: oft_tracer, create_tracer, tracing_line, set_timeout
 IMPLICIT NONE
 #include "local.h"
 !---Local variables
-INTEGER(i4) :: i,j,ind,npts,io_stat,ierr,pt_file_unit,nfinal,io_unit
+INTEGER(i4) :: i,j,ind,npts,io_stat,ierr,pt_file_unit,nfinal
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 REAL(r8) :: f(4)
 REAL(r8), POINTER, DIMENSION(:) :: valtmp => NULL()
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: pt
@@ -96,9 +97,8 @@ NAMELIST/oft_trace_options/order,type,fields,bscale,mu_ion,pt_file,rst_file, &
 !---Initialize enviroment
 CALL oft_init
 !---Read in options
-OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
-READ(io_unit,oft_trace_options,IOSTAT=ierr)
-CLOSE(io_unit)
+CALL oft_read_ifile('oft_trace_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,oft_trace_options,IOSTAT=ierr)
 !---Check inputs
 IF(ierr<0)CALL oft_abort('No "oft_trace_options" found in input file.', &
   'oft_trace',__FILE__)

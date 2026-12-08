@@ -649,7 +649,8 @@ END SUBROUTINE tw_compute_Bops_block3
 SUBROUTINE tw_hodlr_setup(self,required)
 class(oft_tw_hodlr_op), intent(inout) :: self
 LOGICAL, INTENT(in) :: required
-INTEGER(4) :: i,j,k,l,nlast,branch_count,pind_i,pind_j,max_pts,top_level,level,io_unit,ierr
+INTEGER(4) :: i,j,k,l,nlast,branch_count,pind_i,pind_j,max_pts,top_level,level,ierr
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 INTEGER(4) :: size_out,nblocks_progress(9),nblocks_complete,counts(4),iblock,jblock,sparse_count(2)
 INTEGER(4), ALLOCATABLE, DIMENSION(:) :: kc_tmp,kr_tmp
 INTEGER(4), ALLOCATABLE, DIMENSION(:,:) :: block_interaction,row_count
@@ -682,9 +683,8 @@ IF(self%tw_obj%kpmap_inv(self%tw_obj%np_active+1)/=self%tw_obj%np_active+1)THEN
     "HODLR not supported with periodic grids","tw_hodlr_setup",__FILE__)
 END IF
 !---
-OPEN(NEWUNIT=io_unit, FILE=oft_env%ifile)
-READ(io_unit,thincurr_hodlr_options, IOSTAT=ierr)
-CLOSE(io_unit)
+CALL oft_read_ifile('thincurr_hodlr_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,thincurr_hodlr_options,IOSTAT=ierr)
 if(ierr<0)THEN
   IF(required)THEN
     CALL oft_abort('No "thincurr_hodlr_options" found in input file.', &

@@ -230,8 +230,8 @@ CONTAINS
 SUBROUTINE oft_init(nthreads,quiet)
 INTEGER(i4), INTENT(in), OPTIONAL :: nthreads !< Number for threads to use (negative for default)
 LOGICAL, INTENT(in), OPTIONAL :: quiet !< If `True`, do not print OFT environment information on initialization
-INTEGER(i4) :: ierr,thrdtype,nargs,io_unit
-INTEGER(i4) :: runtime_info(8)
+INTEGER(i4) :: ierr,thrdtype,nargs
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 REAL(r8) :: elapsed_time
 INTEGER(i4) :: ppn=1
 INTEGER(i4) :: debug=0
@@ -240,7 +240,7 @@ INTEGER(i4) :: omp_nthreads=-1
 LOGICAL :: test_run,from_api
 CHARACTER(LEN=OFT_PATH_SLEN) :: ifile
 LOGICAL :: called_from_lib
-LOGICAL :: rst,print_header
+LOGICAL :: print_header
 NAMELIST/runtime_options/ppn,omp_nthreads,debug,oft_stack_disabled,use_petsc,test_run,nparts
 !---Initialize MPI
 oft_main_thread=.TRUE.
@@ -283,35 +283,12 @@ ELSE
     END IF
   END IF
 END IF
-!---Read in node options on rank 0 only and broadcast to all tasks
+!---Read in node options (file is read on rank 0 only and broadcast to all tasks)
 test_run=.FALSE.
-runtime_info=0
-IF(oft_env%head_proc)THEN
-  !---Test for existence of settings file
-  INQUIRE(file=oft_env%ifile,exist=rst)
-  IF(rst)THEN
-    OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
-    READ(io_unit,runtime_options,IOSTAT=ierr)
-    CLOSE(io_unit)
-    IF(ierr<0)runtime_info(1)=2
-    IF(ierr>0)runtime_info(1)=3
-  ELSE
-    runtime_info(1)=1
-  END IF
-  runtime_info(2:)=[ppn,omp_nthreads,debug,nparts,MERGE(1,0,oft_stack_disabled), &
-    MERGE(1,0,use_petsc),MERGE(1,0,test_run)]
-END IF
-CALL oft_mpi_bcast(runtime_info,8)
-IF(runtime_info(1)==1)CALL oft_abort('Input file does not exist.','oft_init',__FILE__)
-IF(runtime_info(1)==2)CALL oft_abort('No runtime options found in input file.','oft_init',__FILE__)
-IF(runtime_info(1)==3)CALL oft_abort('Error parsing runtime options.','oft_init',__FILE__)
-ppn=runtime_info(2)
-omp_nthreads=runtime_info(3)
-debug=runtime_info(4)
-nparts=runtime_info(5)
-oft_stack_disabled=(runtime_info(6)==1)
-use_petsc=(runtime_info(7)==1)
-test_run=(runtime_info(8)==1)
+CALL oft_read_ifile('runtime_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,runtime_options,IOSTAT=ierr)
+IF(ierr<0)CALL oft_abort('No runtime options found in input file.','oft_init',__FILE__)
+IF(ierr>0)CALL oft_abort('Error parsing runtime options.','oft_init',__FILE__)
 !---Seed pRNG if test run for repeatability (does not work on < GCC 9)
 #if !defined(__GNUC__) || (__GNUC__ > 9)
 IF(test_run)THEN
@@ -590,8 +567,39 @@ SUBROUTINE oft_xml_parsefile_bcast(filepath,doc,ierr)
 CHARACTER(LEN=*), INTENT(in) :: filepath !< Path to XML file (only used on rank 0)
 TYPE(xml_doc), INTENT(out) :: doc !< XML document object
 INTEGER(i4), INTENT(out) :: ierr !< Error flag (0 on success, see above)
-INTEGER(i4) :: file_info(2)
+INTEGER(i4) :: ierr_max
 CHARACTER(LEN=:), ALLOCATABLE :: buffer
+DEBUG_STACK_PUSH
+CALL oft_bcast_file(filepath,buffer,ierr)
+IF(ierr/=0)THEN
+  DEBUG_STACK_POP
+  RETURN
+END IF
+CALL xml_parsebuffer(buffer,doc,ierr,name=filepath,quiet=(oft_env%rank/=0))
+DEALLOCATE(buffer)
+!---Ensure all tasks agree on the result
+IF(oft_env%nprocs>1)THEN
+  ierr_max=oft_mpi_max(ierr)
+  IF((ierr_max/=0).AND.(ierr==0))THEN
+    DEALLOCATE(doc%root)
+    CALL oft_xml_free(doc%doc)
+  END IF
+  ierr=ierr_max
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE oft_xml_parsefile_bcast
+!---------------------------------------------------------------------------------
+!> Read a file on rank 0 and broadcast its contents to all tasks
+!!
+!! Must be called by all tasks in `oft_env%COMM`; only rank 0 accesses the file.
+!! The error flag is the same on all tasks: `-1` if the file does not exist and
+!! `-2` if it could not be read (see \ref oft_xml::xml_readfile).
+!---------------------------------------------------------------------------------
+SUBROUTINE oft_bcast_file(filepath,buffer,ierr)
+CHARACTER(LEN=*), INTENT(in) :: filepath !< Path to file (only used on rank 0)
+CHARACTER(LEN=:), ALLOCATABLE, INTENT(out) :: buffer !< File contents
+INTEGER(i4), INTENT(out) :: ierr !< Error flag (0 on success)
+INTEGER(i4) :: file_info(2)
 DEBUG_STACK_PUSH
 !---Read file on rank 0 and share status and size
 file_info=0
@@ -602,25 +610,98 @@ END IF
 CALL oft_mpi_bcast(file_info,2)
 ierr=file_info(1)
 IF(ierr/=0)THEN
+  IF(ALLOCATED(buffer))DEALLOCATE(buffer)
   DEBUG_STACK_POP
   RETURN
 END IF
-!---Share contents and parse from memory on all tasks
+!---Share contents
 IF(oft_env%rank/=0)ALLOCATE(CHARACTER(LEN=file_info(2)) :: buffer)
 CALL oft_mpi_bcast(buffer)
-CALL xml_parsebuffer(buffer,doc,ierr,name=filepath,quiet=(oft_env%rank/=0))
-DEALLOCATE(buffer)
-!---Ensure all tasks agree on the result
-IF(oft_env%nprocs>1)THEN
-  file_info(1)=oft_mpi_max(ierr)
-  IF((file_info(1)/=0).AND.(ierr==0))THEN
-    DEALLOCATE(doc%root)
-    CALL oft_xml_free(doc%doc)
-  END IF
-  ierr=file_info(1)
-END IF
 DEBUG_STACK_POP
-END SUBROUTINE oft_xml_parsefile_bcast
+END SUBROUTINE oft_bcast_file
+!---------------------------------------------------------------------------------
+!> Load the main input file (`oft_env%ifile`) for reading a namelist group
+!!
+!! Rank 0 reads the file and broadcasts it to all tasks, which split it into
+!! lines that can be read with a namelist `READ` as an internal file:
+!! ~~~~~~~~~~{.F90}
+!! CALL oft_read_ifile('my_options',ifile_lines,ierr)
+!! IF(ierr==0)READ(ifile_lines,my_options,IOSTAT=ierr)
+!! ~~~~~~~~~~
+!! The file is read again on every call, so changes made during a run (eg. from
+!! Python) are seen. Must be called by all tasks in `oft_env%COMM`.
+!!
+!! The run is aborted if the file does not exist or cannot be read. `ierr` is set
+!! to `-1` if `group` is not found, matching the end-of-file `IOSTAT` from a
+!! namelist `READ` that does not find its group in an external file (internal
+!! file reads do not reliably report this, so the check is done here).
+!---------------------------------------------------------------------------------
+SUBROUTINE oft_read_ifile(group,lines,ierr)
+CHARACTER(LEN=*), INTENT(in) :: group !< Name of namelist group that will be read
+CHARACTER(LEN=:), ALLOCATABLE, INTENT(out) :: lines(:) !< Lines of the input file
+INTEGER(i4), INTENT(out) :: ierr !< `0` if `group` is present, `-1` otherwise
+INTEGER(i4) :: i,j,k,nlines,maxlen
+CHARACTER(LEN=:), ALLOCATABLE :: buffer,header,target_name
+DEBUG_STACK_PUSH
+CALL oft_bcast_file(oft_env%ifile,buffer,ierr)
+IF(ierr==-1)CALL oft_abort('Input file does not exist.','oft_read_ifile',__FILE__)
+IF(ierr/=0)CALL oft_abort('Unable to read input file.','oft_read_ifile',__FILE__)
+!---Count lines and find longest line
+nlines=0
+maxlen=1
+j=1
+DO i=1,LEN(buffer)+1
+  IF(i<=LEN(buffer))THEN
+    IF(buffer(i:i)/=ACHAR(10))CYCLE
+  ELSE
+    IF(i==j)EXIT ! No unterminated final line
+  END IF
+  nlines=nlines+1
+  maxlen=MAX(maxlen,i-j)
+  j=i+1
+END DO
+!---Split into lines (dropping line terminators)
+ALLOCATE(CHARACTER(LEN=maxlen) :: lines(MAX(nlines,1)))
+lines=''
+nlines=0
+j=1
+DO i=1,LEN(buffer)+1
+  IF(i<=LEN(buffer))THEN
+    IF(buffer(i:i)/=ACHAR(10))CYCLE
+  ELSE
+    IF(i==j)EXIT
+  END IF
+  nlines=nlines+1
+  k=i-1
+  IF(k>=j)THEN
+    IF(buffer(k:k)==ACHAR(13))k=k-1
+  END IF
+  lines(nlines)=buffer(j:k)
+  j=i+1
+END DO
+DEALLOCATE(buffer)
+!---Look for group header ("&group" or "$group", case insensitive)
+target_name=TRIM(ADJUSTL(group))
+CALL string_to_upper(target_name)
+ierr=-1
+DO i=1,SIZE(lines)
+  header=TRIM(ADJUSTL(lines(i)))
+  IF(LEN(header)<=LEN(target_name))CYCLE
+  IF((header(1:1)/='&').AND.(header(1:1)/='$'))CYCLE
+  k=SCAN(header(2:),' /,'//ACHAR(9))
+  IF(k==0)THEN
+    header=header(2:)
+  ELSE
+    header=header(2:k)
+  END IF
+  CALL string_to_upper(header)
+  IF(header==target_name)THEN
+    ierr=0
+    EXIT
+  END IF
+END DO
+DEBUG_STACK_POP
+END SUBROUTINE oft_read_ifile
 !------------------------------------------------------------------------------
 !> Standardized warning printing for Open FUSION Toolkit
 !------------------------------------------------------------------------------

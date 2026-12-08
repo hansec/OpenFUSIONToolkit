@@ -285,6 +285,7 @@ real(8), allocatable :: fjac(:,:),qtf(:),error(:),cofs(:)
 real(8), allocatable :: wa1(:),wa2(:),wa3(:),wa4(:)
 real(8) :: ftol,xtol,gtol,epsfcn,factor
 integer(4) :: maxfev,mode,nprint,info,nfev,njev,ldfjac,i,j,js,je,offset,ierr,io_unit
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 integer(4), allocatable :: ipvt(:)
 logical :: file_exists,comp_var
 NAMELIST/gs_fit_options/ftol,xtol,gtol,maxfev,epsfcn,factor,comp_var,linearized_fit
@@ -439,9 +440,8 @@ linearized_fit = .FALSE.
 !------------------------------------------------------------------------------
 ! Load settings
 !------------------------------------------------------------------------------
-OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
-READ(io_unit,gs_fit_options,IOSTAT=ierr)
-CLOSE(io_unit)
+CALL oft_read_ifile('gs_fit_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,gs_fit_options,IOSTAT=ierr)
 IF(ierr>0)CALL oft_abort('Error parsing "gs_fit_options" in input file.','fit_gs',__FILE__)
 !---
 chi_best=1.d99

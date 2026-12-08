@@ -166,12 +166,12 @@ contains
 !> Read-in options for the basic Lagrange ML preconditioners
 !------------------------------------------------------------------------------
 subroutine lag_mloptions()
-integer(i4) :: ierr,io_unit
+integer(i4) :: ierr
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 namelist/lag_op_options/df_lop,nu_lop,df_pdop,nu_pdop
 DEBUG_STACK_PUSH
-OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
-READ(io_unit,lag_op_options,IOSTAT=ierr)
-CLOSE(io_unit)
+CALL oft_read_ifile('lag_op_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,lag_op_options,IOSTAT=ierr)
 IF(ierr>0)THEN
   CALL oft_abort('Error reading "lag_op_options" group in input file','lag_mloptions',__FILE__)
 END IF

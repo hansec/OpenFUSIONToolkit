@@ -2013,7 +2013,8 @@ class(oft_vector), pointer :: u,v,up, u0
 class(oft_matrix), pointer :: lap_mat => NULL()
 INTEGER(i4):: rst_start=0
 INTEGER(i4):: rst_end=2000
-INTEGER(i4) :: rst_cur, rst_tmp, ierr, io_stat, io_unit
+INTEGER(i4) :: rst_cur,rst_tmp,ierr,io_stat
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 CHARACTER(LEN=OFT_PATH_SLEN) :: file_tmp
 LOGICAL :: rst_exist
 real(r8) :: t
@@ -2023,9 +2024,8 @@ namelist/xmhd_plot_options/rst_start,rst_end
 !---------------------------------------------------------------------------
 ! Read plotting options
 !---------------------------------------------------------------------------
-open(NEWUNIT=io_unit,FILE=oft_env%ifile)
-read(io_unit,xmhd_plot_options,IOSTAT=ierr)
-close(io_unit)
+CALL oft_read_ifile('xmhd_plot_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,xmhd_plot_options,IOSTAT=ierr)
 !---------------------------------------------------------------------------
 ! Create solver fields
 !---------------------------------------------------------------------------

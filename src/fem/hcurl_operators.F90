@@ -146,12 +146,12 @@ contains
 !------------------------------------------------------------------------------
 subroutine hcurl_mloptions(ML_hcurl_obj)
 class(oft_ml_fem_type), intent(inout) :: ML_hcurl_obj
-integer(i4) :: i,ierr,io_unit
+integer(i4) :: i,ierr
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 namelist/hcurl_op_options/df_wop,nu_wop,nu_jmlb
 DEBUG_STACK_PUSH
-OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
-READ(io_unit,hcurl_op_options,IOSTAT=ierr)
-CLOSE(io_unit)
+CALL oft_read_ifile('hcurl_op_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,hcurl_op_options,IOSTAT=ierr)
 IF(ierr>0)THEN
   CALL oft_abort('Error reading "hcurl_op_options" group in input file','hcurl_mloptions',__FILE__)
 END IF

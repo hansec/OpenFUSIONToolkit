@@ -23,6 +23,9 @@ TYPE(xml_doc) :: doc
 TYPE(xml_node) :: root_node,current_node
 TYPE(xml_nodelist) :: child_nodes
 CHARACTER(LEN=:), ALLOCATABLE :: content
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
+INTEGER(i4) :: update_value=0
+NAMELIST/test_update_options/update_value
 INTEGER(i4) :: test_id=1
 INTEGER(i4) :: parse_mode=0
 NAMELIST/test_io_options/test_id,parse_mode
@@ -133,6 +136,26 @@ CASE(4)
     CALL xml_read_attribute(current_node,'attr4',bool_tmp,iostat=ierr)
     IF(ierr/=0)CALL oft_abort('Error extracting boolean attribute from XML node','test_xml',__FILE__)
     IF(bool_tmp)CALL oft_abort('Unexpected value extracted from XML attribute','test_xml',__FILE__)
+CASE(5)
+    ! Namelist reads through oft_read_ifile (input file read on rank 0 and broadcast)
+    WRITE(*,*)'Test 5'
+    CALL oft_read_ifile('TEST_IO_OPTIONS',ifile_lines,ierr)
+    IF(ierr/=0)CALL oft_abort('Did not find "test_io_options" group','test_xml',__FILE__)
+    test_id=0
+    READ(ifile_lines,test_io_options,IOSTAT=ierr)
+    IF((ierr/=0).OR.(test_id/=5))CALL oft_abort('Error reading "test_io_options" from buffer','test_xml',__FILE__)
+    CALL oft_read_ifile('test_update_options',ifile_lines,ierr)
+    IF(ierr/=-1)CALL oft_abort('Missing group not reported','test_xml',__FILE__)
+    ! Update the input file during the run (as from Python): the next read must see the change
+    IF(oft_env%head_proc)THEN
+      OPEN(NEWUNIT=iounit,FILE=oft_env%ifile,POSITION='APPEND')
+      WRITE(iounit,'(A)')'&test_update_options','  update_value=42','/'
+      CLOSE(iounit)
+    END IF
+    CALL oft_mpi_barrier(ierr)
+    CALL oft_read_ifile('test_update_options',ifile_lines,ierr)
+    IF(ierr==0)READ(ifile_lines,test_update_options,IOSTAT=ierr)
+    IF((ierr/=0).OR.(update_value/=42))CALL oft_abort('Updated input file not seen','test_xml',__FILE__)
 END SELECT
 
 !---Finalize enviroment

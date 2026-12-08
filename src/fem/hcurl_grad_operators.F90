@@ -183,12 +183,12 @@ contains
 !! input file
 !------------------------------------------------------------------------------
 subroutine hcurl_grad_mloptions
-integer(i4) :: ierr,io_unit
+integer(i4) :: ierr
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 namelist/hcurl_grad_op_options/df_mop,nu_mop
 DEBUG_STACK_PUSH
-OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
-READ(io_unit,hcurl_grad_op_options,IOSTAT=ierr)
-CLOSE(io_unit)
+CALL oft_read_ifile('hcurl_grad_op_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,hcurl_grad_op_options,IOSTAT=ierr)
 IF(ierr>0)THEN
   CALL oft_abort('Error reading "hcurl_grad_op_options" group in input file','hcurl_grad_mloptions',__FILE__)
 END IF

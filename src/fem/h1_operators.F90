@@ -97,12 +97,12 @@ contains
 !> Read-in options for the basic H^1 ML preconditioners
 !------------------------------------------------------------------------------
 subroutine h1_mloptions
-integer(i4) :: ierr,io_unit
+integer(i4) :: ierr
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 namelist/h1_op_options/df_lop,nu_lop
 DEBUG_STACK_PUSH
-OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
-READ(io_unit,h1_op_options,IOSTAT=ierr)
-CLOSE(io_unit)
+CALL oft_read_ifile('h1_op_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,h1_op_options,IOSTAT=ierr)
 IF(ierr>0)THEN
   CALL oft_abort('Error reading "h1_op_options" group in input file','h1_mloptions',__FILE__)
 END IF

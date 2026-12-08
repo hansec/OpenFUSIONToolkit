@@ -56,6 +56,7 @@ IMPLICIT NONE
 #include "local.h"
 !---Local variables
 INTEGER(i4) :: i,j,ind,npts,io_stat,ierr,rst_file_unit,nfinal,io_unit
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: pt_flag
 REAL(r8) :: f(4)
 REAL(r8), POINTER, DIMENSION(:) :: valtmp => NULL()
@@ -93,9 +94,8 @@ NAMELIST/poincare_trace_options/order,type,fields,pt_file,rst_list_file, &
 !---Initialize enviroment
 CALL oft_init
 !---Read in options
-OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
-READ(io_unit,poincare_trace_options,IOSTAT=ierr)
-CLOSE(io_unit)
+CALL oft_read_ifile('poincare_trace_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,poincare_trace_options,IOSTAT=ierr)
 !---Check inputs
 IF(ierr<0)CALL oft_abort('No "poincare_trace_options" found in input file.', &
   'poincare_trace',__FILE__)

@@ -391,7 +391,8 @@ end subroutine multigrid_corners
 subroutine multigrid_construct(mg_mesh,grnd_pt)
 type(multigrid_mesh), intent(inout) :: mg_mesh !< Multi-level mesh object
 real(r8), optional, intent(in) :: grnd_pt(3) !< Reference location for global grounding point (default: [1,0,0])
-integer(i4) :: i,level,io_unit
+integer(i4) :: i,level
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 class(oft_mesh), pointer :: mesh
 class(oft_bmesh), pointer :: smesh
 character(LEN=20) :: meshname
@@ -405,9 +406,8 @@ LOGICAL :: ho_curve_all = .FALSE.
 namelist/mesh_options/meshname,cad_type,nlevels,nbase,grid_order, &
 fix_boundary,jac_ratio_tol,part_meth,cad_feature_angle,ho_curve_all
 DEBUG_STACK_PUSH
-OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
-READ(io_unit,mesh_options,IOSTAT=ierr)
-CLOSE(io_unit)
+CALL oft_read_ifile('mesh_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,mesh_options,IOSTAT=ierr)
 IF(ierr<0)CALL oft_abort('No "mesh_options" found in input file.','multigrid_construct',__FILE__)
 IF(ierr>0)CALL oft_abort('Error parsing "mesh_options" in input file.','multigrid_construct',__FILE__)
 !---
@@ -882,7 +882,8 @@ end subroutine multigrid_add_quad_surf
 subroutine multigrid_construct_surf(mg_mesh,grnd_pt)
 type(multigrid_mesh), intent(inout) :: mg_mesh !< Multi-level mesh object
 real(r8), optional, intent(in) :: grnd_pt(3) !< Reference location for global grounding point (default: [1,0,0])
-integer(i4) :: i,level,io_unit
+integer(i4) :: i,level
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 class(oft_bmesh), pointer :: smesh
 character(LEN=20) :: meshname
 integer(i4) :: ierr
@@ -894,9 +895,8 @@ integer(i4) :: grid_order = 1
 namelist/mesh_options/meshname,cad_type,nlevels,nbase,grid_order, &
   fix_boundary,jac_ratio_tol,part_meth,cad_feature_angle
 DEBUG_STACK_PUSH
-OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
-READ(io_unit,mesh_options,IOSTAT=ierr)
-CLOSE(io_unit)
+CALL oft_read_ifile('mesh_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,mesh_options,IOSTAT=ierr)
 IF(ierr<0)CALL oft_abort('No "mesh_options" found in input file.','multigrid_construct_surf',__FILE__)
 IF(ierr>0)CALL oft_abort('Error parsing "mesh_options" in input file.','multigrid_construct_surf',__FILE__)
 !---

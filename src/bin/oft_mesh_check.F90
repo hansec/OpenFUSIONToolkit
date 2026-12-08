@@ -40,7 +40,8 @@ USE oft_hcurl_basis, ONLY: oft_hcurl_setup, oft_hcurl_grad_setup
 USE oft_hcurl_operators, ONLY: hcurl_wop_eigs
 USE oft_hcurl_grad_operators, ONLY: hcurl_grad_mop_eigs
 IMPLICIT NONE
-INTEGER(i4) :: ierr,io_unit
+INTEGER(i4) :: ierr
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 TYPE(xdmf_plot_file) :: plot_file
 TYPE(multigrid_mesh) :: mg_mesh
 TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange
@@ -55,9 +56,8 @@ NAMELIST/oft_mesh_check_options/order,minlev
 !------------------------------------------------------------------------------
 CALL oft_init
 !---Read in options
-OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
-READ(io_unit,oft_mesh_check_options,IOSTAT=ierr)
-CLOSE(io_unit)
+CALL oft_read_ifile('oft_mesh_check_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,oft_mesh_check_options,IOSTAT=ierr)
 !------------------------------------------------------------------------------
 ! Setup grid
 !------------------------------------------------------------------------------

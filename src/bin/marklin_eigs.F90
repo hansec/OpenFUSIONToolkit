@@ -47,7 +47,8 @@ IMPLICIT NONE
 CLASS(oft_matrix), POINTER :: lmop => NULL()
 CLASS(oft_solver), POINTER :: lminv => NULL()
 !---Local variables
-INTEGER(i4) :: i,io_unit,ierr
+INTEGER(i4) :: i,ierr
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 REAL(r8), POINTER, DIMENSION(:) :: vals => NULL()
 REAL(r8), ALLOCATABLE, TARGET, DIMENSION(:,:) :: bvout
 CLASS(oft_vector), POINTER :: u,v,check
@@ -64,9 +65,8 @@ NAMELIST/marklin_eigs_options/order,nmodes,minlev
 !---Initialize enviroment
 CALL oft_init
 !---Read in options
-OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
-READ(io_unit,marklin_eigs_options,IOSTAT=ierr)
-CLOSE(io_unit)
+CALL oft_read_ifile('marklin_eigs_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,marklin_eigs_options,IOSTAT=ierr)
 !---Check inputs
 IF(ierr<0)CALL oft_abort('No "marklin_eigs_options" found in input file.', &
   'marklin_eigs',__FILE__)

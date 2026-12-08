@@ -457,7 +457,8 @@ integer(i4), intent(out) :: nclean !< Frequency to clean divergence
 integer(i4), intent(out) :: maxextrap !< Extrapolation order for initial guess
 integer(i4), intent(out) :: ittarget !< Maximum number of linear iterations
 INTEGER(i4), INTENT(OUT) :: nl_update !< Nonlinear iteration count that triggers a preconditioner update
-integer(i4) :: io_unit,ierr
+integer(i4) :: ierr
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 REAL(r8) :: nu_perp !< Legacy name for `nu_visc` (deprecated, neg to ignore)
 !---
 namelist/xmhd_options/xmhd_jcb,xmhd_advec,xmhd_adv_den,xmhd_adv_temp,xmhd_hall,xmhd_ohmic, &
@@ -484,9 +485,8 @@ nu_perp=-1.d0
 !------------------------------------------------------------------------------
 ! Read-in Parameters
 !------------------------------------------------------------------------------
-open(NEWUNIT=io_unit,FILE=oft_env%ifile)
-read(io_unit,xmhd_options,IOSTAT=ierr)
-close(io_unit)
+CALL oft_read_ifile('xmhd_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,xmhd_options,IOSTAT=ierr)
 if(ierr<0)call oft_abort('No MHD options found in input file.','xmhd_read_settings',__FILE__)
 if(ierr>0)call oft_abort('Error parsing MHD options in input file.','xmhd_read_settings',__FILE__)
 !---Legacy name for fluid viscosity
@@ -4911,6 +4911,7 @@ type(oft_timer) :: mytimer
 real(r8), pointer :: bvout(:,:)
 real(r8), pointer :: vals(:),hcvals(:)
 INTEGER(i4) :: i,j,ip,u_ip,ierr,io_flag,io_unit,io_stat,rst_cur,rst_tmp,nl_update
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 real(r8) :: mag,div_err,mer,merp,ver,verp,gerr,cerr,verr
 real(r8) :: fac,lramp,tflux,tcurr,t,tp,td
 real(r8) :: ndens
@@ -4946,9 +4947,8 @@ mg_mesh=>xmhd_ML_lagrange%ml_mesh
 IF(.NOT.oft_3D_lagrange_cast(oft_lagrange,xmhd_ML_lagrange%current_level))CALL oft_abort("Invalid Lagrange FE object","xmhd_plot",__FILE__)
 mesh=>oft_lagrange%mesh
 file_list="none"
-open(NEWUNIT=io_unit,FILE=oft_env%ifile)
-read(io_unit,xmhd_plot_options,IOSTAT=ierr)
-close(io_unit)
+CALL oft_read_ifile('xmhd_plot_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,xmhd_plot_options,IOSTAT=ierr)
 if(ierr<0)call oft_abort('No MHD plot options found in input file.','xmhd_plot',__FILE__)
 if(ierr>0)call oft_abort('Error parsing MHD plot options in input file.','xmhd_plot',__FILE__)
 !---

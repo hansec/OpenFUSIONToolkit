@@ -1366,7 +1366,8 @@ type(oft_lag_bginterp) :: grad_psi
 CLASS(oft_solver), POINTER :: lminv => NULL()
 class(oft_matrix), pointer :: lmop => NULL()
 real(r8), pointer :: plot_vals(:), plot_vec(:,:), pvac(:)
-INTEGER(i4) :: ierr, io_unit, io_stat, nplotted
+INTEGER(i4) :: ierr,io_stat,nplotted
+CHARACTER(LEN=:), ALLOCATABLE :: ifile_lines(:)
 INTEGER(i4) :: rst_start=0, rst_end=2000, rst_cur, rst_tmp
 CHARACTER(LEN=OFT_PATH_SLEN) :: file_tmp
 CHARACTER(LEN=TDIFF_RST_LEN) :: rst_char
@@ -1376,9 +1377,8 @@ TYPE(xdmf_plot_file) :: xdmf_plot, xdmf_plot_p
 namelist/mugtok_plot_options/rst_start,rst_end
 
 ! Read plotting options from input file if they exist
-open(NEWUNIT=io_unit,FILE=oft_env%ifile)
-read(io_unit,mugtok_plot_options,IOSTAT=ierr)
-close(io_unit)
+CALL oft_read_ifile('mugtok_plot_options',ifile_lines,ierr)
+IF(ierr==0)READ(ifile_lines,mugtok_plot_options,IOSTAT=ierr)
 !---------------------------------------------------------------------------
 ! Set up grad-psi -> B projection
 !---------------------------------------------------------------------------

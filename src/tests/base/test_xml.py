@@ -46,6 +46,13 @@ def test_base(test_id, parse_mode):
     assert io_setup(test_id, parse_mode)
 
 
+@pytest.mark.coverage
+@pytest.mark.parametrize("nproc", (1, pytest.param(2, marks=pytest.mark.mpi)))
+def test_read_ifile(nproc):
+    """Namelist reads through oft_read_ifile: group lookup, missing groups, and changes to the input file during a run."""
+    assert io_setup(5, nproc=nproc)
+
+
 @pytest.mark.mpi
 @pytest.mark.coverage
 @pytest.mark.parametrize("parse_mode", (PARSE_SERIAL, PARSE_BCAST, PARSE_INIT))
