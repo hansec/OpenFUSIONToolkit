@@ -1,8 +1,8 @@
 <oft>
   <xmhd>
-    <!-- Distributed direct solve (requires SuperLU-DIST) -->
+    <!-- Distributed direct solve (requires MUMPS; SuperLU-DIST can also be used with <package>superd</package>) -->
     <pre type="lu">
-      <package>superd</package>
+      <package>mumps</package>
       <distributed>T</distributed>
     </pre>
   </xmhd>

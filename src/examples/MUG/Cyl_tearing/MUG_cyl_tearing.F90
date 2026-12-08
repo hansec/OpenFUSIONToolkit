@@ -102,7 +102,7 @@ END TYPE cyl_tearing_init
 TYPE, EXTENDS(oft_xmhd_probe) :: cyl_probe
   LOGICAL :: initialized = .FALSE. ! Flag to indicate setup has been called
   INTEGER(i4) :: nr = 200 ! Number of radial points in polar grid
-  INTEGER(i4) :: nth = 8 ! Number of angles in polar grid
+  INTEGER(i4) :: nth = 180 ! Number of angles in polar grid
   INTEGER(i4) :: nring = 180 ! Number of points on ring
   REAL(r8) :: r_ring = 0.42d0 ! Radius of ring [m]
   TYPE(oft_hcurl_grad_rinterp), POINTER :: Bfield => NULL() ! Magnetic field interpolation object
@@ -205,7 +205,7 @@ IF(.NOT.self%initialized)THEN
   ALLOCATE(pts(3,npts))
   k=0
   DO j=1,self%nth
-    theta=(j-1)*2.d0*pi/REAL(self%nth,8)
+    theta=(j-0.5d0)*2.d0*pi/REAL(self%nth,8)
     DO i=1,self%nr
       rad=i*r_wall/REAL(self%nr+1,8)
       k=k+1
@@ -527,22 +527,22 @@ END PROGRAM MUG_cyl_tearing
 !! The `oft_in.xml` file below specifies the preconditioner for the time-dependent solve.
 !!
 !! The time step used here (\f$ \Delta t = 20 \tau_A \f$, or \f$ \gamma \Delta t \approx 0.05 \f$) is set by the
-!! growth of the tearing mode and is many orders of magnitude larger than the fast magnetosonic CFL limit, which, together with
-!! the strong anisotropy of the elements near the resonant surface, makes the linear system difficult for iterative
-!! preconditioners. As in \ref doc_mug_cyl_kink "the cylindrical kink example", a distributed direct solve using
-!! [SuperLU-DIST](https://github.com/xiaoyeli/superlu_dist) is used as the preconditioner instead. As the case is linear and
-!! the time step is fixed, the factorization is only computed once (`xmhd_prefreq` is larger than `nsteps`) and each time
-!! step requires a single GMRES iteration.
+!! growth of the tearing mode and is many orders of magnitude larger than the fast magnetosonic CFL limit, which
+!! makes the linear system difficult for iterative preconditioners. A distributed direct solve using MUMPS
+!! (or [SuperLU-DIST](https://github.com/xiaoyeli/superlu_dist) with `<package>superd</package>`) is used as the
+!! preconditioner instead. As the case is linear and the time step is fixed, the factorization is only computed
+!! once (`xmhd_prefreq` is larger than `nsteps`) and each time step requires a single GMRES iteration.
 !!
-!! \note This example requires OFT to be built with SuperLU-DIST (eg. `--build_superlu_dist=1` with `build_libs.py`).
-!! Using 2 MPI processes (with `OMP_NUM_THREADS=1`), the simulation requires approximately 30 GB of memory and takes
-!! approximately 35 minutes, of which roughly half is the factorization. Halving the time step changes the growth rate by
-!! less than 0.1\%.
+!! \note Using 16 MPI processes (with `OMP_NUM_THREADS=1`) and distributed MUMPS on the provided 96-azimuthal
+!! smooth O-grid mesh, the simulation requires approximately 6.3 GB per rank (~100 GB total) and takes about
+!! 11 minutes, of which roughly 1 minute is the factorization. A companion Lagrange-only implementation
+!! (\ref doc_mug_cyl_tearing_lag) runs on the same mesh in about 5 minutes (~4.8 GB per rank) with even lower
+!! velocity noise. Halving the time step changes the growth rate by less than 0.1\%.
 !!
 !! The simulation can be run by specifying both the FORTRAN input and XML input files to the executable as below.
 !!
 !!\verbatim
-!!~$ mpirun -np 2 ./MUG_cyl_tearing oft.in oft_in.xml
+!!~$ mpirun -np 16 ./MUG_cyl_tearing oft.in oft_in.xml
 !!\endverbatim
 !!
 ! OFT_DOC_INCLUDE: oft_in.xml
@@ -600,12 +600,13 @@ END PROGRAM MUG_cyl_tearing
 !! `cyl_tearing_options` input group, which calls \ref xmhd::xmhd_plot "xmhd_plot". With this option additional run time
 !! options are available in the `xmhd_plot_options` group that control how restart files are sampled for plotting (see the input
 !! file above, where `rst_end` must be set to the index of the last restart file). The `cyl_probe` object records the perturbed
-!! magnetic field and velocity in the \f$ z = 0 \f$ plane on a polar grid (200 radii at 8 angles) and at 180 points on a ring
-!! just outside the resonant surface (\f$ r = 0.42 a \f$, set by `probe_ring`) to the files `b_probes.hist` and `v_probes.hist`,
-!! with the probe locations written to `probe_pts.dat`.
+!! magnetic field and velocity in the \f$ z = 0 \f$ plane on a polar grid (200 radii at 180 half-step-offset angles to avoid
+!! aliasing of mesh-scale azimuthal harmonics) and at 180 points on a ring just outside the resonant surface
+!! (\f$ r = 0.42 a \f$, set by `probe_ring`) to the files `b_probes.hist` and `v_probes.hist`, with the probe locations
+!! written to `probe_pts.dat`.
 !!
 !!\verbatim
-!!~$ mpirun -np 2 ./MUG_cyl_tearing oft.in oft_in.xml
+!!~$ mpirun -np 16 ./MUG_cyl_tearing oft.in oft_in.xml
 !!\endverbatim
 !!
 !! Once the post-processing run is complete `bin/OFT_build_xdmf.py` can be used to generate `*.xmf` files that can be loaded by
@@ -630,34 +631,19 @@ END PROGRAM MUG_cyl_tearing
 !!
 !!\section doc_mug_cyl_tearing_mesh Mesh Creation
 !!
-!! A mesh file `MUG-cyl_tearing.h5` is provided with this example. It was created using the following
-!! [CUBIT](https://cubit.sandia.gov/) script, which generates one half of the periodic cylinder
-!! (\f$ 0 \le z \le L/2 \f$) using hexahedral elements. In the cross-section, a small unstructured core
-!! (\f$ r < 0.08 a \f$) is surrounded by concentric rings of elements with 32 elements in the azimuthal direction.
-!! The radial spacing of the rings decreases toward the resonant surface, which coincides with a ring of mesh nodes,
-!! reaching a minimum of \f$ 0.008 a \f$, comparable to the \f$ 32 \times 32 \f$ mesh used by Sovinec et al., and
-!! increases to \f$ 0.05 a \f$ near the wall. As the perturbation has a single smooth wavelength in the axial direction
-!! (\f$ n = 1 \f$), only 2 elements are used along the half length (4 per wavelength). Increasing this to 3 elements
-!! increases the growth rate by 3\% (to \f$ \gamma \tau_A = 2.32 \times 10^{-3} \f$), but roughly doubles the memory and
-!! run time of the simulation.
+!! A mesh file `MUG-cyl_tearing.h5` is provided with this example and is shared with \ref doc_mug_cyl_tearing_lag.
+!! It was generated by `create_mesh.py`, which builds one half of the periodic cylinder (\f$ 0 \le z \le L/2 \f$)
+!! using quadratic hexahedral elements (HEX27) with a smooth 5-block O-grid (butterfly) core (\f$ r \le 0.28 a \f$)
+!! surrounded by 25 concentric annular rings with 96 elements in the azimuthal direction. The radial spacing varies
+!! mildly from \f$ \Delta r = 0.018 a \f$ at the resonant surface (which coincides with a ring of mesh nodes, giving
+!! a near-isotropic aspect ratio \f$ r_s \Delta\theta / \Delta r \approx 1.4 \f$) to \f$ 0.05 a \f$ near the wall,
+!! with 2 axial elements along the half-length (4 per wavelength).
 !!
-!! The azimuthal resolution has a larger effect on the quality of the solution. With 16 elements in the azimuthal
-!! direction (and a larger core) the growth rate is 5\% lower (compared with 3 elements along the half length), and the
-!! spurious parallel flow discussed in \ref doc_mug_cyl_tearing_post_plot dominates the kinetic energy of the mode. The small core also avoids a transition
-!! between the unstructured core and the rings of elements close to the resonant surface, which otherwise generates
-!! spurious flow at the transition.
-!!
-! OFT_DOC_INCLUDE: cyl_tearing.jou
-!!
-!! Once complete, the mesh should be converted into the native mesh format using the `OFT_convert_cubit.py` script as
-!! below. The script is located in `bin` following installation.
+!! Smooth analytic quadratic node coordinates are written directly into `mesh/ho_info` across both the O-grid
+!! transition region and the concentric rings, avoiding any curvature discontinuity at the core boundary
+!! (`cyl_mesh=F`). The full periodic mesh is created when loaded by reflecting across the \f$ z = 0 \f$ plane
+!! (`reflect=T` and `ref_periodic=T` in `native_mesh_options`).
 !!
 !!\verbatim
-!!~$ python OFT_convert_cubit.py --in_file=MUG-cyl_tearing.g --periodic_nodeset=1
+!!~$ python create_mesh.py
 !!\endverbatim
-!!
-!! \note The option `--periodic_nodeset=1` indicates that the surface corresponding to the first, and only, nodeset
-!! should be treated as periodic following reflection. The full periodic mesh is created when the mesh is loaded
-!! by reflecting this mesh across the \f$ z = 0 \f$ plane (`reflect=T` and `ref_periodic=T` in the
-!! `native_mesh_options` group). Only entities outside the unstructured core are curved to lie on circles
-!! (`cyl_mesh=T` and `cyl_rmin=0.07`).

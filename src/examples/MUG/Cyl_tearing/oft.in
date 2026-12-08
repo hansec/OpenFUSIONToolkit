@@ -11,11 +11,10 @@
 /
 
 &native_mesh_options
- filename='MUG-cyl_tearing.h5' ! Mesh file
+ filename='MUG-cyl_tearing.h5' ! Mesh file (smooth quadratic nodes embedded in ho_info)
  reflect=T                 ! Reflect mesh across z=0 plane
  ref_periodic=T            ! Make mesh periodic in z after reflection
- cyl_mesh=T                ! Place quadratic nodes on circles about the z-axis
- cyl_rmin=0.07             ! Only curve entities with average radius > 0.07 m (outside unstructured core)
+ cyl_mesh=F                ! Use smooth parametric quadratic nodes from mesh file
 /
 
 &cyl_tearing_options

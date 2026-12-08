@@ -24,6 +24,7 @@ The following examples illustrate usage of MUG to run time-dependent resistive a
  - \subpage doc_mug_gyro_grav_ex
  - \subpage doc_mug_gyro_grav_lag_ex
  - \subpage doc_mug_cyl_tearing
+ - \subpage doc_mug_cyl_tearing_lag
 
 \section doc_mhd_main_eqns MHD System
 MUG solves the single- or two-temperature extended MHD equations: continuity, momentum (with optional
