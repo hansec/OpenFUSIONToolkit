@@ -16,9 +16,12 @@
 !!
 !! \f[ \frac{\partial B}{\partial t} = - \nabla \times E + \kappa_{db} \nabla \nabla \cdot B \f]
 !!
-!! where \f$ \kappa_{db} \f$ is set by `k_db`. The cleaning term is included in all regions
-!! (including solid regions) and is time-centered. As a result the periodic divergence
-!! cleaning used by \ref xmhd is not needed, and `nclean` is ignored.
+!! where \f$ \kappa_{db} \f$ is set locally to \f$ \max(\mathrm{k\_db}, \eta) \f$ when
+!! `k_db > 0` (and 0 when `k_db <= 0`). Flooring at the local resistivity prevents
+!! curl-curl / grad-div spectral imbalance across sharp spatial resistivity jumps.
+!! The cleaning term is included in all regions (including solid regions) and is
+!! time-centered. As a result the periodic divergence cleaning used by \ref xmhd is
+!! not needed, and `nclean` is ignored.
 !!
 !! The full system of equations is defined by the nonlinear residual
 !! (@ref xmhd_lag::xmhd_errmatrix_apply "xmhd_errmatrix_apply").
@@ -523,7 +526,7 @@ CONTAINS
 !! | `visc_type="kin"`  | Fluid viscosity type ("kin", "iso") | str(3) |
 !! | `dt=1`             | Initial time step | real |
 !! | `dt_max=dt`        | Maximum allowed time step (neg to use `dt`) | real |
-!! | `k_db=1`           | Magnetic divergence cleaning diffusivity, in diffusivity units | real |
+!! | `k_db=1`           | Magnetic divergence cleaning diffusivity floor (uses `MAX(k_db, eta_local)` when `k_db > 0`; `<= 0` disables cleaning), in diffusivity units | real |
 !! | `eta=1E-2`         | Plasma resistivity, in diffusivity units | real |
 !! | `eta_temp=-1`      | Base resistivity temperature (neg to disable) | real |
 !! | `eta_hyper=-1`     | Plasma hyper-resistivity, in diffusivity units (neg to disable) | real |
@@ -1775,6 +1778,25 @@ END IF
 w_up = beta*he/(2.d0*MAX(1.d-10,v_mag)) ! Upwinding weight
 END FUNCTION xmhd_upwind_weight
 !------------------------------------------------------------------------------
+!> Evaluate local divergence cleaning diffusivity
+!!
+!! Floors the local cleaning diffusivity at the local electrical resistivity
+!! when divergence cleaning is active (`k_db > 0`), preventing curl-curl /
+!! grad-div spectral imbalance across sharp resistivity jumps while preserving
+!! `k_db <= 0` to disable cleaning.
+!!
+!! @result Effective local divergence cleaning diffusivity [m^2/s]
+!------------------------------------------------------------------------------
+PURE FUNCTION xmhd_k_db_eval(eta_loc) RESULT(k_loc)
+REAL(r8), INTENT(in) :: eta_loc !< Local electrical resistivity [m^2/s]
+REAL(r8) :: k_loc
+IF(k_db>0.d0)THEN
+  k_loc = MAX(k_db,eta_loc)
+ELSE
+  k_loc = 0.d0
+END IF
+END FUNCTION xmhd_k_db_eval
+!------------------------------------------------------------------------------
 !> Get element size used for upwinding
 !!
 !! Node spacing of a regular cell with the volume of cell `i`: edge length divided by
@@ -1811,7 +1833,7 @@ REAL(r8), ALLOCATABLE, TARGET :: lag_rop(:),lag_gop(:,:)
 REAL(r8), ALLOCATABLE, TARGET :: hcurl_rop(:,:),hcurl_cop(:,:)
 real(r8), allocatable :: lag_gopt(:,:),b_rop(:,:,:),b_cop(:,:,:)
 class(oft_vector), pointer :: tmp
-real(r8) :: goptmp(3,4),vol,b(1,1),eta_curr,u,c1,c2,c3,c4,divv,tgam_fac,fulltmp(41)
+real(r8) :: goptmp(3,4),vol,b(1,1),eta_curr,k_db_loc,u,c1,c2,c3,c4,divv,tgam_fac,fulltmp(41)
 REAL(r8) :: bhat(3),dvT(3,3),pt(3),diff_tmp,c_gyro,krok_delta
 REAL(r8) :: he,v0_mag,cgop(3,6),uten(3,3,3)
 logical :: curved,build_si,si_ref,build_J,build_jvb,build_jvs,build_jbv,build_jsv
@@ -1897,7 +1919,7 @@ END IF
 ! Construct matrix
 !------------------------------------------------------------------------------
 !$omp parallel private(det,j_lag,j_hcurl,lag_rop,lag_gop,hcurl_rop,b_rop,b_cop, &
-!$omp hcurl_cop,curved,goptmp,vol,j,m,jr,jc,bhat,he,v0_mag,dvT,eta_curr,u,uvec,umat, &
+!$omp hcurl_cop,curved,goptmp,vol,j,m,jr,jc,bhat,he,v0_mag,dvT,eta_curr,k_db_loc,u,uvec,umat, &
 !$omp mtmp,mtmp_solid,mtmp_sv,mtmp_b,mtmp_b_solid,mtmp_s,mtmp_jvb,mtmp_jvs,mtmp_jbv,mtmp_jsv, &
 !$omp chi_temp,bmag,c1,c2,c3,c4,divv,nu_tmp,ten1,cgop,fulltmp,lag_gopt,pt,diff_tmp, &
 !$omp uten,i,ii,iloc,iloc_b,iloc_v,iloc_s,u0,c_gyro,krok_delta,vi,vj,vl,vm,vk,vlc,li,lj, &
@@ -2102,6 +2124,7 @@ do ii=1,mesh%tloc_c(ip)%n
     IF(reg_solid(mesh%reg(i)))THEN
       eta_curr=eta_reg(mesh%reg(i))
       IF(ASSOCIATED(res_shaping))eta_curr = eta_curr*res_shaping(pt)
+      k_db_loc = xmhd_k_db_eval(eta_curr)
       c1 = eta_curr*jac_dt*det
       do li=1,3
       do jc=1,oft_lagrange%nce
@@ -2116,7 +2139,7 @@ do ii=1,mesh%tloc_c(ip)%n
         do jr=1,oft_lagrange%nce
           mtmp(lj,li)%m(jr,jc) = mtmp(lj,li)%m(jr,jc) &
           + b_cop(jr,1,lj)*uvec(1) + b_cop(jr,2,lj)*uvec(2) + b_cop(jr,3,lj)*uvec(3) &
-          + lag_gopt(jr,lj)*lag_gop(li,jc)*k_db*jac_dt*det ! Div cleaning
+          + lag_gopt(jr,lj)*lag_gop(li,jc)*k_db_loc*jac_dt*det ! Div cleaning
         end do
         end do
       end do
@@ -2132,6 +2155,7 @@ do ii=1,mesh%tloc_c(ip)%n
     IF(xmhd_adv_b)THEN
       c1 = jac_dt*det
       c3 = eta_curr*c1
+      k_db_loc = xmhd_k_db_eval(eta_curr)
       umat(:,1) = u0%V*c1
       IF(xmhd_hall)THEN
         c2 = c1/(mu0*u0%N*elec_charge)
@@ -2152,7 +2176,7 @@ do ii=1,mesh%tloc_c(ip)%n
         do jr=1,oft_lagrange%nce
           mtmp(lj,li)%m(jr,jc) = mtmp(lj,li)%m(jr,jc) &
           + b_cop(jr,1,lj)*uvec(1) + b_cop(jr,2,lj)*uvec(2) + b_cop(jr,3,lj)*uvec(3) &
-          + lag_gopt(jr,lj)*lag_gop(li,jc)*k_db*c1 ! Div cleaning
+          + lag_gopt(jr,lj)*lag_gop(li,jc)*k_db_loc*c1 ! Div cleaning
         end do
         end do
       end do
@@ -3844,7 +3868,7 @@ REAL(r8) :: f,diff,chi_temp(4),bmag,det
 REAL(r8) :: mloc(3,3),goptmp(3,4),vol,eta_curr,neg_vols(3),divv,diff_tmp
 REAL(r8) :: bhat(3),jp0q(3),np0q,vad(3),vad_mag,he,c1,cgop(3,6),nu_tmp(3),ten1(3,3)
 REAL(r8) :: diag_vals(8),pt(3),pt_r,floor_tmp(3),fulltmp(41),u,uvec(3),umat(3,3),ten2(3,3),ten3(3,3)
-REAL(r8) :: si_ca,si_cs,si_gp0,si_dp0(3),fulltmp_ref(41)
+REAL(r8) :: si_ca,si_cs,si_gp0,si_dp0(3),fulltmp_ref(41),k_db_loc
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: te_loc,j2_loc,n2_loc
 REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: vpin_loc,lag_loc,b_loc
 REAL(r8), TARGET, ALLOCATABLE, DIMENSION(:) :: lag_rop
@@ -3918,7 +3942,7 @@ IF(xmhd_taxis==2)ptind(2)=3
 !------------------------------------------------------------------------------
 !$omp parallel private(det,j_lag,j_hcurl,lag_rop,lag_gop,hcurl_rop,li, &
 !$omp hcurl_cop,curved,goptmp,vol,j,m,jr,bhat,jp0q,vad,vad_mag,he,c1,cgop,divv,diff_tmp, &
-!$omp np0q,eta_curr,u,b_loc,lag_loc,pt_r,vpin_loc,chi_temp,te_loc, &
+!$omp np0q,eta_curr,k_db_loc,u,b_loc,lag_loc,pt_r,vpin_loc,chi_temp,te_loc, &
 !$omp j2_loc,n2_loc,bmag,uvec,umat,pt,nu_tmp,ten1,ten2,ten3,i,ii,floor_tmp,u0,fulltmp, &
 !$omp si_ca,si_cs,si_gp0,si_dp0,fulltmp_ref,uref) &
 !$omp reduction(+:neg_vols) reduction(+:diag_vals)
@@ -4067,8 +4091,9 @@ do ii=1,mesh%tloc_c(ip)%n
         !---Eta J
         eta_curr=eta_reg(mesh%reg(i))
         IF(ASSOCIATED(res_shaping))eta_curr = eta_curr*res_shaping(pt)
+        k_db_loc = xmhd_k_db_eval(eta_curr)
         uvec = eta_curr*u0%J*self%dt*det
-        c1 = u0%divB*k_db*self%dt*det
+        c1 = u0%divB*k_db_loc*self%dt*det
         do jr=1,oft_lagrange%nce
           b_loc(jr,:) = b_loc(jr,:) + cross_product(uvec,lag_gop(:,jr)) &
             + lag_rop(jr)*u0%B*det + lag_gop(:,jr)*c1
@@ -4111,7 +4136,8 @@ do ii=1,mesh%tloc_c(ip)%n
       END IF
       uvec = uvec*det
       !---Divergence cleaning
-      c1 = u0%divB*k_db*self%dt*det
+      k_db_loc = xmhd_k_db_eval(eta_curr)
+      c1 = u0%divB*k_db_loc*self%dt*det
       !---Add contributions (Curl(phi e_k) . E = (E x Grad(phi))_k)
       do jr=1,oft_lagrange%nce
         b_loc(jr,:) = b_loc(jr,:) + cross_product(uvec,lag_gop(:,jr)) &

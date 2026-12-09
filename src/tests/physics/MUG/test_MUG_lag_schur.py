@@ -443,6 +443,46 @@ def test_lag_solid_schur_mpi():
     assert test_MUG_solid_lag.validate_result()
 
 
+@pytest.mark.mpi
+@pytest.mark.coverage
+def test_lag_solid_high_eta_kdb_floor_mpi():
+    '''Verify MAX(k_db, eta_local) divergence cleaning across a sharp 1e4x plasma-to-solid resistivity
+    jump (eta_plasma=10, eta_solid=1e5, k_db=1): both analytic and MFNK Block-Schur must converge cleanly
+    on 2 MPI ranks and agree on magnetic/kinetic/divergence histories (Jacobian-residual parity).'''
+    os.chdir(test_dir)
+    test_MUG_solid_lag.write_box_mesh('solid_box.h5')
+    region_xml = (
+        '    <region>\n'
+        '      <id>2</id>\n'
+        '      <eta>1.E5</eta>\n'
+        '      <type>2</type>\n'
+        '    </region>\n'
+    )
+    xml = write_lag_schur_xml(schur_lag_mg_xml(schur_type='lower', b_mg=True), extra_xmhd=region_xml)
+    hist_by_mode = {}
+    for mf in (False, True):
+        content = test_MUG_solid_lag.oft_in_template.format(vbc='norm', nbc='n', tbc='n', nlevels=2)
+        content = content.replace('eta=1.E-2', 'eta=1.E1\n k_db=1.\n xmhd_mfnk={0}'.format(namelist_flag(mf)))
+        content = content.replace('nsteps=10', 'nsteps=4')
+        with open('oft.in', 'w+') as fid:
+            fid.write(content)
+        if os.path.exists('solid.results'):
+            os.remove('solid.results')
+        assert run_OFT('./test_MUG_solid_lag oft.in {0}'.format(xml), 2, 300)
+        assert test_MUG_solid_lag.validate_result()
+        hist = histfile('xmhd.hist')
+        assert len(hist['lits']) == 4
+        hist_by_mode[mf] = (float(hist['men'][-1]), float(hist['ven'][-1]), float(hist['derr'][-1]))
+    for idx, name in enumerate(('men', 'ven', 'derr')):
+        va = hist_by_mode[False][idx]
+        vm = hist_by_mode[True][idx]
+        assert abs(vm - va) <= 1.e-5 * max(abs(va), 1.e-14), (
+            "Analytic vs MFNK {0} mismatch with MAX(k_db, eta_local): {1:.8E} vs {2:.8E}".format(
+                name, va, vm
+            )
+        )
+
+
 #============================================================================
 # Semi-implicit velocity stabilization (xmhd_si, xmhd_si_sound, xmhd_si_full)
 @pytest.mark.coverage

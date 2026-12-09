@@ -403,7 +403,9 @@ vector Lagrange elements (the same basis as \f$ V \f$). The differences are:
  - As the nodal magnetic field is not divergence free by construction, a divergence cleaning term is
    added to the induction equation (including solid regions)
    \f[ \frac{\partial B}{\partial t} = - \nabla \times E + \kappa_{db} \nabla \nabla \cdot B \f]
-   where \f$ \kappa_{db} \f$ is set by `k_db` (m^2/s, default 1). The term is integrated by parts with the
+   where \f$ \kappa_{db} = \max(\mathrm{k\_db}, \eta) \f$ when `k_db > 0` (m^2/s, default 1; `k_db <= 0`
+   disables cleaning). Flooring \f$ \kappa_{db} \f$ at the local resistivity prevents curl-curl / grad-div
+   conditioning loss across sharp spatial resistivity jumps. The term is integrated by parts with the
    boundary term dropped and is always time-centered. The periodic divergence cleaning of \ref xmhd is not
    used (`nclean` is ignored), and the divergence error \f$ \int (\nabla \cdot B)^2 dV \f$ is always computed
    and reported (`xmhd_monitor_div` is ignored).
