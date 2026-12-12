@@ -384,8 +384,9 @@ end type gs_prof_interp
 !------------------------------------------------------------------------------
 type, extends(gs_prof_interp) :: gs_b_interp
   LOGICAL :: normalized = .FALSE.
-  LOGICAL :: trace_layout = .FALSE. !< Return \f$ [B_R, B_Z] \f$ [2] instead of \f$ [B_R, B_{\phi}, B_Z] \f$ [3],
-  !! for field-line tracing in pseudo-time with \f$ B \f$ as the velocity
+  LOGICAL :: trace_layout = .FALSE. !< Return \f$ [B_R, B_Z, |B|] \f$ instead of \f$ [B_R, B_{\phi}, B_Z] \f$, for
+  !! field-line tracing in pseudo-time with \f$ B \f$ as the velocity (the third component then gives the
+  !! length along the field line)
 contains
   !> Evaluate magnetic field
   procedure :: interp => gs_b_interp_apply
@@ -5006,8 +5007,10 @@ end subroutine gs_trace_surf
 !> Trace a field line in physical coordinates until it leaves the plasma region (region 1)
 !!
 !! The field line is traced in pseudo-time, with \f$ d\mathbf{x}/d\tau = \mathbf{B} \f$ (see
-!! `trace_layout` in @ref gs_b_interp), and is intended for open field lines outside the LCFS, which
-!! end on the boundary of the plasma region. The trace starts from `pt`, or, if `pt(1)<0`, from the
+!! `trace_layout` in @ref gs_b_interp), along with the length along the field line
+!! \f$ L = \int |B| d\tau \f$ (connection length). It is intended for open field lines outside the LCFS,
+!! which end on the boundary of the plasma region. If the maximum number of steps is reached the trace up
+!! to that point is still returned. The trace starts from `pt`, or, if `pt(1)<0`, from the
 !! first point on the outboard midplane (\f$ Z = Z_{axis} \f$, moving outward from the O-point) where
 !! the normalized flux equals `psi_start`. On output `psi_start` and `pt` both describe the starting
 !! point used.
@@ -5028,7 +5031,8 @@ REAL(r8), INTENT(inout) :: psi_start !< Normalized flux of the starting point (1
 REAL(r8), INTENT(inout) :: pt(2) !< Starting point (`pt(1)<0` to start from `psi_start`) [2]
 INTEGER(i4), INTENT(in) :: direction !< Direction of tracing (`1`: along \f$ B \f$, `-1`: against \f$ B \f$)
 INTEGER(i4), INTENT(in) :: maxsteps !< Maximum number of steps
-REAL(r8), INTENT(inout) :: points(:,:) !< Pseudo-time, R and Z at each point [3,maxsteps+2]
+REAL(r8), INTENT(inout) :: points(:,:) !< Pseudo-time, R, Z and length along the field line (negative
+!! when `direction=-1`) at each point [4,maxsteps+2]
 INTEGER(i4), INTENT(out) :: npoints !< Number of points in trace
 INTEGER(i4), INTENT(out) :: status !< Status of trace (see above)
 TYPE(gs_b_interp), TARGET :: field
@@ -5114,7 +5118,7 @@ END IF
 CALL set_tracer(gseq%device%trace_type)
 field%trace_layout=.TRUE.
 CALL field%setup(gseq)
-active_tracer%neq=2
+active_tracer%neq=3
 active_tracer%B=>field
 active_tracer%maxsteps=maxsteps
 active_tracer%tol=gs_trace_tol(gseq%device,1.d-8,1.d-10)
@@ -5228,7 +5232,7 @@ class(gs_b_interp), intent(inout) :: self !< Interpolation object
 integer(4), intent(in) :: cell !< Cell for interpolation
 real(8), intent(in) :: f(:) !< Position in cell in logical coord [3]
 real(8), intent(in) :: gop(3,3) !< Logical gradient vectors at f [3,3]
-real(8), intent(out) :: val(:) !< Reconstructed field at f [3] (or [2], see `trace_layout`)
+real(8), intent(out) :: val(:) !< Reconstructed field at f [3]
 real(8) :: psitmp(1),gpsitmp(3),pt(3),btmp(3)
 logical :: in_plasma
 pt=self%equil%device%fe_rep%mesh%log2phys(cell,f)
@@ -5255,7 +5259,7 @@ ELSE
 END IF
 IF(self%normalized)btmp(1:3)=btmp(1:3)/(magnitude(btmp(1:3))+1.d-10)
 IF(self%trace_layout)THEN
-  val(1:2)=[btmp(1),btmp(3)]
+  val(1:3)=[btmp(1),btmp(3),magnitude(btmp)]
 ELSE
   val(1:3)=btmp
 END IF

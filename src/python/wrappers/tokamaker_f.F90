@@ -1614,7 +1614,7 @@ REAL(c_double), INTENT(inout) :: psi_start !< Normalized flux of the starting po
 REAL(c_double), INTENT(inout) :: pt(2) !< Starting point (`pt(1)<0` to start from `psi_start` on the outboard midplane) [2]
 INTEGER(c_int), VALUE, INTENT(in) :: direction !< Direction of tracing (`1`: along B, `-1`: against B)
 INTEGER(c_int), VALUE, INTENT(in) :: maxsteps !< Maximum number of steps
-REAL(c_double), INTENT(inout) :: points(3,maxsteps+2) !< Pseudo-time, R and Z at each point [3,maxsteps+2]
+REAL(c_double), INTENT(inout) :: points(4,maxsteps+2) !< Pseudo-time, R, Z and length along the field line at each point [4,maxsteps+2]
 INTEGER(c_int), INTENT(out) :: npoints !< Number of points in trace
 INTEGER(c_int), INTENT(out) :: status !< Status of trace (see @ref oft_gs::gs_trace_fl "gs_trace_fl")
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
@@ -1631,12 +1631,6 @@ IF(maxsteps<=0)THEN
   RETURN
 END IF
 CALL gs_trace_fl(tMaker_equil_obj,psi_start,pt,direction,maxsteps,points,npoints,status)
-SELECT CASE(status)
-  CASE(-5)
-    CALL copy_string('No plasma present, normalized flux is undefined (specify "pt" instead)',error_str)
-  CASE(-6)
-    CALL copy_string('Flux surface not found on the outboard midplane within the plasma region',error_str)
-END SELECT
 END SUBROUTINE tokamaker_trace_fl
 !---------------------------------------------------------------------------------
 !> Compute q profile and related quantities
