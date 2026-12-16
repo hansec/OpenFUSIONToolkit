@@ -334,8 +334,8 @@ CALL apply_rhs(self%mfop,self%psi_sol,self%rhs)
 NULLIFY(currs_tmp)
 DO j=1,4
     ! CALL vector_extrapolate(extrapt,extrap_fields,nextrap,time_val+self%dt,psi_sol)
-    !---Apply BCs
-    CALL self%mfop%gs_device%zerob_bc%apply(self%rhs)
+    !---Apply BCs (fixed boundary: keep boundary values of psi from apply_rhs)
+    IF(self%mfop%gs_device%free)CALL self%mfop%gs_device%zerob_bc%apply(self%rhs)
     IF(self%mfop%gs_device%ncoils>0)THEN
         ! Set Icoil BCs and add voltage to RHS
         CALL self%rhs%get_local(currs_tmp,2)
@@ -363,7 +363,7 @@ DO j=1,4
         IF(ASSOCIATED(self%adv_op))CALL build_jop(self%mfop,self%adv_op,self%psi_sol)
         CALL self%vac_pre%update(.TRUE.)
         CALL apply_rhs(self%mfop,self%psi_sol,self%rhs)
-        CALL self%mfop%gs_device%zerob_bc%apply(self%rhs) ! TODO: Is this needed?
+        IF(self%mfop%gs_device%free)CALL self%mfop%gs_device%zerob_bc%apply(self%rhs) ! TODO: Is this needed?
         CYCLE
     ELSE
         EXIT
@@ -380,15 +380,17 @@ nretry=j-1
 NULLIFY(vals_out)
 CALL self%psi_sol%get_local(vals_out,1)
 CALL self%mfop%gs_equil%psi%restore_local(vals_out)
-CALL self%psi_sol%get_local(vals_out,2)
-! self%mfop%gs_equil%vcontrol_val=vals_out(self%mfop%gs_device%ncoils+1)
-! WRITE(*,'(A,I4,2ES14.6)')'vCHK',0,self%mfop%gs_equil%vcontrol_val/mu0,vals_out(self%mfop%gs_device%ncoils+1)/mu0
-DO i=1,self%mfop%gs_device%ncoils
-    ! WRITE(*,'(A,I4,2ES14.6)')'CHK',i,self%mfop%gs_equil%coil_currs(i)/mu0,vals_out(i)/mu0
-  self%mfop%gs_equil%coil_currs(i)=vals_out(i)
-  CALL self%mfop%gs_equil%psi%add(1.d0,self%mfop%gs_equil%coil_currs(i),self%mfop%gs_device%psi_coil(i)%f)
-  ! +self%mfop%gs_equil%vcontrol_val*self%mfop%gs_device%coil_vcont(i)
-END DO
+IF(self%mfop%gs_device%ncoils>0)THEN
+    CALL self%psi_sol%get_local(vals_out,2)
+    ! self%mfop%gs_equil%vcontrol_val=vals_out(self%mfop%gs_device%ncoils+1)
+    ! WRITE(*,'(A,I4,2ES14.6)')'vCHK',0,self%mfop%gs_equil%vcontrol_val/mu0,vals_out(self%mfop%gs_device%ncoils+1)/mu0
+    DO i=1,self%mfop%gs_device%ncoils
+        ! WRITE(*,'(A,I4,2ES14.6)')'CHK',i,self%mfop%gs_equil%coil_currs(i)/mu0,vals_out(i)/mu0
+      self%mfop%gs_equil%coil_currs(i)=vals_out(i)
+      CALL self%mfop%gs_equil%psi%add(1.d0,self%mfop%gs_equil%coil_currs(i),self%mfop%gs_device%psi_coil(i)%f)
+      ! +self%mfop%gs_equil%vcontrol_val*self%mfop%gs_device%coil_vcont(i)
+    END DO
+END IF
 DEALLOCATE(vals_out)
 !
 IF(j>4)THEN
@@ -846,7 +848,7 @@ end subroutine apply_gs_mat
 subroutine delete_gs_mat(self)
 class(tMaker_td_mat), intent(inout) :: self !< NL operator object
 IF(ASSOCIATED(self%mat))THEN
-    CALL self%delete()
+    CALL self%mat%delete()
     DEALLOCATE(self%mat)
 END IF
 IF(ASSOCIATED(self%lim_nodes))DEALLOCATE(self%lim_nodes)
@@ -1155,7 +1157,12 @@ end do
 deallocate(j,rop,gop,lop,lim_loc,ax_loc,cut_pts,cut_wts)
 !$omp end parallel
 DEALLOCATE(pol_vals,lim_weights,ax_weights)
-CALL set_bcmat(self%gs_device,mat%mat)
+!---Plasma bounds are fixed in full-domain mode
+IF(self%gs_device%full_domain)THEN
+    mat%lim_vals=0.d0
+    mat%ax_vals=0.d0
+END IF
+CALL set_td_bcmat(self%gs_device,mat%mat)
 ! !---Set diagonal entries for dirichlet rows
 ! ALLOCATE(lop(1,1),j(1))
 ! lop(1,1)=1.d0
@@ -1183,8 +1190,34 @@ end subroutine build_jop
 subroutine build_vac_op(self,mat)
 class(oft_tmaker_td_mfop), intent(inout) :: self
 class(oft_matrix), pointer, intent(inout) :: mat
-CALL build_dels(mat,self%gs_device,'free',self%dt,self%dt)
+IF(self%gs_device%free)THEN
+    CALL build_dels(mat,self%gs_device,'free',self%dt,self%dt)
+ELSE
+    CALL build_dels(mat,self%gs_device,'zerob',self%dt,self%dt)
+END IF
 end subroutine build_vac_op
+!------------------------------------------------------------------------------
+!> Set boundary rows of a time-advance matrix
+!!
+!! Free-boundary: rows from the free-boundary condition (set_bcmat),
+!! fixed-boundary: Dirichlet rows (unit diagonal). Boundary rows must already be zero.
+!------------------------------------------------------------------------------
+SUBROUTINE set_td_bcmat(device,mat)
+TYPE(gs_factory), INTENT(inout) :: device !< G-S device object
+CLASS(oft_matrix), INTENT(inout) :: mat !< Matrix object
+INTEGER(i4) :: i,j(1)
+REAL(r8) :: one_val(1,1)
+IF(device%free)THEN
+  CALL set_bcmat(device,mat)
+ELSE
+  one_val=1.d0
+  DO i=1,device%fe_rep%nbe
+    IF(.NOT.device%fe_rep%linkage%leo(i))CYCLE
+    j=device%fe_rep%lbe(i)
+    CALL mat%add_values(j,j,one_val,1,1)
+  END DO
+END IF
+END SUBROUTINE set_td_bcmat
 !------------------------------------------------------------------------------
 !> Needs docs
 !------------------------------------------------------------------------------

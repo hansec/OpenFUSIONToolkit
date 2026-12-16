@@ -37,6 +37,9 @@ def run_td_noconductor_case(case,mp_q):
             from OpenFUSIONToolkit.TokaMaker.util import WallModeCircuit
             mygs.settings.mirror_mode = (case == 'wall_mirror')
             WallModeCircuit(mygs,2)
+        elif case == 'jfnk_vcoil':
+            mygs.set_vcoils({'COIL2': 1.E-3})
+            mygs.solve_jfnk(1.E-13,1.E-11)
         else:
             mygs.setup_td(1.E-3,1.E-13,1.E-11)
             if case == 'vcoil':
@@ -72,3 +75,11 @@ def test_wall_circuit_unsupported():
     assert result == 'No conducting regions'
     result = mp_run(run_td_noconductor_case,('wall_mirror',))
     assert result == 'Mirror mode not supported'
+
+
+@pytest.mark.coverage
+def test_jfnk_vcoil_unsupported():
+    '''The static JFNK solve (solve_jfnk) has no time-dependent components, so it raises a clear error with a Vcoil'''
+    result = mp_run(run_td_noconductor_case,('jfnk_vcoil',))
+    assert result is not None
+    assert 'JFNK solve not supported with conducting regions' in result

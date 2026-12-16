@@ -1135,6 +1135,52 @@ CALL tMaker_obj%gs_td%step(coil_currents,coil_voltages,time,dt,nl_its,lin_its,nr
 DEALLOCATE(coil_currents,coil_voltages)
 END SUBROUTINE tokamaker_step_td
 !---------------------------------------------------------------------------------
+!> Solve the static G-S equation with the Jacobian-free Newton-Krylov solver of the time-dependent solver
+!!
+!! Takes a single time-dependent step without conductors (finite "eta") or Vcoils, so the result is the static
+!! equilibrium for the present profiles and coil currents, with the boundary flux held fixed in fixed-boundary mode
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_solve_jfnk(tMaker_ptr,lin_tol,nl_tol,pre_plasma,nl_its,lin_its,error_str) BIND(C,NAME="tokamaker_solve_jfnk")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+REAL(c_double), VALUE, INTENT(in) :: lin_tol !< Linear solver tolerance
+REAL(c_double), VALUE, INTENT(in) :: nl_tol !< Nonlinear solver tolerance
+LOGICAL(c_bool), VALUE, INTENT(in) :: pre_plasma !< Include plasma contributions in preconditioner?
+INTEGER(c_int), INTENT(out) :: nl_its !< Number of nonlinear iterations performed
+INTEGER(c_int), INTENT(out) :: lin_its !< Number of linear iterations performed
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+INTEGER(i4) :: nretry
+REAL(r8) :: time,dt
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: coil_currents,coil_voltages
+TYPE(oft_tmaker_td) :: gs_static
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(ANY(tMaker_obj%device%ignore_rmask))THEN
+  CALL copy_string('JFNK solve not supported with masked regions',error_str)
+  RETURN
+END IF
+!---Without time-dependent components a single step gives the static solution
+IF(ANY(tMaker_obj%device%cond_regions%eta>0.d0).OR.ANY(tMaker_obj%device%Rcoils>0.d0))THEN
+  CALL copy_string('JFNK solve not supported with conducting regions (finite "eta") or Vcoils',error_str)
+  RETURN
+END IF
+CALL gs_static%setup(tMaker_obj%gs_equil,1.d0,lin_tol,nl_tol,LOGICAL(pre_plasma))
+!---Hold coil currents fixed (setup moves the VSC current to the coils)
+ALLOCATE(coil_currents(tMaker_obj%device%ncoils),coil_voltages(tMaker_obj%device%ncoils))
+coil_currents=tMaker_obj%gs_equil%coil_currs
+coil_voltages=0.d0
+time=0.d0
+dt=1.d0
+CALL gs_static%step(coil_currents,coil_voltages,time,dt,nl_its,lin_its,nretry)
+CALL gs_static%delete()
+DEALLOCATE(coil_currents,coil_voltages)
+IF(nretry<0)THEN
+  CALL copy_string('JFNK solve did not converge',error_str)
+  RETURN
+END IF
+CALL gs_update_bounds(tMaker_obj%gs_equil)
+END SUBROUTINE tokamaker_solve_jfnk
+!---------------------------------------------------------------------------------
 !> Build tessellated plotting mesh and return pointers to mesh information
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_get_mesh(tMaker_ptr,np,r_loc,nc,lc_loc,reg_loc,error_str) BIND(C,NAME="tokamaker_get_mesh")

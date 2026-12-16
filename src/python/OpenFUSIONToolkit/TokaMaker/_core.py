@@ -1157,6 +1157,35 @@ class TokaMaker():
         else:
             return self.copy_eq()
 
+    def solve_jfnk(self, lin_tol, nl_tol, pre_plasma=False, return_its=False):
+        r'''! Solve G-S equation using the Jacobian-free Newton-Krylov (JFNK) solver from the time-dependent solver
+
+        Unlike @ref solve, which uses a Picard iteration, this uses Newton's method, so it can converge where the
+        Picard iteration does not (eg. driven equilibria above resonance). The solve is a single step of the
+        time-dependent solver (see @ref setup_td) without time-dependent components, so it requires that no
+        conducting regions (finite `eta`) or Vcoils are defined. The present value of \f$ \psi \f$ is used
+        as the initial guess and coil currents are held fixed. Shape targets and constraints used by @ref solve
+        (eg. isoflux and saddle targets) are not supported. In fixed-boundary mode the boundary values of
+        \f$ \psi \f$ are held fixed, as with @ref solve.
+
+        @param lin_tol Tolerance for linear solver
+        @param nl_tol Tolerance for non-linear solver
+        @param pre_plasma Use plasma contributions in preconditioner (default: False)
+        @param return_its Return the number of nonlinear and linear iterations?
+        @result Equilibrium object (and # of NL iterations and # of linear iterations if `return_its=True`)
+        '''
+        nl_its = c_int()
+        lin_its = c_int()
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_solve_jfnk(self._tMaker_ptr,c_double(lin_tol),c_double(nl_tol),c_bool(pre_plasma),
+                             ctypes.byref(nl_its),ctypes.byref(lin_its),error_string)
+        if error_string.value != b'':
+            raise ValueError("Error in solve: {0}".format(error_string.value.decode()))
+        if return_its:
+            return self.copy_eq(), nl_its.value, lin_its.value
+        else:
+            return self.copy_eq()
+
     def vac_solve(self,psi=None,rhs_source=None):
         '''! Solve for vacuum solution (no plasma), with present coil currents
         and optional other currents
