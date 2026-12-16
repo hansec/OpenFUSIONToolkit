@@ -30,6 +30,7 @@ new meshes, see \ref doc_gs_main_mesh_ex.
  - \subpage doc_tMaker_fixed_ex1
  - \subpage doc_tMaker_fixed_ex2
  - \subpage doc_tMaker_fixed_ex4
+ - \subpage doc_tMaker_fixed_ex5
 
 ### Free Boundary Equilibria
  - \subpage doc_tMaker_ITER_ex2
