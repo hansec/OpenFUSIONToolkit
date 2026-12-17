@@ -18,6 +18,13 @@ conductivities, and the δψ FE space. 2D MUG offers none of the new pieces eith
 capability, a different velocity representation and incompressibility constraint, and no LCFS
 tracking.
 
+Update after the model-B result (§6): model A's ideal-Ohm constraint removes the spurious
+fixed-profile modes that K exposes. Every admissible plasma δψ has zero weighted average on
+each flux surface and vanishes at the axis and X-point. Reusing K inside the plasma is then
+exact, since K is the ideal δW for frozen F and p. Two conditions:
+- every plasma-touching DOF must stay constrained;
+- `include_bounds` must be `.FALSE.`.
+
 ## 1. What "2D MUG" is in this codebase
 
 | File | What it is |
@@ -163,7 +170,78 @@ model B** and live in its own file. Then the only touch points are `PUBLIC` expo
 (`eig_wrapper`, the density helper, the complex post-processing) and a one-line CMake addition
 (`grad_shaf_rmhd.F90` after `grad_shaf_td.F90` in `src/physics/CMakeLists.txt`).
 
-## 6. Risks
+## 6. Spurious fixed-profile modes (response to the model-B result)
+
+The parent session found that K has negative-energy directions inside the plasma. On the ITER
+test equilibrium, model B gives:
+- a single-signed, even "flux-raise" mode at 6.56e5 /s, pinned only at the axis;
+- an X-point mode at about 4.8e6 /s that depends on the |∇ψ| floor;
+- with `include_bounds=True`, a complex pair 4.86e5 ± 3.57e5i /s.
+
+The existing `damping_scale` option shows the same indefiniteness. Assessment for model A:
+
+**A. In the continuum, model A excludes this mode class.**
+- With B_p = ∇ψ0×∇φ, the bracket is [ψ0,U] = −R B_p·∇U. Ideal Ohm on plasma DOFs is
+  γδψ = −R[ψ0,U] = R² B_p·∇U.
+- So on every closed flux surface, ∮ γδψ dl/(R²B_p) = ∮ ∂_ℓU dl = 0. This is the same
+  statement as ∇·(ξ/R²) = 0: no net flux of ξ/R² across any surface.
+- An admissible δψ therefore has zero weighted average on every surface. A single-signed raise
+  of ψ through the plasma is not in the range of R[ψ0,·].
+- δψ also vanishes automatically wherever ∇ψ0 = 0, i.e. at the axis and the X-point, for any
+  smooth U. M_U has no 1/|∇ψ0|² weight, so the floor-dependent X-point mode of model B has no
+  counterpart here.
+
+**B. Reusing K inside the plasma is correct, provided every plasma δψ is slaved to U.**
+- Linearizing the force with p = p(ψ) and F = F(ψ) held as functions of the flux label gives
+  ξ·δ**F** = (Lδψ)δψ/(μ0R²), where Lδψ = Δ*δψ + (μ0R²p'' + FF'')δψ. Hence
+  δW = ½∫[|∇δψ|² − (μ0R²p'' + FF'')δψ²]/(μ0R²) dV. This is exactly K's quadratic form.
+- So K is the true ideal δW for this closure. Two conditions apply:
+  - F is conserved per fluid element. The ∇·(v/R²) = 0 constraint guarantees this.
+  - p is conserved per element, i.e. Γ = 0. Under the F constraint, ∇·ξ = 2ξ_R/R ≠ 0, so this
+    omits the stabilizing Γp∇·ξ term. Model A growth rates are therefore upper bounds relative
+    to Γ = 5/3, which is a conservative bias.
+- The massless model's negative directions are δψ with nonzero surface averages. They set
+  δF = F'δψ on each surface, which takes ∇·(ξ/R²) ≠ 0: compressing toroidal flux. The
+  label-based closure charges nothing for that B_φ² cost. Model A does not charge for it
+  either; it removes those directions from the admissible set.
+- The 6.56e5 /s mode should therefore not appear in model A. It is an artifact of the
+  unconstrained operator, shared by model B and `damping_scale`, not physics.
+
+**C. Discrete version.**
+- The constraint is weak: B δψ = −C U/γ, tested against plasma-DOF basis functions.
+- With the test vector w = 1 on all plasma DOFs, wᵀC U = ∫_P [ψ0,U] dA reduces to a boundary
+  integral of U ∂_ℓψ0 over ∂P. It vanishes when ∂P is a ψ0 contour, so ∫_P δψ/R dA = 0. The
+  same holds for w = ψ0_h.
+- The single-signed mode is thus excluded up to the cut-cell boundary error. Cut cells bound P
+  by the linear interpolant of vertex values, not the exact ψ0_h contour for order ≥ 2, but
+  that error shrinks with the mesh.
+- The surface-by-surface constraint holds only to discretization error. That remnant belongs
+  to the discrete-continuum pollution risk (§7, risk 4).
+
+**D. What would reintroduce the mode class:**
+1. **Any plasma-touching DOF whose δψ is not constrained by a λ row but still sees K's plasma
+   source.** My earlier cut-cell mitigation "drop DOFs with tiny P-support" would do exactly
+   this, so it is withdrawn. Keep every DOF whose support meets P in the λ set, and stabilize
+   it instead (§7, risk 3). If a DOF must be dropped, drop its plasma-source contribution in
+   K consistently.
+2. **`include_bounds=True`.** The limiter and axis columns renormalize the profiles to the
+   moving ψ_lim and ψ_axis, which contradicts frozen labels. They also make K non-symmetric,
+   a direct route to complex pairs like the parent's 4.86e5 ± 3.57e5i /s. Model A should reject
+   `include_bounds=True` and use `.FALSE.` plus a frozen-label LCFS term (§7, risk 1). (The
+   axis column would in any case act only on δψ(axis), which model A pins to 0.)
+3. **Plasma conductivity** (`eta_plasma`/`damping_scale`) added on top of the constraint.
+   Ignore it in model A.
+
+The region-1 vacuum outside the LCFS is not a concern: K there is ∫|∇δψ|²/R ≥ 0, with no
+plasma source.
+
+**E. For model B.** B uses the unconstrained K, so it inherits these modes, and its leading
+non-vertical unstable modes should not be reported as physical. A partial fix inside B would
+add a few scalar constraints ∫_P g_k(ψ0)δψ/R dA = 0 (g_k = 1, ψ0, …) through Lagrange
+multipliers. That is effectively a coarse version of model A's constraint, and a design
+choice for the parent session.
+
+## 7. Risks
 
 1. **Which K, and is it symmetric.** Discrete energy conservation needs K symmetric, and the
    ideal model wants a specific closure.
@@ -178,16 +256,20 @@ model B** and live in its own file. Then the only touch points are `PUBLIC` expo
    Plan: start with `include_bounds=.FALSE.` on equilibria with J_φ → 0 at the LCFS, where
    the missing term vanishes. Then add a "frozen" variant of the LCFS term (vertex columns, no
    limiter column) in a second step coordinated with the parent. Report the asymmetry
-   ‖K − Kᵀ‖/‖K‖ in `pm` output.
+   ‖K − Kᵀ‖/‖K‖ in `pm` output. Reject `include_bounds=.TRUE.` for model A: it reopens the
+   spurious-mode path (§6 D2).
 2. **X-point.** With the boundary label frozen, the LCFS term contains 1/|∇ψ| at the X-point.
    This is genuine ideal n=0 physics, not a bug, but it makes diverted cases mesh-sensitive.
    Expect to need refinement studies, and possibly a small cut-off near X-points.
 3. **Cut cells.** DOFs whose support barely touches P give near-empty rows in B, C and M_U, so
    the λ rows become ill-conditioned. Mitigations, in order:
-   - drop DOFs whose P-support area is below a fraction (~1e-3) of their full support;
    - add a small ghost-penalty-like ε·(full-support mass) to M_U and to the λ diagonal for
      edge DOFs;
    - fall back to the point-test rule.
+
+   Do **not** simply drop such DOFs from the λ set. Their δψ would become unconstrained while
+   still seeing K's plasma source, which reopens the spurious fixed-profile modes (§6 D1). If
+   a DOF must be dropped, remove its plasma-source rows and columns from K as well.
 4. **Discrete continuum and null family.** U = f(ψ0) gives γ = 0 only in the continuous
    limit. Discretely this becomes a dense cluster of small |γ| that can pollute the spectrum,
    including spurious small positive γ. Mitigations: choose σ near the physical growth rate,
@@ -203,37 +285,53 @@ model B** and live in its own file. Then the only touch points are `PUBLIC` expo
 8. **Coils.** Like today, coil currents are not perturbed (δI = 0) and V-coils are rejected.
    This is consistent across all three models.
 
-## 7. Validation plan
+## 8. Validation plan
 
 1. **Operator unit checks** (Fortran test program under `src/tests/physics/`):
    - Rigid shift: U = ln R gives v = Ẑ.
    - Check C·U against −B·δψ for δψ = −∂_Z ψ0 on interior plasma DOFs.
    - M_U(ln R, ln R) = μ0∫_P ρR dA to quadrature accuracy.
    - With mass applied, M_U(1, ·) = 0 (the gauge).
-2. **Spectral structure:** fixed boundary, `include_bounds=.FALSE.`, M_σ = 0. γ² should be
+2. **Spurious fixed-profile modes (ITER test equilibrium, §6).** Use the parent's parameters:
+   order 2 and 3, wall η = 6.9e-7, ρ = 4.2e-7 kg/m³, `include_bounds=.FALSE.`.
+   - Model A must show **no** mode near 6.56e5 /s, and no X-point mode near 4.8e6 /s.
+   - The leading unstable mode must be the vertical mode: wall-limited, matching today's
+     massless rate. With no wall, it should scale as 1/√ρ, at roughly √0.42 × 5.3e5 ≈ 3.4e5 /s.
+     This is approximate, since the mode is not exactly rigid.
+   - For each reported mode, print |∫_P δψ/R dA| / ∫_P |δψ|/R dA. Expect ≲ 1e-3, shrinking with
+     the mesh. Also print the weighted surface average ∮ δψ dl/(R²B_p) on a few interior
+     contours.
+   - **Control run:** model A's U mass, but with the λ rows removed, so plasma δψ is free and
+     U is decoupled. It must reproduce the 6.56e5 /s mode. This shows the constraint is what
+     removes it.
+   - Diagnostic only: `include_bounds=.TRUE.` (if it is not rejected) should bring back a
+     complex pair.
+   - Make the flux-average ratio and "no mode above the vertical rate" assertions part of the
+     pytest regression (item 8).
+3. **Spectral structure:** fixed boundary, `include_bounds=.FALSE.`, M_σ = 0. γ² should be
    real (γ purely real or purely imaginary) to discretization and symmetry tolerance.
-3. **Analytic benchmark:** a uniform-current elliptic plasma (Solov'ev) with a resistive wall.
+4. **Analytic benchmark:** a uniform-current elliptic plasma (Solov'ev) with a resistive wall.
    Use the Haney & Freidberg-type n=0 vertical-instability growth rate with inertia and wall
    time, checking the regime from γτ_w ≫ 1 (Alfvénic) to γτ_w ~ 1. Verify the exact
    reference formula before use.
-4. **Limits against the existing model:**
+5. **Limits against the existing model:**
    - In the wall-time-dominated regime, model A, model B and today's massless model should
      agree on the vertical mode to a few percent on the ITER test equilibrium.
    - As wall conductivity grows or the wall moves away, model A's γ should fall below model
      B's by about √0.42 (≈ 0.65), matching the 1.5x overestimate seen in the parent session.
-5. **Nonlinear cross-check with `MUGToksim`** on the same equilibrium, uniform density,
+6. **Nonlinear cross-check with `MUGToksim`** on the same equilibrium, uniform density,
    low ν/η.
    - The rigid shift satisfies both ∇·v = 0 and ∇·(v/R²) = 0, so the early VDE growth rate
      should match model A's to within MUG's dissipation and SOL-mass differences.
    - This is the main use of 2D MUG here. Note that `mugtok_td` itself has no regression
      tests yet.
-6. **Convergence:** order-2 and order-3 Lagrange, two mesh refinements, and cut cells against
+7. **Convergence:** order-2 and order-3 Lagrange, two mesh refinements, and cut cells against
    the point test. Run the limited case (LTX test equilibrium) and the diverted case (ITER)
    separately because of risk 2.
-7. **Regression test:** `src/tests/physics/TokaMaker/test_TokaMaker_ITER.py`-style pytest with
+8. **Regression test:** `src/tests/physics/TokaMaker/test_TokaMaker_ITER.py`-style pytest with
    the γ of the leading mode and the rigid-shift mass, run through the Python API.
 
-## 8. Effort estimate
+## 9. Effort estimate
 
 | Phase | Content | Estimate |
 |---|---|---|
@@ -246,7 +344,7 @@ model B** and live in its own file. Then the only touch points are `PUBLIC` expo
 low-edge-current equilibria. Phase 3 is what makes diverted, finite-edge-current cases
 trustworthy.
 
-## 9. Open questions for review
+## 10. Open questions for review
 
 1. Do you agree to place model A in TokaMaker (`oft_gs_rmhd`) rather than MUG, with MUG kept
    as the nonlinear cross-check?
