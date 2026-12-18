@@ -815,19 +815,22 @@ END SUBROUTINE tokamaker_init_psi
 !---------------------------------------------------------------------------------
 !> Update the magnetic permeability in iron regions
 !---------------------------------------------------------------------------------
-SUBROUTINE tokamaker_update_mu(tMaker_ptr,error_str) BIND(C,NAME="tokamaker_update_mu")
+SUBROUTINE tokamaker_update_mu(tMaker_ptr,damping,hybrid,error_str) BIND(C,NAME="tokamaker_update_mu")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+REAL(c_double), VALUE, INTENT(in) :: damping !< Fraction of the previous permeability kept
+LOGICAL(c_bool), VALUE, INTENT(in) :: hybrid !< Use the hybrid H/B update (see @ref oft_gs::gs_iron_mu "gs_iron_mu")
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
-CALL gs_update_mu(tMaker_obj%gs_equil)
+CALL gs_update_mu(tMaker_obj%gs_equil,damping=damping,hybrid=LOGICAL(hybrid))
 END SUBROUTINE tokamaker_update_mu
 !---------------------------------------------------------------------------------
 !> Get or set the relative permeability of each region
 !!
 !! - `mode = 0`: Return the present permeability of each region
 !! - `mode = 1`: Return the permeability from the B-H curve for the present \f$ \psi \f$ (see @ref gs_iron_mu), without applying it
+!! - `mode = 4`: Return the permeability from the hybrid H/B update for the present \f$ \psi \f$ and permeability (see @ref gs_iron_mu), without applying it
 !! - `mode = 3`: Return the area-averaged poloidal field [T] in each iron region (0 elsewhere)
 !! - `mode = 2`: Set the permeability of iron regions from `mu_reg` and rebuild the operators (see @ref gs_iron_rebuild)
 !---------------------------------------------------------------------------------
@@ -854,6 +857,8 @@ CASE(0)
   END DO
 CASE(1)
   CALL gs_iron_mu(device,tMaker_obj%gs_equil%psi,tMaker_obj%gs_equil%psiscale,vals_tmp)
+CASE(4)
+  CALL gs_iron_mu(device,tMaker_obj%gs_equil%psi,tMaker_obj%gs_equil%psiscale,vals_tmp,hybrid=.TRUE.)
 CASE(3)
   ALLOCATE(mu_tmp(device%fe_rep%mesh%nreg))
   CALL gs_iron_mu(device,tMaker_obj%gs_equil%psi,tMaker_obj%gs_equil%psiscale,mu_tmp,bpol_reg=vals_tmp)

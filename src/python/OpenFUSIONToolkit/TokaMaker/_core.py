@@ -719,30 +719,43 @@ class TokaMaker():
         ## Mesh regions [nc]
         self.reg = numpy.ctypeslib.as_array(reg_loc,shape=(self.nc,))
 
-    def update_mu(self):
+    def update_mu(self,damping=0.8,hybrid=False):
         r'''! Update the relative permeability of iron regions from the present \f$ \psi \f$
 
         The permeability of each iron region is relaxed towards the value from a fixed B-H curve for the
-        area-averaged poloidal field in that region (80% previous value, 20% new value), and the vacuum operator and
-        coil fluxes are rebuilt for the new permeability. @ref solve does not change the permeability, so a
-        self-consistent equilibrium requires alternating calls to this method and @ref solve, or @ref solve_jfnk,
-        which sets the permeability from \f$ \psi \f$ in each residual evaluation.
+        area-averaged poloidal field in that region, \f$ \mu^{new} = d \mu^{old} + (1-d) \mu(\psi) \f$, and the
+        vacuum operator and coil fluxes are rebuilt for the new permeability. @ref solve does not change the
+        permeability, so a self-consistent equilibrium requires alternating calls to this method and @ref solve
+        (see @ref solve_iron), or @ref solve_jfnk, which sets the permeability from \f$ \psi \f$ in each residual
+        evaluation.
+
+        In saturated iron the permeability falls steeply with the field, so the plain update overshoots and needs
+        strong damping. With `hybrid`, regions where the permeability decreases with the field instead use the value
+        on the B-H curve for \f$ H = |B_p|/\mu \f$, with the present permeability \f$ \mu \f$. This has the same
+        fixed points but converges without damping (`damping=0`), although slowly, which @ref solve_iron accelerates.
+
+        @param damping Fraction \f$ d \f$ of the previous permeability kept
+        @param hybrid Use the hybrid H/B update?
         '''
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_update_mu(self._tMaker_ptr,error_string)
+        tokamaker_update_mu(self._tMaker_ptr,c_double(damping),c_bool(hybrid),error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
 
-    def get_mu(self,from_psi=False):
+    def get_mu(self,from_psi=False,hybrid=False):
         r'''! Get the relative permeability of each mesh region
 
         @param from_psi Return the value from the B-H curve for the present \f$ \psi \f$ (see @ref update_mu)
         instead of the present permeability (not applied in either case)
+        @param hybrid With `from_psi`, return the value of the hybrid H/B update (see @ref update_mu)
         @result Relative permeability of each region [nregs] (indexed by region number - 1)
         '''
+        mode = 0
+        if from_psi:
+            mode = 4 if hybrid else 1
         mu_reg = numpy.ones((self.nregs,),dtype=numpy.float64)
         error_string = self._oft_env.get_c_errorbuff()
-        tokamaker_iron_mu(self._tMaker_ptr,mu_reg,1 if from_psi else 0,error_string)
+        tokamaker_iron_mu(self._tMaker_ptr,mu_reg,mode,error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
         return mu_reg
@@ -1220,6 +1233,102 @@ class TokaMaker():
             raise ValueError("Error in solve: {0}".format(error_string.value.decode()))
         if return_its:
             return self.copy_eq(), nl_its.value
+        else:
+            return self.copy_eq()
+
+    def solve_iron(self, tol=1.E-6, max_its=100, nhistory=5, return_its=False):
+        r'''! Solve G-S equation with a self-consistent permeability in iron regions using an accelerated outer iteration
+
+        Each outer iteration sets the permeability of the iron regions, calls @ref solve (starting from the present
+        \f$ \psi \f$, so the targets, profiles and settings of @ref solve apply) and computes an updated
+        permeability from the result with the hybrid H/B update of @ref update_mu, which converges without damping.
+        The updates of \f$ \ln \mu \f$ are accelerated with Anderson mixing over the last `nhistory` iterations.
+        Steps are limited to a factor of \f$ e \f$ in \f$ \mu \f$, \f$ \mu \f$ is kept between 1 and the largest
+        value of the update so far, the mixing history is discarded when the residual grows by more than a factor of
+        2, and a failed @ref solve is retried halfway back to the last permeability for which it succeeded.
+
+        A converged solution is a fixed point of alternating @ref update_mu and @ref solve, and the same solution as
+        @ref solve_jfnk. The progress of the outer iteration is printed (instead of that of each @ref solve) if
+        `pm` is set in the settings.
+
+        @param tol Tolerance on the change of \f$ \ln \mu \f$ (relative change of the permeability) in any region
+        @param max_its Maximum number of outer iterations
+        @param nhistory Number of previous iterations used for Anderson mixing (0 for the unaccelerated iteration)
+        @param return_its Return the number of outer iterations and the total number of @ref solve iterations?
+        @result Equilibrium object
+        '''
+        if len(self._iron_dict) == 0:
+            raise ValueError("Error in solve_iron: No iron regions defined")
+        iron = numpy.array(sorted(self._iron_dict[key]['reg_id']-1 for key in self._iron_dict))
+        verbose = self.settings.pm
+        if verbose:
+            self.settings.pm = False
+            self.update_settings()
+        mu_full = self.get_mu()
+        x = numpy.log(mu_full[iron])
+        x_max = x.max()
+        X = []
+        F = []
+        f_best = None
+        x_good = None
+        nfail = 0
+        nl_total = 0
+        converged = False
+        try:
+            if verbose:
+                print('Iron permeability iteration (hybrid H/B update, Anderson mixing)')
+                print('    it   max(dln(mu))  solve its')
+            for i in range(max_its):
+                mu_full[iron] = numpy.exp(x)
+                self.set_mu(mu_full)
+                try:
+                    _, nl_its = self.solve(return_its=True)
+                except ValueError:
+                    if (x_good is None) or (nfail >= 3):
+                        raise
+                    if verbose:
+                        print('{0:6d}  solve failed, backing off'.format(i+1))
+                    nfail += 1
+                    X = []
+                    F = []
+                    f_best = None
+                    x = 0.5*(x+x_good)
+                    continue
+                nfail = 0
+                x_good = x.copy()
+                nl_total += nl_its
+                g = numpy.log(self.get_mu(from_psi=True,hybrid=True)[iron])
+                x_max = max(x_max,g.max())
+                f = g - x
+                f_norm = abs(f).max()
+                if verbose:
+                    print('{0:6d} {1:13.4E} {2:10d}'.format(i+1,f_norm,nl_its))
+                if f_norm < tol:
+                    converged = True
+                    break
+                # Anderson mixing, restarted if the residual grows
+                if (f_best is not None) and (f_norm > 2.0*f_best):
+                    X = []
+                    F = []
+                f_best = f_norm if f_best is None else min(f_best,f_norm)
+                X = (X + [x.copy()])[-(nhistory+1):]
+                F = (F + [f.copy()])[-(nhistory+1):]
+                dx = f.copy()
+                if len(F) > 1:
+                    dF = numpy.array([F[j+1]-F[j] for j in range(len(F)-1)]).T
+                    dX = numpy.array([X[j+1]-X[j] for j in range(len(X)-1)]).T
+                    gamma = numpy.linalg.lstsq(dF,f,rcond=1.E-10)[0]
+                    dx -= numpy.dot(dX+dF,gamma)
+                dx *= min(1.0,1.0/max(abs(dx).max(),1.E-30))
+                x = numpy.minimum(numpy.maximum(x+dx,0.0),x_max)
+        finally:
+            if verbose:
+                self.settings.pm = True
+                self.update_settings()
+        if not converged:
+            raise ValueError('Error in solve_iron: Exceeded "max_its"')
+        if return_its:
+            return self.copy_eq(), i+1, nl_total
         else:
             return self.copy_eq()
 

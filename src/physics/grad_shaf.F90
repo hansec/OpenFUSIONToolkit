@@ -5030,11 +5030,13 @@ end subroutine gs_helicity
 !!
 !! The permeability of each iron region is relaxed towards the value set by the B-H curve for the present flux
 !! (see @ref gs_iron_mu), \f$ \mu^{new} = d \mu^{old} + (1-d) \mu(\psi) \f$, and the G-S operator, coil fluxes
-!! and coil inductances are rebuilt (see @ref gs_iron_rebuild).
+!! and coil inductances are rebuilt (see @ref gs_iron_rebuild). With `hybrid`, \f$ \mu(\psi) \f$ is the hybrid
+!! H/B update of @ref gs_iron_mu, which has the same fixed points but converges without damping.
 !------------------------------------------------------------------------------
-subroutine gs_update_mu(self,damping)
+subroutine gs_update_mu(self,damping,hybrid)
 class(gs_equil), intent(inout) :: self !< G-S object
 real(r8), optional, intent(in) :: damping !< Fraction \f$ d \f$ of the previous permeability kept (default: 0.8)
+logical, optional, intent(in) :: hybrid !< Use the hybrid H/B update (default: .FALSE.)
 INTEGER(i4) :: i
 REAL(r8) :: d
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: mu_reg
@@ -5044,7 +5046,7 @@ IF(.NOT.(ASSOCIATED(device%mag_suscep).AND.ASSOCIATED(device%mu_cell)))RETURN
 d=0.8d0
 IF(PRESENT(damping))d=damping
 ALLOCATE(mu_reg(device%fe_rep%mesh%nreg))
-CALL gs_iron_mu(device,self%psi,self%psiscale,mu_reg)
+CALL gs_iron_mu(device,self%psi,self%psiscale,mu_reg,hybrid=hybrid)
 DO i=1,device%fe_rep%mesh%nc
   IF(device%mag_suscep(device%fe_rep%mesh%reg(i))<-1.d98)CYCLE
   device%mu_cell(i)=d*device%mu_cell(i)+(1.d0-d)*mu_reg(device%fe_rep%mesh%reg(i))
@@ -5058,16 +5060,25 @@ end subroutine gs_update_mu
 !! In each iron region the permeability is interpolated (linearly) from a fixed B-H curve at the area-averaged
 !! poloidal field \f$ |B_p| = |\nabla \psi|/R \f$ in that region, evaluated at cell centers. Other regions are
 !! set to 1.
+!!
+!! With `hybrid`, regions where the permeability decreases with \f$ |B_p| \f$ (saturation) instead use the value
+!! for the field \f$ H = |B_p|/\mu \f$ set by the present permeability \f$ \mu \f$ of the region (see
+!! @ref gs_iron_mu_h). Both give the same fixed points, \f$ \mu = \mu(|B_p|) \f$, but in saturation the iteration
+!! \f$ \mu \leftarrow \mu(|B_p|) \f$ overshoots (with a gain of order \f$ -d \ln \mu / d \ln B \gg 1 \f$ when
+!! the flux through a region changes little with its permeability), while \f$ \mu \leftarrow \mu(H) \f$
+!! contracts. Where the permeability increases with \f$ |B_p| \f$ the reverse holds, so the B-based value is kept.
 !------------------------------------------------------------------------------
-subroutine gs_iron_mu(self,psi,psiscale,mu_reg,bpol_reg)
+subroutine gs_iron_mu(self,psi,psiscale,mu_reg,bpol_reg,hybrid)
 class(gs_factory), intent(inout) :: self !< G-S device object
 class(oft_vector), target, intent(inout) :: psi !< Poloidal flux
 real(r8), intent(in) :: psiscale !< Scale factor for \f$ \psi \f$
 real(r8), intent(out) :: mu_reg(:) !< Relative permeability of each region [nreg]
 real(r8), optional, intent(out) :: bpol_reg(:) !< Area-averaged poloidal field in each region [nreg] (0 outside iron regions)
-INTEGER(i4) :: i,ireg
+logical, optional, intent(in) :: hybrid !< Use the hybrid H/B update (default: .FALSE.)
+INTEGER(i4) :: i,j,ireg
+LOGICAL :: use_h
 REAL(r8) :: goptmp(3,3),v,gpsi(3),pt(3),ftmp(3),bpol
-REAL(r8), ALLOCATABLE, DIMENSION(:) :: reg_area,reg_bpol
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: reg_area,reg_bpol,reg_mu
 TYPE(oft_lag_bginterp) :: psi_geval
 CLASS(oft_bmesh), POINTER :: smesh
 smesh=>self%fe_rep%mesh
@@ -5091,13 +5102,50 @@ DO i=1,smesh%nc
   reg_bpol(ireg)=reg_bpol(ireg)+bpol*v
 END DO
 CALL psi_geval%delete()
+use_h=.FALSE.
+IF(PRESENT(hybrid))use_h=hybrid.AND.ASSOCIATED(self%mu_cell)
+IF(use_h)THEN
+  ALLOCATE(reg_mu(smesh%nreg))
+  reg_mu=1.d0
+  DO i=1,smesh%nc
+    reg_mu(smesh%reg(i))=self%mu_cell(i)
+  END DO
+END IF
 DO i=1,smesh%nreg
   IF(reg_area(i)<1.d-8)CYCLE
-  mu_reg(i)=linterp(gs_iron_bvals,gs_iron_muvals,16,reg_bpol(i)/reg_area(i),1)
-  IF(PRESENT(bpol_reg))bpol_reg(i)=reg_bpol(i)/reg_area(i)
+  bpol=reg_bpol(i)/reg_area(i)
+  mu_reg(i)=linterp(gs_iron_bvals,gs_iron_muvals,16,bpol,1)
+  IF(PRESENT(bpol_reg))bpol_reg(i)=bpol
+  IF(use_h)THEN
+    DO j=1,14
+      IF(bpol<gs_iron_bvals(j+1))EXIT
+    END DO
+    IF(gs_iron_muvals(j+1)<gs_iron_muvals(j))mu_reg(i)=gs_iron_mu_h(bpol/reg_mu(i))
+  END IF
 END DO
 DEALLOCATE(reg_area,reg_bpol)
+IF(use_h)DEALLOCATE(reg_mu)
 end subroutine gs_iron_mu
+!------------------------------------------------------------------------------
+!> Relative permeability on the B-H curve of iron regions for a given field \f$ H = B/\mu \f$
+!!
+!! Exact inverse of \f$ H(B) = B/\mu(B) \f$ for the permeability interpolated linearly in \f$ B \f$ (see
+!! @ref gs_iron_mu): on each segment \f$ \mu = a + c B \f$, so \f$ B = a H/(1 - c H) \f$. \f$ H(B) \f$ is
+!! increasing for the tabulated curve, so the result is unique.
+!------------------------------------------------------------------------------
+function gs_iron_mu_h(h) result(mu)
+real(r8), intent(in) :: h !< Field \f$ H = B/\mu \f$ [T] (\f$ \mu_0 H \f$ in units of the relative permeability)
+real(r8) :: mu !< Relative permeability
+INTEGER(i4) :: j
+REAL(r8) :: a,c,b
+DO j=1,14
+  IF(h<gs_iron_bvals(j+1)/gs_iron_muvals(j+1))EXIT
+END DO
+c=(gs_iron_muvals(j+1)-gs_iron_muvals(j))/(gs_iron_bvals(j+1)-gs_iron_bvals(j))
+a=gs_iron_muvals(j)-c*gs_iron_bvals(j)
+b=a*MAX(h,0.d0)/(1.d0-c*MAX(h,0.d0))
+mu=a+c*b
+end function gs_iron_mu_h
 !------------------------------------------------------------------------------
 !> Rebuild the G-S operator, coil fluxes and coil inductances after a change of the permeability in iron regions
 !------------------------------------------------------------------------------

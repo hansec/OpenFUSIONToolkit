@@ -137,9 +137,9 @@ tokamaker_saw_reset_1d = ctypes_subroutine(oftpy_lib.tokamaker_saw_reset_1d,
 tokamaker_init_psi = ctypes_subroutine(oftpy_lib.tokamaker_init_psi,
     [c_void_p, c_double, c_double, c_double, c_double, c_double, c_double_ptr, c_char_p])
 
-# tokamaker_update_mu(tMaker_ptr,error_str)
+# tokamaker_update_mu(tMaker_ptr,damping,hybrid,error_str)
 tokamaker_update_mu = ctypes_subroutine(oftpy_lib.tokamaker_update_mu,
-    [c_void_p, c_char_p])
+    [c_void_p, c_double, c_bool, c_char_p])
 
 # tokamaker_iron_mu(tMaker_ptr,mu_reg,mode,error_str)
 tokamaker_iron_mu = ctypes_subroutine(oftpy_lib.tokamaker_iron_mu,

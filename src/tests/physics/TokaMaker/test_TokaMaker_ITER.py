@@ -413,6 +413,79 @@ def test_ITER_jfnk_iron():
     assert results['fixed_mu_psi_err'] < 1.E-8
 
 
+def run_ITER_iron_anderson_case(mp_q):
+    '''Solve the ITER equilibrium with an iron core inside the central solenoid with the accelerated outer
+    permeability iteration (solve_iron) and with the static JFNK solver (solve_jfnk) from the same initial guess, and
+    report their differences and how far the solve_iron result is from a converged state of the Picard iteration
+    after an undamped permeability update. Also checks that the hybrid update without damping is a fixed point there'''
+    try:
+        create_ITER_mesh(1.0,filename='ITER_iron_mesh.h5',iron_core=True)
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,2,mesh_file='ITER_iron_mesh.h5')
+    set_ITER_constraints(mygs)
+    mygs.settings.nl_tol = 1.E-10
+    mygs.settings.maxits = 200
+    mygs.update_settings()
+
+    def get_state():
+        coils, _ = mygs.get_coil_currents()
+        return mygs.get_psi(False), np.array([coils[key] for key in sorted(coils)])
+
+    results = {}
+    try:
+        # Initial guess: Picard solution without iron (unit permeability)
+        solve_ITER_eq(mygs)
+        psi0 = mygs.get_psi(False)
+        mu0 = mygs.get_mu()
+        _, results['outer_its'], _ = mygs.solve_iron(tol=1.E-9,return_its=True)
+        results['Ip'] = mygs.get_stats()['Ip']
+        iron_psi, iron_coils = get_state()
+        iron_mu = mygs.get_mu()
+        # Undamped permeability updates (plain and hybrid) and Picard iteration
+        mygs.update_mu(damping=0.0)
+        _, results['mu_its'] = mygs.solve(return_its=True)
+        psi, _ = get_state()
+        results['mu_psi_err'] = abs(psi-iron_psi).max()/abs(iron_psi).max()
+        mygs.update_mu(damping=0.0,hybrid=True)
+        results['hybrid_mu_err'] = abs(mygs.get_mu()/iron_mu-1.0).max()
+        # JFNK from the same initial guess
+        mygs.set_mu(mu0)
+        mygs.set_psi(psi0)
+        mygs.solve_jfnk(1.E-10,1.E-9)
+        psi, coils = get_state()
+        results['jfnk_psi_err'] = abs(psi-iron_psi).max()/abs(iron_psi).max()
+        results['jfnk_coil_err'] = abs(coils-iron_coils).max()/abs(iron_coils).max()
+        results['jfnk_mu_err'] = abs(mygs.get_mu()/iron_mu-1.0).max()
+    except ValueError as e:
+        print(e)
+        mp_q.put(None)
+        return
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+def test_ITER_iron_anderson():
+    '''Free-boundary ITER equilibrium with a (saturated) iron core with the accelerated outer permeability iteration
+    (solve_iron): the result must be a converged state of the Picard iteration (solve) after a permeability update
+    (update_mu), with or without the hybrid H/B form, and match the static JFNK solution (solve_jfnk)'''
+    results = mp_run(run_ITER_iron_anderson_case,(),timeout=120)
+    assert results is not None
+    results = results[0]
+    print(results)
+    assert results['outer_its'] <= 20
+    assert abs(results['Ip']/15.6E6-1.0) < 1.E-8
+    assert results['mu_its'] <= 3
+    assert results['mu_psi_err'] < 1.E-8
+    assert results['hybrid_mu_err'] < 1.E-8
+    assert results['jfnk_psi_err'] < 1.E-8
+    assert results['jfnk_coil_err'] < 1.E-8
+    assert results['jfnk_mu_err'] < 1.E-8
+
 def run_ITER_jfnk_targets_case(case,mp_q):
     '''Solve the ITER equilibrium with one type of global target with the Picard iteration (solve) and the JFNK
     solver (solve_jfnk) from the same initial guess and report their differences. The Picard iteration does not
