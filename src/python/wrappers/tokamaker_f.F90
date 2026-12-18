@@ -1142,9 +1142,11 @@ END SUBROUTINE tokamaker_step_td
 !! As in the static solve (@ref oft_gs::gs_solve "gs_solve"), conducting regions carry no current and Vcoils are
 !! treated as coils with set currents: their resistivities and resistances are disabled for the duration of the solve.
 !!
-!! Supported targets: Ip, Ip ratio and on-axis pressure, and isoflux, flux and saddle targets with coil
-!! regularization, where the coil currents are set by the least-squares target fit at each residual evaluation.
-!! Without isoflux, flux or saddle targets the coil currents are held fixed.
+!! All targets of the static solve are supported (see @ref oft_gs_td::static_setup_mfop "static_setup_mfop"):
+!! global targets (Ip, Ip ratio, axis pressure, stored energy, diamagnetic flux, R0 and Z0), hard or soft, and
+!! isoflux, flux, saddle and Mirnov targets with coil regularization and bounds, where the coil currents are set
+!! by the least-squares target fit at each residual evaluation. Without isoflux, flux or saddle targets the
+!! coil currents are held fixed, apart from the VSC current of a Z0 target.
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_solve_jfnk(tMaker_ptr,lin_tol,nl_tol,pre_plasma,nl_its,lin_its,error_str) BIND(C,NAME="tokamaker_solve_jfnk")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
@@ -1154,8 +1156,9 @@ LOGICAL(c_bool), VALUE, INTENT(in) :: pre_plasma !< Include plasma contributions
 INTEGER(c_int), INTENT(out) :: nl_its !< Number of nonlinear iterations performed
 INTEGER(c_int), INTENT(out) :: lin_its !< Number of linear iterations performed
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-INTEGER(i4) :: i,nretry
-REAL(r8) :: time,dt,ip_err
+INTEGER(i4) :: i,nretry,nshape
+REAL(r8) :: time,dt,ip_err,vcont_init
+LOGICAL :: soft,dflux_active
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: coil_currents,coil_voltages,eta_save,rcoil_save
 TYPE(oft_tmaker_td) :: gs_static
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
@@ -1167,19 +1170,40 @@ IF(ANY(tMaker_obj%device%ignore_rmask))THEN
   CALL copy_string('JFNK solve not supported with masked regions',error_str)
   RETURN
 END IF
-!---Targets that are not part of the JFNK residual
-IF((tMaker_obj%gs_equil%R0_target>0.d0).OR.(tMaker_obj%gs_equil%Z0_target>-1.d98) &
-  .OR.(tMaker_obj%gs_equil%estore_target>0.d0).OR.(tMaker_obj%gs_equil%dflux_target>-1.d98))THEN
-  CALL copy_string('JFNK solve only supports Ip, Ip ratio and axis pressure targets',error_str)
+!---Profile and model options that are not part of the JFNK residual
+IF(tMaker_obj%gs_equil%mode==0)THEN
+  CALL copy_string('JFNK solve requires F*F'' profiles (mode=1)',error_str)
   RETURN
 END IF
-IF(ANY(tMaker_obj%device%target_weights>0.d0))THEN
-  CALL copy_string('JFNK solve does not support soft targets',error_str)
+IF((tMaker_obj%gs_equil%I%coord()/=0).OR.(tMaker_obj%gs_equil%P%coord()/=0))THEN
+  CALL copy_string('JFNK solve does not support toroidal flux profiles',error_str)
   RETURN
 END IF
-IF((tMaker_obj%gs_equil%isoflux_ntargets+tMaker_obj%gs_equil%flux_ntargets &
-  +tMaker_obj%gs_equil%saddle_ntargets>0).AND.(tMaker_obj%device%ncoils==0))THEN
-  CALL copy_string('JFNK solve with isoflux, flux or saddle targets requires coils',error_str)
+IF(tMaker_obj%device%dipole_mode.OR.tMaker_obj%device%mirror_mode.OR.ASSOCIATED(tMaker_obj%gs_equil%P_ani))THEN
+  CALL copy_string('JFNK solve does not support dipole or mirror mode or anisotropic pressure',error_str)
+  RETURN
+END IF
+!---Target combinations
+soft=ALL(tMaker_obj%device%target_weights(1:2)>0.d0)
+IF(soft.AND.(tMaker_obj%device%target_weights(3)<=0.d0).AND. &
+  ((tMaker_obj%gs_equil%R0_target>0.d0).OR.(tMaker_obj%gs_equil%Z0_target>-1.d98)))THEN
+  CALL copy_string('JFNK solve with soft targets requires a positive O-point weight with R0 or Z0 targets',error_str)
+  RETURN
+END IF
+dflux_active=(tMaker_obj%gs_equil%dflux_target>-1.d98).AND.(tMaker_obj%gs_equil%pax_target<=0.d0) &
+  .AND.(tMaker_obj%gs_equil%Ip_ratio_target<-1.d98)
+IF(dflux_active.AND.(soft.OR.(tMaker_obj%gs_equil%Ip_target<=0.d0)))THEN
+  CALL copy_string('JFNK solve requires an Ip target and hard targets with a Dflux target',error_str)
+  RETURN
+END IF
+nshape=tMaker_obj%gs_equil%isoflux_ntargets+tMaker_obj%gs_equil%flux_ntargets+tMaker_obj%gs_equil%saddle_ntargets
+IF(soft.AND.(nshape==0).AND.(tMaker_obj%gs_equil%R0_target<=0.d0).AND.(tMaker_obj%gs_equil%Z0_target<-1.d98))THEN
+  CALL copy_string('JFNK solve with soft targets requires isoflux, flux, saddle, R0 or Z0 targets',error_str)
+  RETURN
+END IF
+IF((nshape>0.OR.(soft.AND.((tMaker_obj%gs_equil%R0_target>0.d0).OR.(tMaker_obj%gs_equil%Z0_target>-1.d98)))) &
+  .AND.(tMaker_obj%device%ncoils==0))THEN
+  CALL copy_string('JFNK solve with isoflux, flux or saddle targets (or soft R0/Z0 targets) requires coils',error_str)
   RETURN
 END IF
 !---The plasma preconditioner (build_jop) does not include the coil block of the augmented system
@@ -1187,8 +1211,6 @@ IF(pre_plasma.AND.(tMaker_obj%device%ncoils>0))THEN
   CALL copy_string('JFNK solve does not support "pre_plasma" with coils',error_str)
   RETURN
 END IF
-!---The axis pressure target rescales the pressure terms, which needs a nonzero pressure scale
-IF((tMaker_obj%gs_equil%pax_target>0.d0).AND.(ABS(tMaker_obj%gs_equil%p_scale)<1.d-14))tMaker_obj%gs_equil%p_scale=1.d0
 !---Static solve: no current in conducting regions and Vcoils act as coils with set currents
 ALLOCATE(eta_save(tMaker_obj%device%ncond_regs),rcoil_save(tMaker_obj%device%ncoils+1))
 DO i=1,tMaker_obj%device%ncond_regs
@@ -1201,6 +1223,7 @@ CALL gs_static%setup(tMaker_obj%gs_equil,1.d0,lin_tol,nl_tol,LOGICAL(pre_plasma)
 !---Backtracking line search (full Newton steps from a poor initial guess can lose the plasma)
 gs_static%nksolver%backtrack=.TRUE.
 !---Initial coil currents (setup moves the VSC current to the coils); held fixed without shape targets
+vcont_init=tMaker_obj%gs_equil%vcontrol_val
 ALLOCATE(coil_currents(tMaker_obj%device%ncoils),coil_voltages(tMaker_obj%device%ncoils))
 coil_currents=tMaker_obj%gs_equil%coil_currs
 coil_voltages=0.d0
@@ -1209,7 +1232,17 @@ dt=1.d0
 CALL gs_static%step(coil_currents,coil_voltages,time,dt,nl_its,lin_its,nretry)
 !---The residual drops the Ip target without plasma, so a solution that has lost the plasma can converge
 ip_err=0.d0
-IF(tMaker_obj%gs_equil%Ip_target>0.d0)ip_err=ABS(gs_static%mfop%ip*mu0/tMaker_obj%gs_equil%Ip_target-1.d0)
+IF((tMaker_obj%gs_equil%Ip_target>0.d0).AND.(.NOT.soft))ip_err=ABS(gs_static%mfop%ip*mu0/tMaker_obj%gs_equil%Ip_target-1.d0)
+!---Separate the VSC current from the coil currents again (as in gs_solve)
+IF(tMaker_obj%device%ncoils>0)THEN
+  IF(gs_static%mfop%fit_coils)THEN
+    tMaker_obj%gs_equil%vcontrol_val=gs_static%mfop%vcont_set
+  ELSE
+    tMaker_obj%gs_equil%vcontrol_val=vcont_init+gs_static%mfop%vcont_set
+  END IF
+  tMaker_obj%gs_equil%coil_currs=tMaker_obj%gs_equil%coil_currs &
+    - tMaker_obj%device%coil_vcont*tMaker_obj%gs_equil%vcontrol_val
+END IF
 CALL gs_static%delete()
 DEALLOCATE(coil_currents,coil_voltages)
 DO i=1,tMaker_obj%device%ncond_regs

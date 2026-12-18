@@ -32,7 +32,8 @@ USE oft_arpack, ONLY: oft_iram_eigsolver
 USE fem_utils, ONLY: bfem_map_flag
 USE oft_lag_basis, ONLY: oft_blag_geval, oft_blag_eval, oft_blag_npos, &
   oft_scalar_bfem
-USE oft_blag_operators, ONLY: oft_lag_brinterp
+USE oft_blag_operators, ONLY: oft_lag_brinterp, oft_lag_bginterp
+USE oft_lu, ONLY: lapack_matinv
 USE axi_green, ONLY: green
 USE oft_gs, ONLY: gs_epsilon, flux_func, gs_factory, gs_equil, gs_update_bounds, &
     gs_test_bounds, gs_mat_create, compute_bcmat, set_bcmat, build_dels, &
@@ -52,8 +53,20 @@ type, extends(oft_noop_matrix) :: oft_tmaker_td_mfop
     real(r8) :: estored = 0.d0 !< Stored energy at present step
     real(r8) :: ip_target = -1.d0 !< Target plasma current
     real(r8) :: ip_ratio_target = -1.d0 !< Ip ratio target
-    real(r8) :: pax_target = -1.d0 !< On-axis pressure target (static solves only, see @ref setup_gs_td)
-    logical :: fit_coils = .FALSE. !< Set coil currents from the shape targets (static solves only, see @ref setup_gs_td)
+    logical :: static = .FALSE. !< Static solve with the targets of @ref oft_gs::gs_solve "gs_solve" (see @ref static_setup_mfop)
+    logical :: fit_coils = .FALSE. !< Set coil currents from the shape target fit (static solves only)
+    logical :: soft = .FALSE. !< Global targets are soft constraints in the target fit (static solves only)
+    integer(i4) :: p_con = 0 !< Pressure scale constraint (static solves only): 0 fixed, 1 R0, 2 Dflux, 3 Stored energy, 4 Axis pressure, 5 Ip ratio
+    integer(i4) :: soft_saddle = 0 !< Index of saddle target added for soft R0/Z0 targets (static solves only)
+    real(r8) :: R0_target = -1.d0 !< Magnetic axis radial target in use (static solves only)
+    real(r8) :: Z0_target = -1.d99 !< Magnetic axis vertical target in use (static solves only)
+    real(r8) :: f_fixed = 0.d0 !< \f$ F*F' \f$ scale without a current target (static solves only)
+    real(r8) :: p_fixed = 0.d0 !< \f$ P' \f$ scale without a pressure target (static solves only)
+    real(r8) :: vcont_set = 0.d0 !< VSC current set by the targets (static solves only; added to the initial VSC current without shape targets)
+    real(r8), pointer, dimension(:) :: coil_target => NULL() !< Coil currents set by the targets (static solves only)
+    real(r8), pointer, dimension(:,:) :: saddle_save => NULL() !< Saddle targets before adding the soft R0/Z0 target
+    CLASS(oft_vector), POINTER :: psi_bc => NULL() !< Flux from fixed boundary values (static, fixed-boundary R0/Z0 targets)
+    CLASS(oft_vector), POINTER :: psi_vcont => NULL() !< Flux of unit VSC current (static solves only)
     real(8), pointer, dimension(:) :: eta_reg => NULL() !< Resistivity by region
     CLASS(flux_func), POINTER :: F => NULL() !< Flux function for \f$ F*F' \f$ term
     CLASS(flux_func), POINTER :: P => NULL() !< Flux function for \f$ P' \f$ term
@@ -137,10 +150,8 @@ REAL(8), INTENT(in) :: dt !< Needs Docs
 REAL(8), INTENT(in) :: lin_tol !< Needs Docs
 REAL(8), INTENT(in) :: nl_tol !< Needs Docs
 LOGICAL, INTENT(in) :: pre_plasma !< Needs Docs
-!> Add the static targets to the residual (default: .FALSE.): the on-axis pressure target (`pax_target`, unless
-!! an Ip ratio target is set) and, when isoflux, flux or saddle targets are set, the coil currents from the
-!! least-squares target fit (@ref oft_gs::gs_fit_isoflux "gs_fit_isoflux") in place of the fixed coil currents.
-!! Only for a static solve (single step without conductors or Vcoils).
+!> Solve the static equilibrium with the targets of @ref oft_gs::gs_solve "gs_solve" (default: .FALSE., see
+!! @ref static_setup_mfop). Only for a static solve (single step without conductors or Vcoils).
 LOGICAL, OPTIONAL, INTENT(in) :: static_targets
 INTEGER(4) :: i,j,k,ierr,io_unit,npts,iostat
 LOGICAL :: file_exists
@@ -159,12 +170,7 @@ ALLOCATE(self%mfop)
 self%mfop%dt=dt
 CALL self%mfop%setup(eq_in)
 IF(PRESENT(static_targets))THEN
-    IF(static_targets)THEN
-        IF(eq_in%Ip_ratio_target<-1.d98)self%mfop%pax_target=eq_in%pax_target
-        self%mfop%fit_coils=(eq_in%isoflux_ntargets+eq_in%flux_ntargets+eq_in%saddle_ntargets>0)
-        IF(self%mfop%fit_coils.AND.(eq_in%device%ncoils==0))CALL oft_abort( &
-          'Shape targets require coils','setup_gs_td',__FILE__)
-    END IF
+    IF(static_targets)CALL static_setup_mfop(self%mfop)
 END IF
 !------------------------------------------------------------------------------
 ! Create Solver fields
@@ -355,8 +361,8 @@ DO j=1,4
         ! Set Icoil BCs and add voltage to RHS
         CALL self%rhs%get_local(currs_tmp,2)
         DO i=1,self%mfop%gs_device%ncoils
-            IF(self%mfop%fit_coils)THEN
-                currs_tmp(i)=0.d0 ! Residual is the difference from the target fit (see coil_fit_residual)
+            IF(self%mfop%static)THEN
+                currs_tmp(i)=0.d0 ! Residual is the difference from the target currents (see static_param_solve)
             ELSE IF(self%mfop%gs_device%Rcoils(i)<=0.d0)THEN
                 currs_tmp(i)=coil_currents(i)
             ELSE
@@ -676,8 +682,7 @@ self%ip=-1.d0
 self%estored=-1.d0
 self%ip_target=-1.d0
 self%ip_ratio_target=-1.d0
-self%pax_target=-1.d0
-self%fit_coils=.FALSE.
+IF(self%static)CALL static_delete_mfop(self)
 !
 IF(ASSOCIATED(self%eta_reg))DEALLOCATE(self%eta_reg)
 ! TODO: Deallocate in the future, need to check if same as GS_EQ
@@ -700,9 +705,10 @@ class(oft_vector), intent(inout) :: b !< Result of metric function
 integer(i4) :: i,m,jr,jc,cell
 integer(i4), allocatable :: j(:)
 real(r8) :: vol,det,goptmp(3,3),elapsed_time,pt(3),alam_new,psi_tmp,diag(3),f(3),vcont_val
-real(r8) :: dpsi_tmp(2),p_source,f_source,psi_lim,psi_max,eta_source,max_tmp,lim_tmp
-real(r8), allocatable :: rop(:),gop(:,:),lop(:,:),vals_loc(:,:)
-real(r8), pointer, dimension(:) :: pol_vals,rhs_vals,alam_vals
+real(r8) :: dpsi_tmp(2),p_source,f_source,psi_lim,psi_max,eta_source,max_tmp,lim_tmp,ps,fs
+real(r8), allocatable :: rop(:),gop(:,:),lop(:,:),vals_loc(:,:),dfl_vals(:,:,:)
+integer(i4), allocatable :: dfl_n(:)
+real(r8), pointer, dimension(:) :: pol_vals,rhs_vals,alam_vals,coil_vals
 class(oft_vector), pointer :: ptmp
 type(oft_lag_brinterp) :: psi_interp
 logical :: curved,in_bounds
@@ -749,6 +755,18 @@ alam_vals=0.d0
 diag=0.d0
 !---Rule for the plasma integrals at the LCFS, as in the static source (gs_source)
 CALL gs_plasma_rule_setup(self%gs_equil,rule,ncut_max,clipped)
+!---Static solves: unit source terms, scale factors are set by the targets (static_param_solve)
+IF(self%static)THEN
+    ps=1.d0
+    fs=1.d0
+    IF(self%p_con==2)THEN ! Integrand values for the diamagnetic flux target
+        ALLOCATE(dfl_vals(2,MAX(ncut_max,lag_rep%quad%np),mesh%nc),dfl_n(mesh%nc))
+        dfl_n=0
+    END IF
+ELSE
+    ps=self%p_scale
+    fs=self%f_scale
+END IF
 !$omp parallel private(j,vals_loc,rop,gop,det,curved,goptmp,m,vol,jr,jc,pt, &
 !$omp psi_tmp,dpsi_tmp,p_source,f_source,eta_source,in_bounds,cut_pts,cut_wts,qpts,qwts,nq) &
 !$omp reduction(+:diag)
@@ -777,9 +795,13 @@ do i=1,mesh%nc
         IF(clipped)psi_tmp=MAX(psi_tmp,self%gs_equil%plasma_bounds(1)) ! Linearized boundary (see gs_source)
         IF(psi_tmp<self%gs_equil%plasma_bounds(1))CYCLE
         !---Compute local matrix contributions
-        p_source=self%p_scale*pt(1)*self%P%Fp(psi_tmp)
-        f_source=self%f_scale*0.5d0*self%F%fp(psi_tmp)/(pt(1)+gs_epsilon)
-        diag=diag+[f_source,p_source,self%p_scale*self%P%F(psi_tmp)*pt(1)]*det
+        p_source=ps*pt(1)*self%P%Fp(psi_tmp)
+        f_source=fs*0.5d0*self%F%fp(psi_tmp)/(pt(1)+gs_epsilon)
+        diag=diag+[f_source,p_source,ps*self%P%F(psi_tmp)*pt(1)]*det
+        IF(ALLOCATED(dfl_n))THEN
+            dfl_n(i)=dfl_n(i)+1
+            dfl_vals(:,dfl_n(i),i)=[self%F%f(psi_tmp),det/(pt(1)+gs_epsilon)]
+        END IF
         do jr=1,lag_rep%nce
             vals_loc(jr,1) = vals_loc(jr,1) - rop(jr)*self%dt*p_source*det
             vals_loc(jr,2) = vals_loc(jr,2) - rop(jr)*self%dt*f_source*det
@@ -800,18 +822,18 @@ DO i=1,lag_rep%nbe
     rhs_vals(lag_rep%lbe(i))=0.d0
     alam_vals(lag_rep%lbe(i))=0.d0
 END DO
-!---On-axis pressure target (static solves only): rescale pressure terms
-IF(self%pax_target>0.d0)THEN
-    p_source=self%p_scale*self%P%f(self%gs_equil%plasma_bounds(2))
-    IF(ABS(p_source)>1.d-14)THEN
-        p_source=self%pax_target/p_source
-        rhs_vals=rhs_vals*p_source
-        self%p_scale=p_source*self%p_scale
-        diag(2)=diag(2)*p_source
-        diag(3)=diag(3)*p_source
+IF(self%static)THEN
+    !---Static solves: scale factors and coil currents from the targets
+    IF(ALLOCATED(dfl_n))THEN
+        CALL static_param_solve(self,a,rhs_vals,alam_vals,diag,dfl_vals,dfl_n)
+        DEALLOCATE(dfl_vals,dfl_n)
+    ELSE
+        CALL static_param_solve(self,a,rhs_vals,alam_vals,diag)
     END IF
-END IF
-IF(self%ip_target>0.d0.AND.ABS(diag(1))>1.d-8)THEN
+    rhs_vals=rhs_vals*self%p_scale+alam_vals*self%f_scale
+    diag(1)=diag(1)*self%f_scale
+    diag(2:3)=diag(2:3)*self%p_scale
+ELSE IF(self%ip_target>0.d0.AND.ABS(diag(1))>1.d-8)THEN
     IF(self%ip_ratio_target>-1.d98)THEN
         f_source = self%ip_target/diag(1)/(1.d0+1.d0/self%ip_ratio_target)
         p_source = self%ip_target/diag(2)/(self%ip_ratio_target+1.d0)
@@ -835,7 +857,14 @@ CALL self%vac_op%apply(a,ptmp)
 CALL b%add(1.d0,1.d0,ptmp)
 CALL ptmp%delete
 DEALLOCATE(ptmp)
-IF(self%fit_coils)CALL coil_fit_residual(self,a,b)
+!---Static solves: coil rows hold the difference from the coil currents set by the targets
+IF(self%static.AND.(self%gs_device%ncoils>0))THEN
+    NULLIFY(coil_vals)
+    CALL b%get_local(coil_vals,2)
+    coil_vals(1:self%gs_device%ncoils)=coil_vals(1:self%gs_device%ncoils)-self%coil_target
+    CALL b%restore_local(coil_vals,2)
+    DEALLOCATE(coil_vals)
+END IF
 self%ip=(diag(1)+diag(2))/mu0
 self%estored=diag(2)/mu0*3.d0/2.d0
 ! eta_source=b%dot(b)
@@ -851,45 +880,338 @@ DEALLOCATE(pol_vals,rhs_vals,alam_vals)
 DEBUG_STACK_POP
 end subroutine apply_mfop
 !------------------------------------------------------------------------------
-!> Replace the coil rows of the residual with the difference from the coil currents
-!! given by the least-squares target fit
+!> Set up a static solve with the targets of @ref oft_gs::gs_solve "gs_solve"
 !!
-!! The fit (@ref oft_gs::gs_fit_isoflux "gs_fit_isoflux") uses the flux from all sources except the coils,
-!! which is the first block of `a`, as in each iteration of @ref oft_gs::gs_solve "gs_solve". The coil rows of `b`
-!! must hold the coil currents (the identity rows of the vacuum operator) on entry. On exit they hold
-!! \f$ I_i - (I^{fit}_i + V_i I^{fit}_{VSC}) \f$, where \f$ V_i \f$ is the VSC weight of each coil. The VSC row is
-!! unchanged, as the VSC current is moved to the coils before the solve.
+!! The residual then solves for the same fixed point as the Picard iteration of @ref oft_gs::gs_solve "gs_solve".
+!! At each evaluation the \f$ F*F' \f$ and \f$ P' \f$ scale factors, the VSC current and the coil currents are
+!! set from the present flux with the same constraint equations that each Picard iteration uses
+!! (see @ref static_param_solve), and the coil rows of the residual hold the difference between the coil currents
+!! and those values. Conflicting global targets are resolved, with warnings, in the same order as
+!! @ref oft_gs::gs_solve "gs_solve". The ramp of the R0 target over the first iterations of the Picard
+!! iteration is not used.
 !------------------------------------------------------------------------------
-subroutine coil_fit_residual(self,a,b)
+subroutine static_setup_mfop(self)
 class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
-class(oft_vector), intent(inout) :: a !< Source field (non-coil flux and coil currents)
-class(oft_vector), intent(inout) :: b !< Residual (coil rows updated)
-INTEGER(i4) :: i,ierr
+LOGICAL :: r0,z0,estore,dflux,pax,ratio,pm_save
+INTEGER(i4) :: i
+REAL(r8), POINTER, DIMENSION(:) :: vals_tmp
+REAL(r8), POINTER, DIMENSION(:,:) :: saddle_tmp
+CLASS(oft_vector), POINTER :: rhs_bc
+TYPE(gs_equil), POINTER :: equil
+TYPE(gs_factory), POINTER :: device
+DEBUG_STACK_PUSH
+equil=>self%gs_equil
+device=>self%gs_device
+self%static=.TRUE.
+self%f_fixed=equil%ffp_scale
+self%p_fixed=equil%p_scale
+self%soft=ALL(device%target_weights(1:2)>0.d0)
+!---Resolve conflicting targets (as in gs_solve)
+r0=(equil%R0_target>0.d0)
+z0=(equil%Z0_target>-1.d98)
+estore=(equil%estore_target>0.d0)
+dflux=(equil%dflux_target>-1.d98)
+pax=(equil%pax_target>0.d0)
+ratio=(equil%Ip_ratio_target>-1.d98)
+IF(r0.AND.(estore.OR.dflux.OR.pax.OR.ratio))THEN
+    CALL oft_warn("Conflicting pressure targets specified, ignoring R0_target")
+    r0=.FALSE.
+END IF
+IF(estore.AND.(dflux.OR.pax.OR.ratio))THEN
+    CALL oft_warn("Conflicting pressure targets specified, ignoring estore_target")
+    estore=.FALSE.
+END IF
+IF(dflux.AND.(pax.OR.ratio))THEN
+    CALL oft_warn("Conflicting pressure targets specified, ignoring dflux_target")
+    dflux=.FALSE.
+END IF
+IF(pax.AND.ratio)THEN
+    CALL oft_warn("Conflicting pressure targets specified, ignoring pax_target")
+    pax=.FALSE.
+END IF
+IF(z0.AND.(.NOT.self%soft).AND.(equil%isoflux_ntargets>0.OR.equil%flux_ntargets>0))THEN
+    CALL oft_warn("Z0_target and isoflux_targets specified, ignoring Z0_target")
+    z0=.FALSE.
+END IF
+self%p_con=0
+IF(r0)self%p_con=1
+IF(dflux)self%p_con=2
+IF(estore)self%p_con=3
+IF(pax)self%p_con=4
+IF(ratio)self%p_con=5
+self%R0_target=-1.d0
+IF(r0)self%R0_target=equil%R0_target
+self%Z0_target=-1.d99
+IF(z0)self%Z0_target=equil%Z0_target
+!---Soft R0/Z0 targets are a saddle target in the coil fit (as in gs_solve)
+self%soft_saddle=0
+IF(self%soft.AND.(r0.OR.z0))THEN
+    NULLIFY(saddle_tmp)
+    IF(equil%saddle_ntargets>0)saddle_tmp=>equil%saddle_targets
+    self%saddle_save=>saddle_tmp
+    equil%saddle_ntargets=equil%saddle_ntargets+1
+    ALLOCATE(equil%saddle_targets(3,equil%saddle_ntargets))
+    IF(equil%saddle_ntargets>1)equil%saddle_targets(:,1:equil%saddle_ntargets-1)=saddle_tmp
+    equil%saddle_targets(:,equil%saddle_ntargets)=[equil%o_point(1),equil%o_point(2),device%target_weights(3)]
+    self%soft_saddle=equil%saddle_ntargets
+END IF
+self%fit_coils=(equil%isoflux_ntargets+equil%flux_ntargets+equil%saddle_ntargets>0)
+!---Coil currents set by the targets, and flux of unit VSC current
+IF(device%ncoils>0)THEN
+    ALLOCATE(self%coil_target(device%ncoils))
+    self%coil_target=equil%coil_currs
+    CALL device%fe_rep%vec_create(self%psi_vcont)
+    DO i=1,device%ncoils
+        CALL self%psi_vcont%add(1.d0,device%coil_vcont(i),device%psi_coil(i)%f)
+    END DO
+END IF
+!---Flux solves (plasma flux of unit scale factors) use the G-S solve's LU solver
+IF(r0.OR.z0.OR.self%soft)THEN
+    IF(.NOT.ASSOCIATED(device%lu_solver%A))THEN
+        device%lu_solver%A=>device%dels
+        ALLOCATE(device%lu_solver%sec_rhs(equil%psi%n,2))
+    END IF
+    !---Flux from fixed boundary values (as in gs_solve)
+    IF(.NOT.device%free)THEN
+        NULLIFY(rhs_bc)
+        CALL equil%psi%new(rhs_bc)
+        CALL equil%psi%new(self%psi_bc)
+        CALL rhs_bc%add(0.d0,1.d0,equil%psi)
+        CALL self%psi_bc%add(0.d0,1.d0,rhs_bc)
+        CALL device%zerob_bc%apply(self%psi_bc)
+        CALL rhs_bc%add(1.d0,-1.d0,self%psi_bc)
+        CALL self%psi_bc%set(0.d0)
+        pm_save=oft_env%pm; oft_env%pm=.FALSE.
+        CALL device%lu_solver%apply(self%psi_bc,rhs_bc)
+        oft_env%pm=pm_save
+        CALL rhs_bc%delete()
+        DEALLOCATE(rhs_bc)
+    END IF
+END IF
+DEBUG_STACK_POP
+end subroutine static_setup_mfop
+!------------------------------------------------------------------------------
+!> Delete storage of a static solve and remove the saddle target added for soft R0/Z0 targets
+!------------------------------------------------------------------------------
+subroutine static_delete_mfop(self)
+class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
+DEBUG_STACK_PUSH
+IF(self%soft_saddle>0)THEN
+    DEALLOCATE(self%gs_equil%saddle_targets)
+    self%gs_equil%saddle_ntargets=self%gs_equil%saddle_ntargets-1
+    IF(self%gs_equil%saddle_ntargets>0)self%gs_equil%saddle_targets=>self%saddle_save
+    NULLIFY(self%saddle_save)
+    self%soft_saddle=0
+END IF
+IF(ASSOCIATED(self%coil_target))DEALLOCATE(self%coil_target)
+IF(ASSOCIATED(self%psi_vcont))THEN
+    CALL self%psi_vcont%delete()
+    DEALLOCATE(self%psi_vcont)
+END IF
+IF(ASSOCIATED(self%psi_bc))THEN
+    CALL self%psi_bc%delete()
+    DEALLOCATE(self%psi_bc)
+END IF
+self%static=.FALSE.
+self%fit_coils=.FALSE.
+self%soft=.FALSE.
+self%p_con=0
+DEBUG_STACK_POP
+end subroutine static_delete_mfop
+!------------------------------------------------------------------------------
+!> Set the scale factors and coil currents of a static solve from the present flux
+!!
+!! Builds the same constraint equations as each iteration of @ref oft_gs::gs_solve "gs_solve" for the
+!! \f$ F*F' \f$ scale (Ip target, or fixed), the \f$ P' \f$ scale (R0, diamagnetic flux, stored energy, axis
+!! pressure or Ip ratio target, or fixed) and the VSC current (Z0 target, or zero), and solves them for the
+!! integrals of the present (unit scale) source. R0 and Z0 targets, and soft targets, use the plasma flux of each
+!! unit source (one LU solve each). The diamagnetic flux, which is nonlinear in the \f$ F*F' \f$ scale, is solved
+!! for that scale by Newton's method. The coil currents are those of the least-squares target fit
+!! (@ref oft_gs::gs_fit_isoflux "gs_fit_isoflux") for the non-coil flux, with the plasma flux of the unit sources
+!! as free parameters for soft targets, or the present coil currents plus the VSC current without shape targets.
+!! At a solution the results match the Picard fixed point.
+!------------------------------------------------------------------------------
+subroutine static_param_solve(self,a,p_vals,f_vals,diag,dfl_vals,dfl_n)
+class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
+class(oft_vector), intent(inout) :: a !< Present solution (non-coil flux and coil currents)
+real(r8), intent(in) :: p_vals(:) !< Unit \f$ P' \f$ source term (residual form, scaled by -dt)
+real(r8), intent(in) :: f_vals(:) !< Unit \f$ F*F' \f$ source term (residual form, scaled by -dt)
+real(r8), intent(in) :: diag(3) !< Unit source integrals (\f$ F*F' \f$ current, \f$ P' \f$ current, \f$ \int P R dA \f$)
+real(r8), optional, intent(in) :: dfl_vals(:,:,:) !< \f$ F*F' \f$ function and weight of each source point (Dflux target)
+integer(i4), optional, intent(in) :: dfl_n(:) !< Number of source points in each cell (Dflux target)
+INTEGER(i4) :: i,ierr,ne,ncoils
+REAL(r8) :: itor_f,itor_p,param_mat(3,3),param_rhs(3),mat_save(2,2),pt(2),gf(3),gp(3),gvc(3),gvac(3),f_dflux
+REAL(r8), POINTER, DIMENSION(:) :: vals
+LOGICAL :: need_flux,pm_save
+CLASS(oft_vector), POINTER :: psi_f,psi_p,psi_tmp
+TYPE(oft_vector_ptr) :: param_psi(2)
+TYPE(gs_equil), POINTER :: equil
+TYPE(gs_factory), POINTER :: device
+DEBUG_STACK_PUSH
+equil=>self%gs_equil
+device=>self%gs_device
+ne=device%fe_rep%ne
+ncoils=device%ncoils
+itor_f=diag(1)*equil%psiscale
+itor_p=diag(2)*equil%psiscale
+NULLIFY(vals,psi_f,psi_p,psi_tmp)
+!---Target location for R0/Z0 targets
+pt=equil%o_point
+IF(self%R0_target>0.d0)pt(1)=self%R0_target
+IF(self%Z0_target>-1.d98)pt(2)=self%Z0_target
+!---Plasma flux of the unit source terms
+need_flux=self%soft.OR.(self%R0_target>0.d0).OR.(self%Z0_target>-1.d98)
+IF(need_flux)THEN
+    CALL equil%psi%new(psi_f)
+    CALL equil%psi%new(psi_p)
+    CALL equil%psi%new(psi_tmp)
+    pm_save=oft_env%pm; oft_env%pm=.FALSE.
+    CALL psi_tmp%restore_local(-f_vals(1:ne)/self%dt)
+    CALL device%zerob_bc%apply(psi_tmp)
+    CALL device%lu_solver%apply(psi_f,psi_tmp)
+    CALL psi_tmp%restore_local(-p_vals(1:ne)/self%dt)
+    CALL device%zerob_bc%apply(psi_tmp)
+    CALL device%lu_solver%apply(psi_p,psi_tmp)
+    oft_env%pm=pm_save
+END IF
+!---Coil currents from the shape target fit of the non-coil flux (hard global targets)
+IF(self%fit_coils.AND.(.NOT.self%soft))CALL static_coil_fit(self,a)
+!---F*F' scale
+param_mat=0.d0
+param_rhs=0.d0
+IF(equil%Ip_target>0.d0)THEN
+    param_mat(1,:)=[itor_f,itor_p,0.d0]
+    param_rhs(1)=equil%Ip_target
+ELSE
+    param_mat(1,1)=1.d0
+    param_rhs(1)=self%f_fixed
+END IF
+!---Vacuum flux gradients for R0/Z0 targets (without the VSC current, as in gs_solve)
+IF((.NOT.self%soft).AND.((self%R0_target>0.d0).OR.(self%Z0_target>-1.d98)))THEN
+    CALL psi_tmp%set(0.d0)
+    IF(ASSOCIATED(self%psi_bc))CALL psi_tmp%add(0.d0,1.d0,self%psi_bc)
+    DO i=1,ncoils
+        IF(self%fit_coils)THEN ! Fitted coil currents
+            CALL psi_tmp%add(1.d0,self%coil_target(i)-device%coil_vcont(i)*self%vcont_set,device%psi_coil(i)%f)
+        ELSE ! Present coil currents
+            CALL psi_tmp%add(1.d0,equil%coil_currs(i),device%psi_coil(i)%f)
+        END IF
+    END DO
+    gvac=static_grad(self,psi_tmp,pt)
+    gf=static_grad(self,psi_f,pt)
+    gp=static_grad(self,psi_p,pt)
+    gvc=0.d0
+    IF(ncoils>0)gvc=static_grad(self,self%psi_vcont,pt)
+END IF
+!---P' scale
+SELECT CASE(self%p_con)
+CASE(1) ! R0 target (soft: saddle target in the coil fit)
+    IF(.NOT.self%soft)THEN
+        param_mat(2,:)=[gf(1),gp(1),gvc(1)]
+        param_rhs(2)=-gvac(1)
+    END IF
+CASE(2) ! Diamagnetic flux target, nonlinear in the F*F' scale
+    f_dflux=dflux_scale(self,dfl_vals,dfl_n)
+    param_mat(2,1)=1.d0
+    param_rhs(2)=f_dflux
+CASE(3) ! Stored energy target
+    param_mat(2,2)=2.d0*pi*equil%psiscale*diag(3)*3.d0/2.d0
+    param_rhs(2)=equil%estore_target
+CASE(4) ! Axis pressure target
+    param_mat(2,2)=self%P%f(equil%plasma_bounds(2))
+    param_rhs(2)=equil%pax_target
+CASE(5) ! Ip ratio target
+    param_mat(2,:)=[itor_f,-itor_p*equil%Ip_ratio_target,0.d0]
+    param_rhs(2)=0.d0
+CASE DEFAULT
+    param_mat(2,2)=1.d0
+    param_rhs(2)=self%p_fixed
+END SELECT
+!---VSC current
+IF((self%Z0_target>-1.d98).AND.(.NOT.self%soft))THEN
+    param_mat(3,:)=[gf(2),gp(2),gvc(2)]
+    param_rhs(3)=-gvac(2)
+ELSE
+    param_mat(3,3)=1.d0
+    param_rhs(3)=0.d0
+END IF
+IF(self%soft)THEN
+    !---Soft targets: scale factors are free parameters of the coil fit
+    IF(self%soft_saddle>0)equil%saddle_targets(1:2,self%soft_saddle)=pt
+    mat_save=param_mat(1:2,1:2)
+    param_psi(1)%f=>psi_f
+    param_psi(2)%f=>psi_p
+    CALL static_coil_fit(self,a,mat_save,param_rhs(1:2),param_psi)
+    self%f_scale=param_rhs(1)
+    self%p_scale=param_rhs(2)
+ELSE
+    pm_save=oft_env%pm; oft_env%pm=.FALSE.
+    CALL lapack_matinv(3,param_mat,ierr)
+    oft_env%pm=pm_save
+    IF(ierr/=0)THEN
+        CALL oft_warn('Singular target equations in residual evaluation, scale factors not updated')
+    ELSE
+        param_rhs=MATMUL(param_mat,param_rhs)
+        self%f_scale=param_rhs(1)
+        self%p_scale=param_rhs(2)
+        !---Fixed coils: present currents plus VSC current
+        IF((.NOT.self%fit_coils).AND.(ncoils>0))THEN
+            self%coil_target=equil%coil_currs+device%coil_vcont(1:ncoils)*param_rhs(3)
+            self%vcont_set=param_rhs(3)
+        END IF
+    END IF
+END IF
+IF(need_flux)THEN
+    CALL psi_f%delete()
+    CALL psi_p%delete()
+    CALL psi_tmp%delete()
+    DEALLOCATE(psi_f,psi_p,psi_tmp)
+END IF
+DEBUG_STACK_POP
+end subroutine static_param_solve
+!------------------------------------------------------------------------------
+!> Coil currents of a static solve from the least-squares target fit (@ref oft_gs::gs_fit_isoflux "gs_fit_isoflux")
+!!
+!! For hard global targets the fit uses the non-coil flux, which is the first block of `a`. For soft targets it
+!! uses the flux from fixed boundary values, with the plasma flux of the unit source terms as free parameters
+!! (as in @ref oft_gs::gs_solve "gs_solve"). The equilibrium's coil currents, VSC current and flux are restored.
+!------------------------------------------------------------------------------
+subroutine static_coil_fit(self,a,plasma_terms,plasma_targets,plasma_psi)
+class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
+class(oft_vector), intent(inout) :: a !< Present solution (non-coil flux and coil currents)
+real(r8), optional, intent(in) :: plasma_terms(:,:) !< Plasma target terms for soft targets
+real(r8), optional, intent(inout) :: plasma_targets(:) !< Plasma target values for soft targets (scale factors on output)
+type(oft_vector_ptr), optional, intent(inout) :: plasma_psi(:) !< Plasma flux of the unit source terms for soft targets
+INTEGER(i4) :: ierr,ncoils
 REAL(r8) :: vcont_save
 REAL(r8), POINTER, DIMENSION(:) :: vals
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: coil_save
 CLASS(oft_vector), POINTER :: psi_full
 DEBUG_STACK_PUSH
+ncoils=self%gs_device%ncoils
 NULLIFY(vals,psi_full)
 !---Save full flux (set in apply_mfop), used for the gradient weights of the isoflux targets
 CALL self%gs_equil%psi%new(psi_full)
 CALL psi_full%add(0.d0,1.d0,self%gs_equil%psi)
-ALLOCATE(coil_save(self%gs_device%ncoils))
+ALLOCATE(coil_save(ncoils))
 coil_save=self%gs_equil%coil_currs
 vcont_save=self%gs_equil%vcontrol_val
-!---Fit coil currents to the flux from non-coil sources
-CALL a%get_local(vals,1)
-CALL self%gs_equil%psi%restore_local(vals)
-DEALLOCATE(vals)
-CALL self%gs_equil%fit_isoflux(psi_full,ierr)
-IF(ierr/=0)CALL oft_warn('Coil target fit failed in residual evaluation')
-!---Coil rows of residual
-CALL b%get_local(vals,2)
-DO i=1,self%gs_device%ncoils
-    vals(i)=vals(i)-(self%gs_equil%coil_currs(i)+self%gs_device%coil_vcont(i)*self%gs_equil%vcontrol_val)
-END DO
-CALL b%restore_local(vals,2)
-DEALLOCATE(vals)
+IF(PRESENT(plasma_terms))THEN
+    CALL self%gs_equil%psi%set(0.d0)
+    IF(ASSOCIATED(self%psi_bc))CALL self%gs_equil%psi%add(0.d0,1.d0,self%psi_bc)
+    CALL self%gs_equil%fit_isoflux(psi_full,ierr,plasma_terms,plasma_targets,plasma_psi)
+ELSE
+    CALL a%get_local(vals,1)
+    CALL self%gs_equil%psi%restore_local(vals)
+    DEALLOCATE(vals)
+    CALL self%gs_equil%fit_isoflux(psi_full,ierr)
+END IF
+IF(ierr/=0)THEN
+    CALL oft_warn('Coil target fit failed in residual evaluation')
+ELSE
+    self%coil_target=self%gs_equil%coil_currs+self%gs_device%coil_vcont(1:ncoils)*self%gs_equil%vcontrol_val
+    self%vcont_set=self%gs_equil%vcontrol_val
+END IF
 !---Restore equilibrium state
 self%gs_equil%coil_currs=coil_save
 self%gs_equil%vcontrol_val=vcont_save
@@ -897,7 +1219,60 @@ CALL self%gs_equil%psi%add(0.d0,1.d0,psi_full)
 CALL psi_full%delete()
 DEALLOCATE(psi_full,coil_save)
 DEBUG_STACK_POP
-end subroutine coil_fit_residual
+end subroutine static_coil_fit
+!------------------------------------------------------------------------------
+!> Gradient of a flux field at a point
+!------------------------------------------------------------------------------
+function static_grad(self,psi,pt) result(gpsi)
+class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
+class(oft_vector), target, intent(inout) :: psi !< Flux field
+real(r8), intent(in) :: pt(2) !< Location [R,Z]
+real(r8) :: gpsi(3)
+INTEGER(i4) :: cell
+REAL(r8) :: f(3),goptmp(3,3),v
+TYPE(oft_lag_bginterp) :: psi_geval
+cell=0
+CALL bmesh_findcell(self%gs_device%fe_rep%mesh,cell,pt,f)
+CALL self%gs_device%fe_rep%mesh%jacobian(cell,f,goptmp,v)
+psi_geval%u=>psi
+CALL psi_geval%setup(self%gs_device%fe_rep)
+CALL psi_geval%interp(cell,f,goptmp,gpsi)
+CALL psi_geval%delete()
+end function static_grad
+!------------------------------------------------------------------------------
+!> \f$ F*F' \f$ scale factor that gives the diamagnetic flux target for the present flux
+!!
+!! Solves \f$ \Phi_{dia}(s) = \sum_k w_k (\textrm{sign}(F_0) \sqrt{s f_k + F_0^2} - F_0) \f$ = target by Newton's
+!! method, where \f$ f_k \f$ and \f$ w_k \f$ are the \f$ F*F' \f$ flux function and quadrature weight (divided by R)
+!! at each source point (as in @ref oft_gs::gs_source "gs_source").
+!------------------------------------------------------------------------------
+function dflux_scale(self,dfl_vals,dfl_n) result(fscale)
+class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
+real(r8), intent(in) :: dfl_vals(:,:,:) !< \f$ F*F' \f$ function and weight of each source point
+integer(i4), intent(in) :: dfl_n(:) !< Number of source points in each cell
+real(r8) :: fscale
+INTEGER(i4) :: i,k,it
+REAL(r8) :: f0,sgn,res,dres,arg
+f0=self%F%f_offset
+sgn=SIGN(1.d0,f0)
+fscale=self%f_scale
+DO it=1,50
+    res=0.d0
+    dres=0.d0
+    DO i=1,SIZE(dfl_n)
+        DO k=1,dfl_n(i)
+            arg=MAX(fscale*dfl_vals(1,k,i)+f0**2,1.d-30)
+            res=res+dfl_vals(2,k,i)*(sgn*SQRT(arg)-f0)
+            dres=dres+dfl_vals(2,k,i)*sgn*dfl_vals(1,k,i)/(2.d0*SQRT(arg))
+        END DO
+    END DO
+    res=res*self%gs_equil%psiscale-self%gs_equil%dflux_target
+    dres=dres*self%gs_equil%psiscale
+    IF(ABS(dres)<1.d-30)EXIT
+    fscale=fscale-res/dres
+    IF(ABS(res/dres)<=1.d-14*MAX(ABS(fscale),1.d-14))EXIT
+END DO
+end function dflux_scale
 !------------------------------------------------------------------------------
 !> Needs docs
 !------------------------------------------------------------------------------

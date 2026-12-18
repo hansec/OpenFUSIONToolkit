@@ -1167,10 +1167,19 @@ class TokaMaker():
         \f$ \psi \f$ is used as the initial guess. In fixed-boundary mode the boundary values of \f$ \psi \f$ are
         held fixed, as with @ref solve.
 
-        Supported targets (see @ref set_targets) are `Ip`, `Ip_ratio` and `pax`; other global targets (eg. `R0`, `Z0`)
-        and soft targets are not supported. With isoflux, flux or saddle constraints the coil currents are unknowns
-        of the Newton iteration, set by the same least-squares fit (with coil regularization and bounds) that
-        @ref solve uses in each iteration. Otherwise the coil currents are held fixed.
+        All targets of @ref solve are supported, with the same meaning and precedence: the global targets of
+        @ref set_targets (`Ip`, `Ip_ratio`, `pax`, `estore`, `Dflux`, `R0` and `Z0`), as hard or soft constraints
+        (see `ffp_target_weight` etc. in the settings), and isoflux, flux, saddle and Mirnov constraints. Each residual
+        evaluation sets the \f$ F*F' \f$ and \f$ P' \f$ scale factors and the coil currents from the present
+        \f$ \psi \f$ in the same way as one iteration of @ref solve, so a converged solution is a fixed point of
+        @ref solve. With isoflux, flux or saddle constraints the coil currents are set by the least-squares fit (with
+        coil regularization and bounds); otherwise they are held fixed, apart from the vertical stability coil current
+        set by a `Z0` target. Unlike @ref solve, the `R0` and `Z0` targets are not ramped from the initial axis
+        position. `Dflux` targets require an `Ip` target and hard constraints, and soft constraints require isoflux,
+        flux or saddle constraints, or `R0`/`Z0` targets with a positive `opoint_target_weight`.
+
+        Each residual evaluation costs more than an iteration of @ref solve (and two extra linear solves with `R0`,
+        `Z0` or soft targets), so @ref solve is usually faster where it converges.
 
         @param lin_tol Tolerance for linear solver
         @param nl_tol Tolerance for non-linear solver

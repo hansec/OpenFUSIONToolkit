@@ -42,8 +42,11 @@ def run_td_noconductor_case(case,mp_q):
             mygs.set_vcoils({'COIL2': 1.E-3})
             mygs.solve_jfnk(1.E-13,1.E-11)
             mygs.setup_td(1.E-3,1.E-13,1.E-11)
-        elif case == 'jfnk_R0':
-            mygs.set_targets(R0=0.4)
+        elif case == 'jfnk_soft':
+            # Soft global targets need shape (or soft R0/Z0) targets for the coil fit
+            mygs.settings.ffp_target_weight = 1.0
+            mygs.settings.pp_target_weight = 1.0
+            mygs.update_settings()
             mygs.solve_jfnk(1.E-13,1.E-11)
         elif case == 'jfnk_pre':
             mygs.solve_jfnk(1.E-13,1.E-11,pre_plasma=True)
@@ -93,10 +96,10 @@ def test_jfnk_vcoil():
 
 @pytest.mark.coverage
 def test_jfnk_unsupported():
-    '''The static JFNK solve raises a clear error for unsupported targets and for the plasma preconditioner with coils'''
-    result = mp_run(run_td_noconductor_case,('jfnk_R0',))
+    '''The static JFNK solve raises a clear error for unsupported target combinations and for the plasma preconditioner with coils'''
+    result = mp_run(run_td_noconductor_case,('jfnk_soft',))
     assert result is not None
-    assert 'only supports Ip, Ip ratio and axis pressure targets' in result
+    assert 'soft targets requires isoflux, flux, saddle, R0 or Z0 targets' in result
     result = mp_run(run_td_noconductor_case,('jfnk_pre',))
     assert result is not None
     assert 'does not support "pre_plasma" with coils' in result
