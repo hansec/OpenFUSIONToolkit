@@ -1162,15 +1162,19 @@ class TokaMaker():
 
         Unlike @ref solve, which uses a Picard iteration, this uses Newton's method, so it can converge where the
         Picard iteration does not (eg. driven equilibria above resonance). The solve is a single step of the
-        time-dependent solver (see @ref setup_td) without time-dependent components, so it requires that no
-        conducting regions (finite `eta`) or Vcoils are defined. The present value of \f$ \psi \f$ is used
-        as the initial guess and coil currents are held fixed. Shape targets and constraints used by @ref solve
-        (eg. isoflux and saddle targets) are not supported. In fixed-boundary mode the boundary values of
-        \f$ \psi \f$ are held fixed, as with @ref solve.
+        time-dependent solver (see @ref setup_td) without time-dependent components: as in @ref solve, conducting
+        regions carry no current and Vcoils are treated as coils with set currents. The present value of
+        \f$ \psi \f$ is used as the initial guess. In fixed-boundary mode the boundary values of \f$ \psi \f$ are
+        held fixed, as with @ref solve.
+
+        Supported targets (see @ref set_targets) are `Ip`, `Ip_ratio` and `pax`; other global targets (eg. `R0`, `Z0`)
+        and soft targets are not supported. With isoflux, flux or saddle constraints the coil currents are unknowns
+        of the Newton iteration, set by the same least-squares fit (with coil regularization and bounds) that
+        @ref solve uses in each iteration. Otherwise the coil currents are held fixed.
 
         @param lin_tol Tolerance for linear solver
         @param nl_tol Tolerance for non-linear solver
-        @param pre_plasma Use plasma contributions in preconditioner (default: False)
+        @param pre_plasma Use plasma contributions in preconditioner (default: False; not supported with coils)
         @param return_its Return the number of nonlinear and linear iterations?
         @result Equilibrium object (and # of NL iterations and # of linear iterations if `return_its=True`)
         '''

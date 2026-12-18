@@ -244,3 +244,78 @@ def test_ITER_concurrent():
     first deleted while the second is live; the final equilibrium must match the reference'''
     results = mp_run(run_ITER_case,(1.0,(2,3),'',1.0))
     assert validate_dict(results,ITER_eq_dict)
+
+
+
+def run_ITER_jfnk_case(pax_scale,mp_q):
+    '''Solve the ITER equilibrium (axis pressure scaled by `pax_scale`) with the shape targets, from the same initial
+    guess, with the Picard iteration (solve) and the JFNK solver (solve_jfnk), and report their differences. Then,
+    from that solution, solve with the coils held fixed and a lower Ip target, which the Picard iteration does not
+    converge for (vertical instability), and check the result is a converged Picard state (one iteration)'''
+    try:
+        create_ITER_mesh(1.0)
+    except Exception as e:
+        print(e)
+        mp_q.put(None)
+        return
+    myOFT = OFT_env(nthreads=-1)
+    mygs = setup_ITER_gs(myOFT,2)
+    set_ITER_constraints(mygs,P0_target=6.2E5*pax_scale)
+    mygs.settings.nl_tol = 1.E-10
+    mygs.settings.maxits = 200
+    mygs.update_settings()
+
+    def get_state():
+        stats = mygs.get_stats()
+        coils, _ = mygs.get_coil_currents()
+        return stats, np.array([coils[key] for key in sorted(coils)]), mygs.get_psi(False)
+
+    results = {}
+    try:
+        # Shape targets (coil currents set by the target fit), both from the same initial guess
+        solve_ITER_eq(mygs)
+        picard_state = get_state()
+        mygs.init_psi(6.3, 0.5, 2.0, 1.4, 0.0)
+        _, results['nl_its'], _ = mygs.solve_jfnk(1.E-10,1.E-9,return_its=True)
+        jfnk_state = get_state()
+        results['Ip'] = jfnk_state[0]['Ip']
+        results['psi_err'] = abs(jfnk_state[2]-picard_state[2]).max()/abs(picard_state[2]).max()
+        results['coil_err'] = abs(jfnk_state[1]-picard_state[1]).max()/abs(picard_state[1]).max()
+        results['stat_err'] = max(abs(jfnk_state[0][key]/picard_state[0][key]-1.0)
+                                  for key in ('Ip','beta_pol','l_i','kappa','q_95'))
+        # Fixed coils (no shape targets) with a lower Ip target
+        mygs.set_isoflux(None)
+        mygs.set_saddles(None)
+        mygs.set_targets(Ip=14.E6,pax=6.2E5*pax_scale)
+        mygs.solve_jfnk(1.E-10,1.E-9)
+        fixed_state = get_state()
+        results['fixed_Ip'] = fixed_state[0]['Ip']
+        results['fixed_coil_err'] = abs(fixed_state[1]-jfnk_state[1]).max()/abs(jfnk_state[1]).max()
+        _, results['fixed_picard_its'] = mygs.solve(return_its=True)
+    except ValueError as e:
+        print(e)
+        mp_q.put(None)
+        return
+    mp_q.put([results])
+    oftpy_dump_cov()
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("pax_scale", (1.0,2.0))
+def test_ITER_jfnk(pax_scale):
+    '''Free-boundary ITER equilibrium with the static JFNK solver (solve_jfnk): with the shape targets it must match
+    the Picard solution from the same initial guess, and with the coils held fixed it must give a converged Picard
+    state. At twice the axis pressure the FF' scale is negative, where the Ip target must still be applied'''
+    results = mp_run(run_ITER_jfnk_case,(pax_scale,),timeout=120)
+    assert results is not None
+    results = results[0]
+    print(results)
+    assert results['nl_its'] <= 6
+    assert abs(results['Ip']/15.6E6-1.0) < 1.E-8
+    assert results['psi_err'] < 1.E-7
+    assert results['stat_err'] < 1.E-6
+    assert results['coil_err'] < 1.E-6
+    # Coil currents are held fixed without shape targets
+    assert abs(results['fixed_Ip']/14.E6-1.0) < 1.E-8
+    assert results['fixed_coil_err'] < 1.E-12
+    assert results['fixed_picard_its'] == 1

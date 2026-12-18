@@ -38,8 +38,15 @@ def run_td_noconductor_case(case,mp_q):
             mygs.settings.mirror_mode = (case == 'wall_mirror')
             WallModeCircuit(mygs,2)
         elif case == 'jfnk_vcoil':
+            # Static solve treats the Vcoil as a coil with a set current, then restores it (setup_td needs it)
             mygs.set_vcoils({'COIL2': 1.E-3})
             mygs.solve_jfnk(1.E-13,1.E-11)
+            mygs.setup_td(1.E-3,1.E-13,1.E-11)
+        elif case == 'jfnk_R0':
+            mygs.set_targets(R0=0.4)
+            mygs.solve_jfnk(1.E-13,1.E-11)
+        elif case == 'jfnk_pre':
+            mygs.solve_jfnk(1.E-13,1.E-11,pre_plasma=True)
         else:
             mygs.setup_td(1.E-3,1.E-13,1.E-11)
             if case == 'vcoil':
@@ -78,8 +85,18 @@ def test_wall_circuit_unsupported():
 
 
 @pytest.mark.coverage
-def test_jfnk_vcoil_unsupported():
-    '''The static JFNK solve (solve_jfnk) has no time-dependent components, so it raises a clear error with a Vcoil'''
+def test_jfnk_vcoil():
+    '''The static JFNK solve (solve_jfnk) treats a Vcoil as a coil with a set current, and restores it afterwards'''
     result = mp_run(run_td_noconductor_case,('jfnk_vcoil',))
+    assert result == ''
+
+
+@pytest.mark.coverage
+def test_jfnk_unsupported():
+    '''The static JFNK solve raises a clear error for unsupported targets and for the plasma preconditioner with coils'''
+    result = mp_run(run_td_noconductor_case,('jfnk_R0',))
     assert result is not None
-    assert 'JFNK solve not supported with conducting regions' in result
+    assert 'only supports Ip, Ip ratio and axis pressure targets' in result
+    result = mp_run(run_td_noconductor_case,('jfnk_pre',))
+    assert result is not None
+    assert 'does not support "pre_plasma" with coils' in result

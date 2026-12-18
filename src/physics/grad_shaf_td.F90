@@ -52,6 +52,8 @@ type, extends(oft_noop_matrix) :: oft_tmaker_td_mfop
     real(r8) :: estored = 0.d0 !< Stored energy at present step
     real(r8) :: ip_target = -1.d0 !< Target plasma current
     real(r8) :: ip_ratio_target = -1.d0 !< Ip ratio target
+    real(r8) :: pax_target = -1.d0 !< On-axis pressure target (static solves only, see @ref setup_gs_td)
+    logical :: fit_coils = .FALSE. !< Set coil currents from the shape targets (static solves only, see @ref setup_gs_td)
     real(8), pointer, dimension(:) :: eta_reg => NULL() !< Resistivity by region
     CLASS(flux_func), POINTER :: F => NULL() !< Flux function for \f$ F*F' \f$ term
     CLASS(flux_func), POINTER :: P => NULL() !< Flux function for \f$ P' \f$ term
@@ -128,13 +130,18 @@ CONTAINS
 !------------------------------------------------------------------------------
 !> Needs docs
 !------------------------------------------------------------------------------
-subroutine setup_gs_td(self,eq_in,dt,lin_tol,nl_tol,pre_plasma)
+subroutine setup_gs_td(self,eq_in,dt,lin_tol,nl_tol,pre_plasma,static_targets)
 class(oft_tmaker_td), intent(inout) :: self !< NL operator object
 TYPE(gs_equil), TARGET, INTENT(inout) :: eq_in !< Needs Docs
 REAL(8), INTENT(in) :: dt !< Needs Docs
 REAL(8), INTENT(in) :: lin_tol !< Needs Docs
 REAL(8), INTENT(in) :: nl_tol !< Needs Docs
 LOGICAL, INTENT(in) :: pre_plasma !< Needs Docs
+!> Add the static targets to the residual (default: .FALSE.): the on-axis pressure target (`pax_target`, unless
+!! an Ip ratio target is set) and, when isoflux, flux or saddle targets are set, the coil currents from the
+!! least-squares target fit (@ref oft_gs::gs_fit_isoflux "gs_fit_isoflux") in place of the fixed coil currents.
+!! Only for a static solve (single step without conductors or Vcoils).
+LOGICAL, OPTIONAL, INTENT(in) :: static_targets
 INTEGER(4) :: i,j,k,ierr,io_unit,npts,iostat
 LOGICAL :: file_exists
 LOGICAL, ALLOCATABLE, DIMENSION(:) :: vel_bc
@@ -151,6 +158,14 @@ IF(ASSOCIATED(self%mfop))CALL self%delete()
 ALLOCATE(self%mfop)
 self%mfop%dt=dt
 CALL self%mfop%setup(eq_in)
+IF(PRESENT(static_targets))THEN
+    IF(static_targets)THEN
+        IF(eq_in%Ip_ratio_target<-1.d98)self%mfop%pax_target=eq_in%pax_target
+        self%mfop%fit_coils=(eq_in%isoflux_ntargets+eq_in%flux_ntargets+eq_in%saddle_ntargets>0)
+        IF(self%mfop%fit_coils.AND.(eq_in%device%ncoils==0))CALL oft_abort( &
+          'Shape targets require coils','setup_gs_td',__FILE__)
+    END IF
+END IF
 !------------------------------------------------------------------------------
 ! Create Solver fields
 !------------------------------------------------------------------------------
@@ -340,7 +355,9 @@ DO j=1,4
         ! Set Icoil BCs and add voltage to RHS
         CALL self%rhs%get_local(currs_tmp,2)
         DO i=1,self%mfop%gs_device%ncoils
-            IF(self%mfop%gs_device%Rcoils(i)<=0.d0)THEN
+            IF(self%mfop%fit_coils)THEN
+                currs_tmp(i)=0.d0 ! Residual is the difference from the target fit (see coil_fit_residual)
+            ELSE IF(self%mfop%gs_device%Rcoils(i)<=0.d0)THEN
                 currs_tmp(i)=coil_currents(i)
             ELSE
                 currs_tmp(i)=currs_tmp(i)+self%mfop%dt*coil_voltages(i)
@@ -659,6 +676,8 @@ self%ip=-1.d0
 self%estored=-1.d0
 self%ip_target=-1.d0
 self%ip_ratio_target=-1.d0
+self%pax_target=-1.d0
+self%fit_coils=.FALSE.
 !
 IF(ASSOCIATED(self%eta_reg))DEALLOCATE(self%eta_reg)
 ! TODO: Deallocate in the future, need to check if same as GS_EQ
@@ -781,7 +800,18 @@ DO i=1,lag_rep%nbe
     rhs_vals(lag_rep%lbe(i))=0.d0
     alam_vals(lag_rep%lbe(i))=0.d0
 END DO
-IF(self%ip_target>0.d0.AND.diag(1)>1.d-8)THEN
+!---On-axis pressure target (static solves only): rescale pressure terms
+IF(self%pax_target>0.d0)THEN
+    p_source=self%p_scale*self%P%f(self%gs_equil%plasma_bounds(2))
+    IF(ABS(p_source)>1.d-14)THEN
+        p_source=self%pax_target/p_source
+        rhs_vals=rhs_vals*p_source
+        self%p_scale=p_source*self%p_scale
+        diag(2)=diag(2)*p_source
+        diag(3)=diag(3)*p_source
+    END IF
+END IF
+IF(self%ip_target>0.d0.AND.ABS(diag(1))>1.d-8)THEN
     IF(self%ip_ratio_target>-1.d98)THEN
         f_source = self%ip_target/diag(1)/(1.d0+1.d0/self%ip_ratio_target)
         p_source = self%ip_target/diag(2)/(self%ip_ratio_target+1.d0)
@@ -805,6 +835,7 @@ CALL self%vac_op%apply(a,ptmp)
 CALL b%add(1.d0,1.d0,ptmp)
 CALL ptmp%delete
 DEALLOCATE(ptmp)
+IF(self%fit_coils)CALL coil_fit_residual(self,a,b)
 self%ip=(diag(1)+diag(2))/mu0
 self%estored=diag(2)/mu0*3.d0/2.d0
 ! eta_source=b%dot(b)
@@ -819,6 +850,54 @@ DEALLOCATE(pol_vals,rhs_vals,alam_vals)
 ! END IF
 DEBUG_STACK_POP
 end subroutine apply_mfop
+!------------------------------------------------------------------------------
+!> Replace the coil rows of the residual with the difference from the coil currents
+!! given by the least-squares target fit
+!!
+!! The fit (@ref oft_gs::gs_fit_isoflux "gs_fit_isoflux") uses the flux from all sources except the coils,
+!! which is the first block of `a`, as in each iteration of @ref oft_gs::gs_solve "gs_solve". The coil rows of `b`
+!! must hold the coil currents (the identity rows of the vacuum operator) on entry. On exit they hold
+!! \f$ I_i - (I^{fit}_i + V_i I^{fit}_{VSC}) \f$, where \f$ V_i \f$ is the VSC weight of each coil. The VSC row is
+!! unchanged, as the VSC current is moved to the coils before the solve.
+!------------------------------------------------------------------------------
+subroutine coil_fit_residual(self,a,b)
+class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
+class(oft_vector), intent(inout) :: a !< Source field (non-coil flux and coil currents)
+class(oft_vector), intent(inout) :: b !< Residual (coil rows updated)
+INTEGER(i4) :: i,ierr
+REAL(r8) :: vcont_save
+REAL(r8), POINTER, DIMENSION(:) :: vals
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: coil_save
+CLASS(oft_vector), POINTER :: psi_full
+DEBUG_STACK_PUSH
+NULLIFY(vals,psi_full)
+!---Save full flux (set in apply_mfop), used for the gradient weights of the isoflux targets
+CALL self%gs_equil%psi%new(psi_full)
+CALL psi_full%add(0.d0,1.d0,self%gs_equil%psi)
+ALLOCATE(coil_save(self%gs_device%ncoils))
+coil_save=self%gs_equil%coil_currs
+vcont_save=self%gs_equil%vcontrol_val
+!---Fit coil currents to the flux from non-coil sources
+CALL a%get_local(vals,1)
+CALL self%gs_equil%psi%restore_local(vals)
+DEALLOCATE(vals)
+CALL self%gs_equil%fit_isoflux(psi_full,ierr)
+IF(ierr/=0)CALL oft_warn('Coil target fit failed in residual evaluation')
+!---Coil rows of residual
+CALL b%get_local(vals,2)
+DO i=1,self%gs_device%ncoils
+    vals(i)=vals(i)-(self%gs_equil%coil_currs(i)+self%gs_device%coil_vcont(i)*self%gs_equil%vcontrol_val)
+END DO
+CALL b%restore_local(vals,2)
+DEALLOCATE(vals)
+!---Restore equilibrium state
+self%gs_equil%coil_currs=coil_save
+self%gs_equil%vcontrol_val=vcont_save
+CALL self%gs_equil%psi%add(0.d0,1.d0,psi_full)
+CALL psi_full%delete()
+DEALLOCATE(psi_full,coil_save)
+DEBUG_STACK_POP
+end subroutine coil_fit_residual
 !------------------------------------------------------------------------------
 !> Needs docs
 !------------------------------------------------------------------------------
