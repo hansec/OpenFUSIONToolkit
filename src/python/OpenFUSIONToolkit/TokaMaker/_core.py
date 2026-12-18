@@ -1332,7 +1332,7 @@ class TokaMaker():
         else:
             return self.copy_eq()
 
-    def solve_jfnk(self, lin_tol, nl_tol, pre_plasma=False, return_its=False):
+    def solve_jfnk(self, lin_tol, nl_tol, pre_plasma=False, return_its=False, iron_warmup=1.E-1):
         r'''! Solve G-S equation using the Jacobian-free Newton-Krylov (JFNK) solver from the time-dependent solver
 
         Unlike @ref solve, which uses a Picard iteration, this uses Newton's method, so it can converge where the
@@ -1363,12 +1363,31 @@ class TokaMaker():
         (or unchanged if the solve fails). Each Newton iteration then also rebuilds the vacuum operator and coil
         fluxes once per iron region (one matrix factorization and one linear solve per coil each).
 
+        The permeability of saturated iron can differ by orders of magnitude from its initial value, and a Newton
+        solve started far from the self-consistent permeability can lose the plasma or fail to converge (eg. from a
+        @ref solve result with unit permeability). So, with iron regions, the initial guess is first improved with
+        @ref solve_iron (hybrid permeability updates and @ref solve, with Anderson mixing) to a loose tolerance of
+        `iron_warmup` on the change of \f$ \ln \mu \f$ (at most 50 iterations). If this warm-up fails (eg. where
+        @ref solve does not converge), the initial equilibrium (see @ref copy_eq) and permeability are restored and
+        the Newton solve starts from them. Without iron regions, or with `iron_warmup=0` (or `None`), no warm-up is done. The returned
+        iteration counts do not include the warm-up.
+
         @param lin_tol Tolerance for linear solver
         @param nl_tol Tolerance for non-linear solver
         @param pre_plasma Use plasma contributions in preconditioner (default: False; not supported with coils)
         @param return_its Return the number of nonlinear and linear iterations?
+        @param iron_warmup Tolerance of the @ref solve_iron warm-up before the Newton solve when iron regions are
+        present (0 or `None` to disable)
         @result Equilibrium object (and # of NL iterations and # of linear iterations if `return_its=True`)
         '''
+        if (len(self._iron_dict) > 0) and iron_warmup:
+            eq_prev = self.copy_eq()
+            mu_prev = self.get_mu()
+            try:
+                self.solve_iron(tol=iron_warmup,max_its=50)
+            except ValueError:
+                self.set_mu(mu_prev)
+                self.replace_eq(source_eq=eq_prev)
         nl_its = c_int()
         lin_its = c_int()
         error_string = self._oft_env.get_c_errorbuff()

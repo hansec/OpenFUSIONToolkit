@@ -452,14 +452,16 @@ def run_ITER_iron_anderson_case(mp_q):
         results['mu_psi_err'] = abs(psi-iron_psi).max()/abs(iron_psi).max()
         mygs.update_mu(damping=0.0,hybrid=True)
         results['hybrid_mu_err'] = abs(mygs.get_mu()/iron_mu-1.0).max()
-        # JFNK from the same initial guess
-        mygs.set_mu(mu0)
-        mygs.set_psi(psi0)
-        mygs.solve_jfnk(1.E-10,1.E-9)
-        psi, coils = get_state()
-        results['jfnk_psi_err'] = abs(psi-iron_psi).max()/abs(iron_psi).max()
-        results['jfnk_coil_err'] = abs(coils-iron_coils).max()/abs(iron_coils).max()
-        results['jfnk_mu_err'] = abs(mygs.get_mu()/iron_mu-1.0).max()
+        # JFNK from the same initial guess (Picard solution with unit permeability), with the default solve_iron
+        # warm-up and without it
+        for tag, warmup in (('jfnk', 1.E-1), ('jfnk_nowarm', 0)):
+            mygs.set_mu(mu0)
+            mygs.set_psi(psi0)
+            _, results[tag+'_its'], _ = mygs.solve_jfnk(1.E-10,1.E-9,return_its=True,iron_warmup=warmup)
+            psi, coils = get_state()
+            results[tag+'_psi_err'] = abs(psi-iron_psi).max()/abs(iron_psi).max()
+            results[tag+'_coil_err'] = abs(coils-iron_coils).max()/abs(iron_coils).max()
+            results[tag+'_mu_err'] = abs(mygs.get_mu()/iron_mu-1.0).max()
     except ValueError as e:
         print(e)
         mp_q.put(None)
@@ -472,7 +474,8 @@ def run_ITER_iron_anderson_case(mp_q):
 def test_ITER_iron_anderson():
     '''Free-boundary ITER equilibrium with a (saturated) iron core with the accelerated outer permeability iteration
     (solve_iron): the result must be a converged state of the Picard iteration (solve) after a permeability update
-    (update_mu), with or without the hybrid H/B form, and match the static JFNK solution (solve_jfnk)'''
+    (update_mu), with or without the hybrid H/B form, and match the static JFNK solution (solve_jfnk) started from the
+    Picard solution with unit permeability, with and without the solve_iron warm-up of solve_jfnk'''
     results = mp_run(run_ITER_iron_anderson_case,(),timeout=120)
     assert results is not None
     results = results[0]
@@ -482,9 +485,11 @@ def test_ITER_iron_anderson():
     assert results['mu_its'] <= 3
     assert results['mu_psi_err'] < 1.E-8
     assert results['hybrid_mu_err'] < 1.E-8
-    assert results['jfnk_psi_err'] < 1.E-8
-    assert results['jfnk_coil_err'] < 1.E-8
-    assert results['jfnk_mu_err'] < 1.E-8
+    for tag in ('jfnk', 'jfnk_nowarm'):
+        assert results[tag+'_psi_err'] < 1.E-8
+        assert results[tag+'_coil_err'] < 1.E-8
+        assert results[tag+'_mu_err'] < 1.E-8
+    assert results['jfnk_its'] <= results['jfnk_nowarm_its']
 
 def run_ITER_jfnk_targets_case(case,mp_q):
     '''Solve the ITER equilibrium with one type of global target with the Picard iteration (solve) and the JFNK
