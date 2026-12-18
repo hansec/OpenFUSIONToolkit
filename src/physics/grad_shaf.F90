@@ -197,6 +197,7 @@ TYPE :: gs_factory
   INTEGER(i4) :: nlimiter_pts = 0 !< Number of non-node limiter points
   INTEGER(i4) :: nlimiter_nds = 0 !< Number of grid nodes used as limiter points
   INTEGER(i4) :: ninner_limiter_nds = 0 !< Needs docs
+  INTEGER(i4) :: niron_regs = 0 !< Number of iron regions
   INTEGER(i4) :: ncond_regs = 0 !< Number of conducting regions
   INTEGER(i4) :: ncond_eigs = 0 !< Number of total fixed-shape current modes for conducting regions
   INTEGER(i4) :: bc_nrhs = 0 !< Number of terms in free-boundary BC
@@ -225,6 +226,8 @@ TYPE :: gs_factory
   INTEGER(i4), POINTER, DIMENSION(:) :: lim_con => NULL() !< Limiter contour list (contains all limiters)
   INTEGER(i4), POINTER, DIMENSION(:) :: lim_ptr => NULL() !< Pointer to start of each
   REAL(r8), POINTER, DIMENSION(:) :: cond_weights => NULL() !< Needs docs
+  REAL(r8), POINTER, DIMENSION(:) :: mag_suscep => NULL() !< Needs docs
+  REAL(r8), POINTER, DIMENSION(:) :: mu_cell => NULL() !< Needs docs
   REAL(r8), POINTER, DIMENSION(:) :: coil_vcont => NULL() !< Virtual VSC definition as weighted sum of other coils
   REAL(r8), POINTER, DIMENSION(:) :: Rcoils => NULL() !< Lumped resistance [Ohms] of each coil (negative for Icoils)
   REAL(r8), POINTER, DIMENSION(:) :: coils_dt => NULL() !< Coil currents at start of step for quasi-static calculations
@@ -5016,6 +5019,84 @@ do i=1,device%fe_rep%mesh%nc
   end do
 end do
 end subroutine gs_helicity
+!------------------------------------------------------------------------------
+!> Update mu in iron regions
+!------------------------------------------------------------------------------
+subroutine gs_update_mu(self)
+class(gs_equil), intent(inout) :: self !< G-S object
+type(oft_lag_bginterp), target :: psi_geval
+real(8) :: goptmp(3,3),v,gpsitmp(3),pt(3),ftmp(3)
+real(8) :: Bpol
+real(r8), allocatable, dimension(:) :: reg_nc,reg_bpol
+real(8), parameter :: Bpol_vals(16) = [0.d0, 0.5d0, 0.7d0, 0.8d0, 0.88d0, 1.d0, 1.2d0, &
+  1.52d0, 1.76d0, 2.06d0, 2.25d0, 3.05d0, 4.05d0, 6.05d0, 98.2d0, 1.d5]
+real(8), parameter :: mu_vals(16) = [1.038d3, 1.038d3, 1.3989d3, 1.55d3, &
+       1.64d3, 1.692d3, 1.522d3, 4.889d2, &
+       1.7577d2, 3.400d1, 1.0998d1, 3.000d0, &
+       2.0295d0, 1.5149d0, 1.02137d0, 1.0d0]
+integer(4) :: i,j,m
+type(gs_factory), pointer :: device
+class(oft_vector), pointer :: tmp_vec
+real(r8), pointer, dimension(:) :: psi_vals
+device=>self%device
+!---
+psi_geval%u=>self%psi
+CALL psi_geval%setup(device%fe_rep)
+ftmp=1.d0/3.d0
+! device%mu_cell=1.d0
+ALLOCATE(reg_nc(device%fe_rep%mesh%nreg),reg_bpol(device%fe_rep%mesh%nreg))
+reg_nc=0.d0
+reg_bpol=0.d0
+!$omp parallel do private(m,pt,goptmp,v,gpsitmp,Bpol)
+do i=1,device%fe_rep%mesh%nc
+  IF(device%mag_suscep(device%fe_rep%mesh%reg(i))<-1.d98)CYCLE
+  call device%fe_rep%mesh%jacobian(i,ftmp,goptmp,v)
+  call psi_geval%interp(i,ftmp,goptmp,gpsitmp)
+  pt=device%fe_rep%mesh%log2phys(i,ftmp)
+  gpsitmp=gpsitmp*self%psiscale/(pt(1)+gs_epsilon)
+  Bpol=SQRT(SUM(gpsitmp(1:2)**2))
+  ! device%mu_cell(i)=(device%mu_cell(i)+linterp(Bpol_vals,mu_vals,16,Bpol,1))/2.d0
+  reg_nc(device%fe_rep%mesh%reg(i))=reg_nc(device%fe_rep%mesh%reg(i))+v
+  reg_bpol(device%fe_rep%mesh%reg(i))=reg_bpol(device%fe_rep%mesh%reg(i))+Bpol*v
+end do
+DO i=1,device%fe_rep%mesh%nreg
+  IF(reg_nc(i)<1.d-8)CYCLE
+  reg_bpol(i)=reg_bpol(i)/reg_nc(i)
+END DO
+do i=1,device%fe_rep%mesh%nc
+  IF(reg_nc(device%fe_rep%mesh%reg(i))<1.d-8)CYCLE
+  ! call device%fe_rep%mesh%jacobian(i,ftmp,goptmp,v)
+  ! call psi_geval%interp(i,ftmp,goptmp,gpsitmp)
+  ! pt=device%fe_rep%mesh%log2phys(i,ftmp)
+  ! gpsitmp=gpsitmp*self%psiscale/(pt(1)+gs_epsilon)
+  ! Bpol=(SQRT(SUM(gpsitmp(1:2)**2))+reg_bpol(device%fe_rep%mesh%reg(i)))/2.d0
+  Bpol=reg_bpol(device%fe_rep%mesh%reg(i))
+  device%mu_cell(i)=(4.d0*device%mu_cell(i)+linterp(Bpol_vals,mu_vals,16,Bpol,1))/5.d0
+end do
+!---
+IF(device%free)THEN
+  CALL build_dels(device%dels,device,"free")
+ELSE
+  CALL build_dels(device%dels,device,"zerob")
+END IF
+device%lu_solver%refactor=.TRUE.
+!---
+NULLIFY(tmp_vec,psi_vals)
+CALL device%fe_rep%vec_create(tmp_vec)
+DO i=1,device%ncoils
+  CALL gs_coil_source(device,i,tmp_vec)
+  CALL device%zerob_bc%apply(tmp_vec)
+  CALL gs_vacuum_solve(device,device%psi_coil(i)%f,tmp_vec)
+  CALL device%psi_coil(i)%f%get_local(psi_vals)
+END DO
+DO i=1,device%ncoils
+  DO j=i,device%ncoils
+    CALL gs_coil_mutual_pair(device,i,j)
+  END DO
+END DO
+CALL tmp_vec%delete()
+DEALLOCATE(tmp_vec)
+end subroutine gs_update_mu
 !---------------------------------------------------------------------------------
 !> Needs docs
 !---------------------------------------------------------------------------------
@@ -6117,7 +6198,7 @@ real(8), optional, intent(in) :: dt !< Timestep size for time-dependent version
 real(8), optional, intent(in) :: scale !< Global scale factor
 integer(i4) :: i,m,jr,jc,bc_flag
 integer(i4), allocatable :: j(:),j2(:)
-real(r8) :: vol,det,goptmp(3,4),elapsed_time,pt(3),dt_in,main_scale
+real(r8) :: vol,det,goptmp(3,4),elapsed_time,pt(3),dt_in,main_scale,mu_loc
 real(r8), allocatable :: rop(:),gop(:,:),lop(:,:),eta_reg(:)
 logical :: curved
 integer(i4) :: nnonaxi
@@ -6240,7 +6321,7 @@ IF(nnonaxi>0)THEN
   ALLOCATE(nonaxi_vals(self%region_info%block_max+1,self%region_info%nnonaxi))
   nonaxi_vals=0.d0
 END IF
-!$omp parallel private(j,rop,gop,det,lop,curved,goptmp,m,vol,jc,jr,pt,nonaxi_tmp)
+!$omp parallel private(j,rop,gop,det,lop,curved,goptmp,m,vol,jc,jr,pt,nonaxi_tmp,mu_loc)
 allocate(j(self%fe_rep%nce)) ! Local DOF and matrix indices
 allocate(rop(self%fe_rep%nce),gop(3,self%fe_rep%nce)) ! Reconstructed gradient operator
 allocate(lop(self%fe_rep%nce,self%fe_rep%nce)) ! Local laplacian matrix
@@ -6249,6 +6330,8 @@ IF(nnonaxi>0)allocate(nonaxi_tmp(self%fe_rep%nce))
 do i=1,self%fe_rep%mesh%nc
   !---Skip cell if in 'ignore' region
   IF(self%ignore_rmask(self%fe_rep%mesh%reg(i))) CYCLE
+  mu_loc=1.d0
+  IF(ASSOCIATED(self%mu_cell))mu_loc=self%mu_cell(i)
   !---Get local reconstructed operators
   lop=0.d0
   IF(nnonaxi>0)nonaxi_tmp=0.d0
@@ -6263,7 +6346,7 @@ do i=1,self%fe_rep%mesh%nc
     !---Compute local matrix contributions
     do jr=1,self%fe_rep%nce
       do jc=1,self%fe_rep%nce
-        lop(jr,jc) = lop(jr,jc) + DOT_PRODUCT(gop(1:2,jr),gop(1:2,jc))*det/(pt(1)+gs_epsilon)
+        lop(jr,jc) = lop(jr,jc) + DOT_PRODUCT(gop(1:2,jr),gop(1:2,jc))*det/(pt(1)+gs_epsilon)/mu_loc
       end do
     end do
     IF(dt_in>0.d0.AND.eta_reg(smesh%reg(i))>0.d0)THEN
@@ -6633,6 +6716,9 @@ IF(self%ncond_regs>0)THEN
   DEALLOCATE(self%cond_regions)
   self%ncond_regs=0
 END IF
+!---
+IF(ASSOCIATED(self%mag_suscep))DEALLOCATE(self%mag_suscep)
+IF(ASSOCIATED(self%mu_cell))DEALLOCATE(self%mu_cell)
 !---
 IF(ASSOCIATED(self%coil_vec))THEN
   CALL self%coil_vec%delete()

@@ -74,9 +74,9 @@ tokamaker_equil_copy = ctypes_subroutine(oftpy_lib.tokamaker_equil_copy,
 tokamaker_equil_set = ctypes_subroutine(oftpy_lib.tokamaker_equil_set,
     [c_void_p, c_void_p, c_char_p])
 
-# tokamaker_setup_regions(tMaker_ptr,coil_file,reg_eta,contig_flag,xpoint_mask,coil_nturns,ncoils,error_str)
+# tokamaker_setup_regions(tMaker_ptr,coil_file,reg_eta,mag_susep,contig_flag,xpoint_mask,coil_nturns,ncoils,error_str)
 tokamaker_setup_regions = ctypes_subroutine(oftpy_lib.tokamaker_setup_regions,
-    [c_void_p, c_char_p, ctypes_numpy_array(float64,1), ctypes_numpy_array(int32,1), ctypes_numpy_array(int32,1), ctypes_numpy_array(float64,2), c_int, c_char_p])
+    [c_void_p, c_char_p, ctypes_numpy_array(float64,1), ctypes_numpy_array(float64,1), ctypes_numpy_array(int32,1), ctypes_numpy_array(int32,1), ctypes_numpy_array(float64,2), c_int, c_char_p])
 
 # tokamaker_setup(tMaker_ptr,fe_ptr,order,full_domain,ncoils,coil_Lmat,error_str)
 tokamaker_setup = ctypes_subroutine(oftpy_lib.tokamaker_setup,
@@ -136,6 +136,10 @@ tokamaker_saw_reset_1d = ctypes_subroutine(oftpy_lib.tokamaker_saw_reset_1d,
 # tokamaker_init_psi(tMaker_ptr,r0,z0,a,kappa,delta,rhs_source,error_str)
 tokamaker_init_psi = ctypes_subroutine(oftpy_lib.tokamaker_init_psi,
     [c_void_p, c_double, c_double, c_double, c_double, c_double, c_double_ptr, c_char_p])
+
+# tokamaker_update_mu(tMaker_ptr,error_str)
+tokamaker_update_mu = ctypes_subroutine(oftpy_lib.tokamaker_update_mu,
+    [c_void_p, c_char_p])
 
 # tokamaker_solve(tMaker_ptr,vacuum,nl_its,error_str)
 tokamaker_solve = ctypes_subroutine(oftpy_lib.tokamaker_solve,
