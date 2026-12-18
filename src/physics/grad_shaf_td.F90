@@ -37,7 +37,8 @@ USE oft_lu, ONLY: lapack_matinv
 USE axi_green, ONLY: green
 USE oft_gs, ONLY: gs_epsilon, flux_func, gs_factory, gs_equil, gs_update_bounds, &
     gs_test_bounds, gs_mat_create, compute_bcmat, set_bcmat, build_dels, &
-    gs_plasma_rule_setup, gs_plasma_cell_quad, gs_plasma_cell_lcfs_quad
+    gs_plasma_rule_setup, gs_plasma_cell_quad, gs_plasma_cell_lcfs_quad, gs_iron_mu, &
+    gs_coil_source_set, gs_vacuum_solve
 USE mhd_utils, ONLY: mu0
 IMPLICIT NONE
 #include "local.h"
@@ -67,6 +68,17 @@ type, extends(oft_noop_matrix) :: oft_tmaker_td_mfop
     real(r8), pointer, dimension(:,:) :: saddle_save => NULL() !< Saddle targets before adding the soft R0/Z0 target
     CLASS(oft_vector), POINTER :: psi_bc => NULL() !< Flux from fixed boundary values (static, fixed-boundary R0/Z0 targets)
     CLASS(oft_vector), POINTER :: psi_vcont => NULL() !< Flux of unit VSC current (static solves only)
+    CLASS(oft_vector), POINTER :: rhs_bc => NULL() !< Fixed boundary values of the flux (static iron solves with psi_bc)
+    logical :: iron = .FALSE. !< Iron permeability set from the present flux (static solves only, see @ref static_iron_refresh)
+    logical :: iron_frozen = .FALSE. !< Keep the G-S operator and coil fluxes of the targets in this evaluation (Jacobian products of static iron solves)
+    integer(i4) :: niron_refresh = 0 !< Number of rebuilds of the G-S operator and coil fluxes for new iron permeabilities
+    real(r8), pointer, dimension(:) :: mu0_cell => NULL() !< Permeability of each cell in the vacuum operator (static iron solves)
+    real(r8), pointer, dimension(:) :: iron_mu => NULL() !< Permeability of each region in the G-S operator and fit coil fluxes (static iron solves)
+    TYPE(oft_vector_ptr), pointer, dimension(:) :: psi_fit => NULL() !< Coil fluxes for the present iron permeability, used by the targets (static iron solves)
+    TYPE(oft_vector_ptr), pointer, dimension(:) :: coil_src => NULL() !< Source of unit current in each coil (static iron solves)
+    logical :: iron_cols_set = .FALSE. !< Add the permeability columns (`iron_cols`) in Jacobian products (static iron solves)
+    integer(i4), pointer, dimension(:) :: iron_regs => NULL() !< Iron region indices (static iron solves)
+    TYPE(oft_vector_ptr), pointer, dimension(:) :: iron_cols => NULL() !< Change of the residual with the permeability of each iron region used by the targets (static iron solves)
     real(8), pointer, dimension(:) :: eta_reg => NULL() !< Resistivity by region
     CLASS(flux_func), POINTER :: F => NULL() !< Flux function for \f$ F*F' \f$ term
     CLASS(flux_func), POINTER :: P => NULL() !< Flux function for \f$ P' \f$ term
@@ -85,6 +97,21 @@ contains
     !
     ! procedure :: update_lims => update_lims
 end type oft_tmaker_td_mfop
+!---------------------------------------------------------------------------------
+!> Residual for the matrix-free Jacobian of a static iron solve
+!!
+!! Evaluates the residual (@ref apply_mfop) without rebuilding the G-S operator and the coil fluxes used by the
+!! targets for the permeability of the evaluation point (see @ref static_iron_refresh), which keeps their values
+!! at the last residual evaluation by the Newton solver (the linearization point). The change of the G-S operator
+!! in the flux rows (@ref static_iron_apply) still uses the permeability of the evaluation point, and the change of
+!! the targets with the permeability is added from the columns computed in @ref static_iron_rebase.
+!---------------------------------------------------------------------------------
+type, extends(oft_noop_matrix) :: oft_tmaker_td_jfop
+    TYPE(oft_tmaker_td_mfop), POINTER :: mfop => NULL() !< Residual operator
+contains
+    !> Apply operator
+    procedure :: apply_real => apply_jfop
+end type oft_tmaker_td_jfop
 !---------------------------------------------------------------------------------
 !> Needs docs
 !---------------------------------------------------------------------------------
@@ -120,6 +147,7 @@ type :: oft_tmaker_td
     CLASS(oft_vector), POINTER :: tmp_vec => NULL() !< Temporary storage vector
     TYPE(oft_tmaker_td_mfop), POINTER :: mfop => NULL() !< Time-advance operator
     TYPE(oft_mf_matrix), POINTER :: mfmat => NULL() !< Matrix free Jacobian operator
+    TYPE(oft_tmaker_td_jfop), POINTER :: jfop => NULL() !< Residual for the Jacobian of static iron solves
     TYPE(tMaker_td_mat), POINTER :: adv_op => NULL() !< Preconditioner operator
     type(oft_native_gmres_solver), POINTER :: mf_solver => NULL() !< Outer linear solver
     type(oft_native_gmres_solver), POINTER :: pre_solver => NULL() !< Full preconditioner
@@ -226,7 +254,13 @@ ALLOCATE(self%vac_pre)
 self%vac_pre%A=>self%mfop%vac_op
 !
 ALLOCATE(self%mfmat)
-CALL self%mfmat%setup(self%psi_tmp,self%mfop)
+IF(self%mfop%iron)THEN ! Static iron solves: Jacobian with the coil fluxes of the linearization point
+    ALLOCATE(self%jfop)
+    self%jfop%mfop=>self%mfop
+    CALL self%mfmat%setup(self%psi_tmp,self%jfop)
+ELSE
+    CALL self%mfmat%setup(self%psi_tmp,self%mfop)
+END IF
 ! CALL self%mfmat%utyp%delete()
 ! DEALLOCATE(self%mfmat%utyp)
 ALLOCATE(self%mf_solver)
@@ -296,6 +330,7 @@ IF(ASSOCIATED(self%rhs))THEN
     !
     CALL self%mfmat%delete()
     DEALLOCATE(self%mfmat)
+    IF(ASSOCIATED(self%jfop))DEALLOCATE(self%jfop)
     IF(ASSOCIATED(self%adv_op))THEN
         CALL self%adv_op%delete()
         DEALLOCATE(self%adv_op)
@@ -706,7 +741,7 @@ integer(i4) :: i,m,jr,jc,cell
 integer(i4), allocatable :: j(:)
 real(r8) :: vol,det,goptmp(3,3),elapsed_time,pt(3),alam_new,psi_tmp,diag(3),f(3),vcont_val
 real(r8) :: dpsi_tmp(2),p_source,f_source,psi_lim,psi_max,eta_source,max_tmp,lim_tmp,ps,fs
-real(r8), allocatable :: rop(:),gop(:,:),lop(:,:),vals_loc(:,:),dfl_vals(:,:,:)
+real(r8), allocatable :: rop(:),gop(:,:),lop(:,:),vals_loc(:,:),dfl_vals(:,:,:),mu_reg(:)
 integer(i4), allocatable :: dfl_n(:)
 real(r8), pointer, dimension(:) :: pol_vals,rhs_vals,alam_vals,coil_vals
 class(oft_vector), pointer :: ptmp
@@ -742,6 +777,12 @@ IF(self%gs_device%ncoils>0)THEN
 END IF
 CALL self%gs_equil%psi%restore_local(pol_vals(1:lag_rep%ne))
 CALL gs_update_bounds(self%gs_equil,track_opoint=.TRUE.)
+!---Static iron solves: permeability set by the present flux (see static_iron_refresh)
+IF(self%iron)THEN
+    ALLOCATE(mu_reg(mesh%nreg))
+    CALL gs_iron_mu(self%gs_device,self%gs_equil%psi,self%gs_equil%psiscale,mu_reg)
+    IF(ANY(mu_reg/=self%iron_mu).AND.(.NOT.self%iron_frozen))CALL static_iron_refresh(self,mu_reg)
+END IF
 !
 self%F%plasma_bounds=self%gs_equil%plasma_bounds
 self%P%plasma_bounds=self%gs_equil%plasma_bounds
@@ -851,6 +892,8 @@ ELSE IF(self%ip_target>0.d0.AND.ABS(diag(1))>1.d-8)THEN
 ELSE
     rhs_vals=rhs_vals+alam_vals
 END IF
+!---Static iron solves: change of the G-S operator from the permeability of the vacuum operator
+IF(self%iron)CALL static_iron_apply(self,mu_reg,pol_vals,rhs_vals)
 CALL b%restore_local(rhs_vals,add=.TRUE.)
 CALL b%new(ptmp)
 CALL self%vac_op%apply(a,ptmp)
@@ -864,6 +907,15 @@ IF(self%static.AND.(self%gs_device%ncoils>0))THEN
     coil_vals(1:self%gs_device%ncoils)=coil_vals(1:self%gs_device%ncoils)-self%coil_target
     CALL b%restore_local(coil_vals,2)
     DEALLOCATE(coil_vals)
+END IF
+!---Static iron solves (Jacobian products): change of the targets with the permeability (see static_iron_rebase)
+IF(self%iron)THEN
+    IF(self%iron_frozen.AND.self%iron_cols_set)THEN
+        DO i=1,SIZE(self%iron_regs)
+            CALL b%add(1.d0,mu_reg(self%iron_regs(i))-self%iron_mu(self%iron_regs(i)),self%iron_cols(i)%f)
+        END DO
+    END IF
+    DEALLOCATE(mu_reg)
 END IF
 self%ip=(diag(1)+diag(2))/mu0
 self%estored=diag(2)/mu0*3.d0/2.d0
@@ -879,6 +931,17 @@ DEALLOCATE(pol_vals,rhs_vals,alam_vals)
 ! END IF
 DEBUG_STACK_POP
 end subroutine apply_mfop
+!------------------------------------------------------------------------------
+!> Apply the residual for the matrix-free Jacobian of a static iron solve (see @ref oft_tmaker_td_jfop)
+!------------------------------------------------------------------------------
+subroutine apply_jfop(self,a,b)
+class(oft_tmaker_td_jfop), intent(inout) :: self !< Operator object
+class(oft_vector), target, intent(inout) :: a !< Source field
+class(oft_vector), intent(inout) :: b !< Residual
+self%mfop%iron_frozen=.TRUE.
+CALL self%mfop%apply(a,b)
+self%mfop%iron_frozen=.FALSE.
+end subroutine apply_jfop
 !------------------------------------------------------------------------------
 !> Set up a static solve with the targets of @ref oft_gs::gs_solve "gs_solve"
 !!
@@ -956,6 +1019,8 @@ IF(self%soft.AND.(r0.OR.z0))THEN
     self%soft_saddle=equil%saddle_ntargets
 END IF
 self%fit_coils=(equil%isoflux_ntargets+equil%flux_ntargets+equil%saddle_ntargets>0)
+!---Iron regions: permeability set by the present flux (see static_iron_refresh)
+self%iron=(device%niron_regs>0).AND.ASSOCIATED(device%mu_cell).AND.ASSOCIATED(device%mag_suscep)
 !---Coil currents set by the targets, and flux of unit VSC current
 IF(device%ncoils>0)THEN
     ALLOCATE(self%coil_target(device%ncoils))
@@ -980,12 +1045,35 @@ IF(r0.OR.z0.OR.self%soft)THEN
         CALL self%psi_bc%add(0.d0,1.d0,rhs_bc)
         CALL device%zerob_bc%apply(self%psi_bc)
         CALL rhs_bc%add(1.d0,-1.d0,self%psi_bc)
+        IF(self%iron)THEN ! Boundary values for rebuilds of psi_bc
+            CALL equil%psi%new(self%rhs_bc)
+            CALL self%rhs_bc%add(0.d0,1.d0,rhs_bc)
+        END IF
         CALL self%psi_bc%set(0.d0)
         pm_save=oft_env%pm; oft_env%pm=.FALSE.
         CALL device%lu_solver%apply(self%psi_bc,rhs_bc)
         oft_env%pm=pm_save
         CALL rhs_bc%delete()
         DEALLOCATE(rhs_bc)
+    END IF
+END IF
+!---Iron regions: storage for coil fluxes and sources (operator and coil fluxes are rebuilt at the first evaluation)
+IF(self%iron)THEN
+    self%niron_refresh=0
+    ALLOCATE(self%mu0_cell(device%mesh%nc),self%iron_mu(device%mesh%nreg))
+    self%mu0_cell=device%mu_cell
+    self%iron_mu=-1.d0
+    ALLOCATE(self%iron_regs(COUNT(device%mag_suscep>-1.d98)))
+    self%iron_regs=PACK([(i,i=1,device%mesh%nreg)],device%mag_suscep>-1.d98)
+    self%iron_cols_set=.FALSE.
+    IF(device%ncoils>0)THEN
+        ALLOCATE(self%psi_fit(device%ncoils),self%coil_src(device%ncoils))
+        DO i=1,device%ncoils
+            CALL device%fe_rep%vec_create(self%psi_fit(i)%f)
+            CALL self%psi_fit(i)%f%add(0.d0,1.d0,device%psi_coil(i)%f)
+            CALL device%fe_rep%vec_create(self%coil_src(i)%f)
+            CALL gs_coil_source_set(device,i,self%coil_src(i)%f)
+        END DO
     END IF
 END IF
 DEBUG_STACK_POP
@@ -995,6 +1083,7 @@ end subroutine static_setup_mfop
 !------------------------------------------------------------------------------
 subroutine static_delete_mfop(self)
 class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
+INTEGER(i4) :: i
 DEBUG_STACK_PUSH
 IF(self%soft_saddle>0)THEN
     DEALLOCATE(self%gs_equil%saddle_targets)
@@ -1012,6 +1101,31 @@ IF(ASSOCIATED(self%psi_bc))THEN
     CALL self%psi_bc%delete()
     DEALLOCATE(self%psi_bc)
 END IF
+IF(ASSOCIATED(self%rhs_bc))THEN
+    CALL self%rhs_bc%delete()
+    DEALLOCATE(self%rhs_bc)
+END IF
+IF(ASSOCIATED(self%psi_fit))THEN
+    DO i=1,SIZE(self%psi_fit)
+        CALL self%psi_fit(i)%f%delete()
+        DEALLOCATE(self%psi_fit(i)%f)
+        CALL self%coil_src(i)%f%delete()
+        DEALLOCATE(self%coil_src(i)%f)
+    END DO
+    DEALLOCATE(self%psi_fit,self%coil_src)
+END IF
+IF(ASSOCIATED(self%iron_cols))THEN
+    DO i=1,SIZE(self%iron_cols)
+        CALL self%iron_cols(i)%f%delete()
+        DEALLOCATE(self%iron_cols(i)%f)
+    END DO
+    DEALLOCATE(self%iron_cols)
+END IF
+IF(ASSOCIATED(self%iron_regs))DEALLOCATE(self%iron_regs)
+IF(ASSOCIATED(self%mu0_cell))DEALLOCATE(self%mu0_cell)
+IF(ASSOCIATED(self%iron_mu))DEALLOCATE(self%iron_mu)
+self%iron_cols_set=.FALSE.
+self%iron=.FALSE.
 self%static=.FALSE.
 self%fit_coils=.FALSE.
 self%soft=.FALSE.
@@ -1045,6 +1159,7 @@ REAL(r8), POINTER, DIMENSION(:) :: vals
 LOGICAL :: need_flux,pm_save
 CLASS(oft_vector), POINTER :: psi_f,psi_p,psi_tmp
 TYPE(oft_vector_ptr) :: param_psi(2)
+TYPE(oft_vector_ptr), ALLOCATABLE, DIMENSION(:) :: coil_save
 TYPE(gs_equil), POINTER :: equil
 TYPE(gs_factory), POINTER :: device
 DEBUG_STACK_PUSH
@@ -1052,6 +1167,14 @@ equil=>self%gs_equil
 device=>self%gs_device
 ne=device%fe_rep%ne
 ncoils=device%ncoils
+!---Static iron solves: the targets use the coil fluxes for the present permeability (restored below)
+IF(self%iron.AND.(ncoils>0))THEN
+    ALLOCATE(coil_save(ncoils))
+    DO i=1,ncoils
+        coil_save(i)%f=>device%psi_coil(i)%f
+        device%psi_coil(i)%f=>self%psi_fit(i)%f
+    END DO
+END IF
 itor_f=diag(1)*equil%psiscale
 itor_p=diag(2)*equil%psiscale
 NULLIFY(vals,psi_f,psi_p,psi_tmp)
@@ -1167,6 +1290,12 @@ IF(need_flux)THEN
     CALL psi_tmp%delete()
     DEALLOCATE(psi_f,psi_p,psi_tmp)
 END IF
+IF(ALLOCATED(coil_save))THEN
+    DO i=1,ncoils
+        device%psi_coil(i)%f=>coil_save(i)%f
+    END DO
+    DEALLOCATE(coil_save)
+END IF
 DEBUG_STACK_POP
 end subroutine static_param_solve
 !------------------------------------------------------------------------------
@@ -1182,7 +1311,7 @@ class(oft_vector), intent(inout) :: a !< Present solution (non-coil flux and coi
 real(r8), optional, intent(in) :: plasma_terms(:,:) !< Plasma target terms for soft targets
 real(r8), optional, intent(inout) :: plasma_targets(:) !< Plasma target values for soft targets (scale factors on output)
 type(oft_vector_ptr), optional, intent(inout) :: plasma_psi(:) !< Plasma flux of the unit source terms for soft targets
-INTEGER(i4) :: ierr,ncoils
+INTEGER(i4) :: i,ierr,ncoils
 REAL(r8) :: vcont_save
 REAL(r8), POINTER, DIMENSION(:) :: vals
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: coil_save
@@ -1204,6 +1333,15 @@ ELSE
     CALL a%get_local(vals,1)
     CALL self%gs_equil%psi%restore_local(vals)
     DEALLOCATE(vals)
+    IF(self%iron)THEN
+        !---Non-coil flux for the coil fluxes of the present permeability (set in static_param_solve)
+        CALL self%gs_equil%psi%add(0.d0,1.d0,psi_full)
+        CALL a%get_local(vals,2)
+        DO i=1,ncoils
+            CALL self%gs_equil%psi%add(1.d0,-vals(i),self%gs_device%psi_coil(i)%f)
+        END DO
+        DEALLOCATE(vals)
+    END IF
     CALL self%gs_equil%fit_isoflux(psi_full,ierr)
 END IF
 IF(ierr/=0)THEN
@@ -1220,6 +1358,207 @@ CALL psi_full%delete()
 DEALLOCATE(psi_full,coil_save)
 DEBUG_STACK_POP
 end subroutine static_coil_fit
+!------------------------------------------------------------------------------
+!> Rebuild the G-S operator and the coil fluxes used by the targets for new iron permeabilities (static solves)
+!!
+!! In a static solve with iron regions the permeability of each iron region is the value set by the B-H curve
+!! for the present flux (@ref oft_gs::gs_iron_mu "gs_iron_mu"), without the relaxation of
+!! @ref oft_gs::gs_update_mu "gs_update_mu". The residual then includes the change of the G-S operator from the
+!! permeability of the vacuum operator (@ref static_iron_apply), and the targets use the G-S operator
+!! (`device%dels`, for the plasma flux of the unit sources) and the coil fluxes (`psi_fit`) for the present
+!! permeability, as @ref oft_gs::gs_solve "gs_solve" does after @ref oft_gs::gs_update_mu "gs_update_mu". The
+!! unknowns keep the coil fluxes at the start of the solve (`device%psi_coil`), so a converged solution is a fixed
+!! point of the Picard iteration with the permeability updated from the flux. Each rebuild costs one matrix
+!! assembly and factorization and one linear solve per coil.
+!------------------------------------------------------------------------------
+subroutine static_iron_refresh(self,mu_reg)
+class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
+real(r8), intent(in) :: mu_reg(:) !< Relative permeability of each region [nreg]
+INTEGER(i4) :: i
+LOGICAL :: pm_save
+CLASS(oft_vector), POINTER :: rhs_tmp
+TYPE(gs_factory), POINTER :: device
+DEBUG_STACK_PUSH
+device=>self%gs_device
+DO i=1,device%mesh%nc
+    IF(device%mag_suscep(device%mesh%reg(i))<-1.d98)CYCLE
+    device%mu_cell(i)=mu_reg(device%mesh%reg(i))
+END DO
+pm_save=oft_env%pm; oft_env%pm=.FALSE.
+IF(device%free)THEN
+    CALL build_dels(device%dels,device,'free')
+ELSE
+    CALL build_dels(device%dels,device,'zerob')
+END IF
+device%lu_solver%refactor=.TRUE.
+DO i=1,device%ncoils
+    CALL gs_vacuum_solve(device,self%psi_fit(i)%f,self%coil_src(i)%f)
+END DO
+IF(ASSOCIATED(self%psi_vcont))THEN
+    CALL self%psi_vcont%set(0.d0)
+    DO i=1,device%ncoils
+        CALL self%psi_vcont%add(1.d0,device%coil_vcont(i),self%psi_fit(i)%f)
+    END DO
+END IF
+IF(ASSOCIATED(self%rhs_bc))THEN
+    NULLIFY(rhs_tmp)
+    CALL self%rhs_bc%new(rhs_tmp)
+    CALL rhs_tmp%add(0.d0,1.d0,self%rhs_bc)
+    CALL self%psi_bc%set(0.d0)
+    CALL device%lu_solver%apply(self%psi_bc,rhs_tmp)
+    CALL rhs_tmp%delete()
+    DEALLOCATE(rhs_tmp)
+END IF
+oft_env%pm=pm_save
+self%iron_mu=mu_reg
+self%niron_refresh=self%niron_refresh+1
+DEBUG_STACK_POP
+end subroutine static_iron_refresh
+!------------------------------------------------------------------------------
+!> Change the unknowns and vacuum operator of a static iron solve to the permeability of the present iterate
+!!
+!! Called at each Newton iteration, after the residual evaluation at the iterate (which rebuilds the G-S operator
+!! and `psi_fit` for its permeability, see @ref static_iron_refresh). The non-coil flux of the iterate and of the
+!! saved initial guess is changed to use `psi_fit` as the coil fluxes (\f$ \psi_{nc} \leftarrow \psi_{nc} +
+!! \sum_i I_i (\psi_{coil,i} - \psi_{fit,i}) \f$), `psi_fit` is copied to the coil fluxes of the device, and the
+!! vacuum operator and its preconditioner are rebuilt for that permeability (`mu0_cell`, which the vacuum operator
+!! always uses, see @ref build_vac_op). The residual, which depends only on the total flux and the
+!! coil currents, is unchanged, but the vacuum operator and preconditioner then include the present permeability,
+!! and the flux rows no longer depend on the coil currents through the change of permeability.
+!!
+!! The Jacobian products (@ref oft_tmaker_td_jfop) do not rebuild the G-S operator and `psi_fit` (one matrix
+!! factorization and one solve per coil). Instead, the change of the residual with the permeability of each iron
+!! region used by the targets is computed here by finite differences (one rebuild per iron region), and these
+!! columns are added in the Jacobian products, which gives the full Jacobian for a few rebuilds per Newton
+!! iteration. They are not needed (or computed) with fixed coil currents and no `R0`, `Z0` or soft targets.
+!------------------------------------------------------------------------------
+subroutine static_iron_rebase(self,a)
+class(oft_tmaker_td), intent(inout) :: self !< Time-dependent solver object
+class(oft_vector), intent(inout) :: a !< Present iterate (non-coil flux and coil currents)
+INTEGER(i4) :: i
+TYPE(gs_factory), POINTER :: device
+DEBUG_STACK_PUSH
+device=>self%mfop%gs_device
+IF(device%ncoils>0)THEN
+    CALL rebase_vec(a)
+    CALL rebase_vec(self%psi_tmp)
+    DO i=1,device%ncoils
+        CALL device%psi_coil(i)%f%add(0.d0,1.d0,self%mfop%psi_fit(i)%f)
+    END DO
+END IF
+self%mfop%mu0_cell=device%mu_cell
+CALL build_vac_op(self%mfop,self%mfop%vac_op)
+CALL self%vac_pre%update(.TRUE.)
+!---The targets depend on the permeability only through the coil fluxes and G-S operator they use
+IF(self%mfop%fit_coils.OR.self%mfop%soft.OR.(self%mfop%R0_target>0.d0).OR.(self%mfop%Z0_target>-1.d98))THEN
+    CALL iron_columns()
+ELSE
+    self%mfop%iron_cols_set=.FALSE.
+END IF
+DEBUG_STACK_POP
+CONTAINS
+!> Change of the residual at the iterate with the permeability of each iron region used by the targets
+subroutine iron_columns()
+INTEGER(i4) :: k
+REAL(r8) :: dmu
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: mu_k,mu_p
+CLASS(oft_vector), POINTER :: r0
+TYPE(oft_tmaker_td_mfop), POINTER :: mfop
+mfop=>self%mfop
+IF(.NOT.ASSOCIATED(mfop%iron_cols))THEN
+    ALLOCATE(mfop%iron_cols(SIZE(mfop%iron_regs)))
+    DO k=1,SIZE(mfop%iron_regs)
+        CALL a%new(mfop%iron_cols(k)%f)
+    END DO
+END IF
+NULLIFY(r0)
+CALL a%new(r0)
+ALLOCATE(mu_k(SIZE(mfop%iron_mu)),mu_p(SIZE(mfop%iron_mu)))
+mu_k=mfop%iron_mu
+mfop%iron_cols_set=.FALSE.
+mfop%iron_frozen=.TRUE.
+CALL mfop%apply(a,r0)
+DO k=1,SIZE(mfop%iron_regs)
+    dmu=1.d-6*mu_k(mfop%iron_regs(k))
+    mu_p=mu_k
+    mu_p(mfop%iron_regs(k))=mu_k(mfop%iron_regs(k))+dmu
+    CALL static_iron_refresh(mfop,mu_p)
+    CALL mfop%apply(a,mfop%iron_cols(k)%f)
+    CALL mfop%iron_cols(k)%f%add(1.d0/dmu,-1.d0/dmu,r0)
+END DO
+CALL static_iron_refresh(mfop,mu_k)
+mfop%iron_frozen=.FALSE.
+mfop%iron_cols_set=.TRUE.
+CALL r0%delete()
+DEALLOCATE(r0,mu_k,mu_p)
+end subroutine iron_columns
+!> Change the non-coil flux of one vector to the coil fluxes in `psi_fit`
+subroutine rebase_vec(vec)
+class(oft_vector), intent(inout) :: vec !< Vector to change (non-coil flux and coil currents)
+INTEGER(i4) :: k
+REAL(r8), POINTER, DIMENSION(:) :: psi_vals,coil_vals,old_vals,new_vals
+NULLIFY(psi_vals,coil_vals,old_vals,new_vals)
+CALL vec%get_local(psi_vals,1)
+CALL vec%get_local(coil_vals,2)
+DO k=1,device%ncoils
+    CALL device%psi_coil(k)%f%get_local(old_vals)
+    CALL self%mfop%psi_fit(k)%f%get_local(new_vals)
+    psi_vals=psi_vals+coil_vals(k)*(old_vals-new_vals)
+END DO
+CALL vec%restore_local(psi_vals,1)
+DEALLOCATE(psi_vals,coil_vals,old_vals,new_vals)
+end subroutine rebase_vec
+end subroutine static_iron_rebase
+!------------------------------------------------------------------------------
+!> Add the change of the G-S operator from the permeability of the vacuum operator (static iron solves)
+!!
+!! Adds \f$ dt \sum_c (1/\mu_c - 1/\mu_{0,c}) K_c \psi \f$ to the flux rows (except boundary rows), where
+!! \f$ K_c \f$ is the element matrix of \f$ \nabla \cdot (1/R) \nabla \f$ of each iron cell (as in
+!! @ref oft_gs::build_dels "build_dels"), \f$ \mu_c \f$ is the permeability of its region and
+!! \f$ \mu_{0,c} \f$ that in the vacuum operator.
+!------------------------------------------------------------------------------
+subroutine static_iron_apply(self,mu_reg,psi_vals,b_vals)
+class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
+real(r8), intent(in) :: mu_reg(:) !< Relative permeability of each region [nreg]
+real(r8), intent(in) :: psi_vals(:) !< Total flux (local values, first block)
+real(r8), intent(inout) :: b_vals(:) !< Residual (local values, first block updated)
+INTEGER(i4) :: i,m,jr,jc
+INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: j
+REAL(r8) :: vol,det,goptmp(3,3),pt(3),fac
+REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: gop,lop
+CLASS(oft_bmesh), POINTER :: mesh
+CLASS(oft_scalar_bfem), POINTER :: lag_rep
+DEBUG_STACK_PUSH
+mesh=>self%gs_device%mesh
+lag_rep=>self%gs_device%fe_rep
+ALLOCATE(j(lag_rep%nce),gop(3,lag_rep%nce),lop(lag_rep%nce,lag_rep%nce))
+DO i=1,mesh%nc
+    IF(self%gs_device%mag_suscep(mesh%reg(i))<-1.d98)CYCLE
+    fac=1.d0/mu_reg(mesh%reg(i))-1.d0/self%mu0_cell(i)
+    IF(fac==0.d0)CYCLE
+    lop=0.d0
+    DO m=1,lag_rep%quad%np
+        CALL mesh%jacobian(i,lag_rep%quad%pts(:,m),goptmp,vol)
+        det=vol*lag_rep%quad%wts(m)
+        pt=mesh%log2phys(i,lag_rep%quad%pts(:,m))
+        DO jc=1,lag_rep%nce
+            CALL oft_blag_geval(lag_rep,i,jc,lag_rep%quad%pts(:,m),gop(:,jc),goptmp)
+        END DO
+        DO jr=1,lag_rep%nce
+            DO jc=1,lag_rep%nce
+                lop(jr,jc)=lop(jr,jc)+DOT_PRODUCT(gop(1:2,jr),gop(1:2,jc))*det/(pt(1)+gs_epsilon)
+            END DO
+        END DO
+    END DO
+    CALL lag_rep%ncdofs(i,j)
+    DO jr=1,lag_rep%nce
+        IF(lag_rep%be(j(jr)))CYCLE
+        b_vals(j(jr))=b_vals(j(jr))+self%dt*fac*DOT_PRODUCT(lop(jr,:),psi_vals(j))
+    END DO
+END DO
+DEALLOCATE(j,gop,lop)
+DEBUG_STACK_POP
+end subroutine static_iron_apply
 !------------------------------------------------------------------------------
 !> Gradient of a flux field at a point
 !------------------------------------------------------------------------------
@@ -1414,6 +1753,8 @@ end subroutine delete_gs_mat
 SUBROUTINE tMaker_td_mfnk_update(a)
 CLASS(oft_vector), TARGET, INTENT(inout) :: a
 ! CALL active_tMaker_td%mfop%update_lims(a)
+!---Static iron solves: unknowns and vacuum operator for the permeability of the present iterate
+IF(active_tMaker_td%mfop%iron)CALL static_iron_rebase(active_tMaker_td,a)
 CALL active_tMaker_td%mfmat%update(a)
 ! CALL build_jop(active_tMaker_td%mfop,adv_op,a)
 !CALL active_tMaker_td%adv_solver%update(.TRUE.)
@@ -1639,15 +1980,26 @@ END IF
 DEBUG_STACK_POP
 end subroutine build_jop
 !------------------------------------------------------------------------------
-!> Needs docs
+!> Build the vacuum time-advance operator (with the permeability `mu0_cell` in static iron solves)
 !------------------------------------------------------------------------------
 subroutine build_vac_op(self,mat)
-class(oft_tmaker_td_mfop), intent(inout) :: self
-class(oft_matrix), pointer, intent(inout) :: mat
+class(oft_tmaker_td_mfop), intent(inout) :: self !< NL operator object
+class(oft_matrix), pointer, intent(inout) :: mat !< Vacuum operator (output)
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: mu_save
+!---Static iron solves: permeability of the coil fluxes of the unknowns (see static_iron_rebase)
+IF(ASSOCIATED(self%mu0_cell))THEN
+    ALLOCATE(mu_save(SIZE(self%mu0_cell)))
+    mu_save=self%gs_device%mu_cell
+    self%gs_device%mu_cell=self%mu0_cell
+END IF
 IF(self%gs_device%free)THEN
     CALL build_dels(mat,self%gs_device,'free',self%dt,self%dt)
 ELSE
     CALL build_dels(mat,self%gs_device,'zerob',self%dt,self%dt)
+END IF
+IF(ALLOCATED(mu_save))THEN
+    self%gs_device%mu_cell=mu_save
+    DEALLOCATE(mu_save)
 END IF
 end subroutine build_vac_op
 !------------------------------------------------------------------------------

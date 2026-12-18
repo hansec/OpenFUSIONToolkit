@@ -720,6 +720,14 @@ class TokaMaker():
         self.reg = numpy.ctypeslib.as_array(reg_loc,shape=(self.nc,))
 
     def update_mu(self):
+        r'''! Update the relative permeability of iron regions from the present \f$ \psi \f$
+
+        The permeability of each iron region is relaxed towards the value from a fixed B-H curve for the
+        area-averaged poloidal field in that region (80% previous value, 20% new value), and the vacuum operator and
+        coil fluxes are rebuilt for the new permeability. @ref solve does not change the permeability, so a
+        self-consistent equilibrium requires alternating calls to this method and @ref solve, or @ref solve_jfnk,
+        which sets the permeability from \f$ \psi \f$ in each residual evaluation.
+        '''
         error_string = self._oft_env.get_c_errorbuff()
         tokamaker_update_mu(self._tMaker_ptr,error_string)
         if error_string.value != b'':
@@ -1199,6 +1207,13 @@ class TokaMaker():
 
         Each residual evaluation costs more than an iteration of @ref solve (and two extra linear solves with `R0`,
         `Z0` or soft targets), so @ref solve is usually faster where it converges.
+
+        With iron regions (`magnetic_susceptibility` in the mesh regions) the permeability of each iron region is
+        set from the present \f$ \psi \f$ by the B-H curve in each residual evaluation, without the relaxation of
+        @ref update_mu, so a converged solution is also a fixed point of alternating @ref update_mu and @ref solve
+        calls. On return the permeability, vacuum operator and coil fluxes are those for the final \f$ \psi \f$
+        (or unchanged if the solve fails). Each Newton iteration then also rebuilds the vacuum operator and coil
+        fluxes once per iron region (one matrix factorization and one linear solve per coil each).
 
         @param lin_tol Tolerance for linear solver
         @param nl_tol Tolerance for non-linear solver

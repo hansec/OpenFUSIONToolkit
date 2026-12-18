@@ -33,7 +33,7 @@ USE axi_green, ONLY: green
 USE oft_gs, ONLY: gs_factory, gs_equil, gs_save_fields, gs_setup_walls, build_dels, flux_func, &
   gs_fixed_vflux, gs_get_qprof, gs_trace_surf, gs_b_interp, gs_j_interp, gs_prof_interp, &
   gs_plasma_mutual, gs_source, gs_err_reason, gs_coil_source, gs_coil_source_distributed, gs_vacuum_solve, &
-  gs_coil_mutual_pair, gs_project_b, gs_save_mug, gs_update_bounds, gs_update_mu
+  gs_coil_mutual_pair, gs_project_b, gs_save_mug, gs_update_bounds, gs_update_mu, gs_iron_rebuild
 USE oft_gs_util, ONLY: gs_comp_globals, gs_save_eqdsk, gs_save_ifile, gs_profile_load, gs_profile_save, &
   gs_calc_vloop, gs_save_tokamaker, gs_load_tokamaker, gs_plasma_cell_fraction
 USE oft_gs_profiles, ONLY: torflux_map, torflux_setup, torflux_attach, torflux_unwrap
@@ -1179,10 +1179,10 @@ LOGICAL(c_bool), VALUE, INTENT(in) :: pre_plasma !< Include plasma contributions
 INTEGER(c_int), INTENT(out) :: nl_its !< Number of nonlinear iterations performed
 INTEGER(c_int), INTENT(out) :: lin_its !< Number of linear iterations performed
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-INTEGER(i4) :: i,nretry,nshape
+INTEGER(i4) :: i,nretry,nshape,niron_refresh
 REAL(r8) :: time,dt,ip_err,vcont_init
-LOGICAL :: soft,dflux_active
-REAL(r8), ALLOCATABLE, DIMENSION(:) :: coil_currents,coil_voltages,eta_save,rcoil_save
+LOGICAL :: soft,dflux_active,iron
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: coil_currents,coil_voltages,eta_save,rcoil_save,mu_save
 TYPE(oft_tmaker_td) :: gs_static
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
@@ -1242,6 +1242,11 @@ DO i=1,tMaker_obj%device%ncond_regs
 END DO
 rcoil_save=tMaker_obj%device%Rcoils
 tMaker_obj%device%Rcoils=-1.d0
+!---Iron regions: the permeability follows the flux during the solve (see static_iron_refresh)
+IF(ASSOCIATED(tMaker_obj%device%mu_cell))THEN
+  ALLOCATE(mu_save(SIZE(tMaker_obj%device%mu_cell)))
+  mu_save=tMaker_obj%device%mu_cell
+END IF
 CALL gs_static%setup(tMaker_obj%gs_equil,1.d0,lin_tol,nl_tol,LOGICAL(pre_plasma),static_targets=.TRUE.)
 !---Backtracking line search (full Newton steps from a poor initial guess can lose the plasma)
 gs_static%nksolver%backtrack=.TRUE.
@@ -1266,6 +1271,8 @@ IF(tMaker_obj%device%ncoils>0)THEN
   tMaker_obj%gs_equil%coil_currs=tMaker_obj%gs_equil%coil_currs &
     - tMaker_obj%device%coil_vcont*tMaker_obj%gs_equil%vcontrol_val
 END IF
+iron=gs_static%mfop%iron
+niron_refresh=gs_static%mfop%niron_refresh
 CALL gs_static%delete()
 DEALLOCATE(coil_currents,coil_voltages)
 DO i=1,tMaker_obj%device%ncond_regs
@@ -1273,6 +1280,18 @@ DO i=1,tMaker_obj%device%ncond_regs
 END DO
 tMaker_obj%device%Rcoils=rcoil_save
 DEALLOCATE(eta_save,rcoil_save)
+!---Iron regions: G-S operator, coil fluxes and inductances for the permeability set by the final flux
+!   (or the initial permeability if the solve failed)
+IF(iron)THEN
+  IF(oft_env%pm)WRITE(*,'(2X,A,I6)')'Iron permeability updates =',niron_refresh
+  IF(nretry<0)THEN
+    tMaker_obj%device%mu_cell=mu_save
+    CALL gs_iron_rebuild(tMaker_obj%device)
+  ELSE
+    CALL gs_update_mu(tMaker_obj%gs_equil,damping=0.d0)
+  END IF
+END IF
+IF(ALLOCATED(mu_save))DEALLOCATE(mu_save)
 IF(nretry<0)THEN
   CALL copy_string('JFNK solve did not converge',error_str)
   RETURN
