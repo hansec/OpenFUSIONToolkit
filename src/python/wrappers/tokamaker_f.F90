@@ -33,7 +33,7 @@ USE axi_green, ONLY: green
 USE oft_gs, ONLY: gs_factory, gs_equil, gs_save_fields, gs_setup_walls, build_dels, flux_func, &
   gs_fixed_vflux, gs_get_qprof, gs_trace_surf, gs_b_interp, gs_j_interp, gs_prof_interp, &
   gs_plasma_mutual, gs_source, gs_err_reason, gs_coil_source, gs_coil_source_distributed, gs_vacuum_solve, &
-  gs_coil_mutual_pair, gs_project_b, gs_save_mug, gs_update_bounds, gs_update_mu, gs_iron_rebuild
+  gs_coil_mutual_pair, gs_project_b, gs_save_mug, gs_update_bounds, gs_update_mu, gs_iron_rebuild, gs_iron_mu
 USE oft_gs_util, ONLY: gs_comp_globals, gs_save_eqdsk, gs_save_ifile, gs_profile_load, gs_profile_save, &
   gs_calc_vloop, gs_save_tokamaker, gs_load_tokamaker, gs_plasma_cell_fraction
 USE oft_gs_profiles, ONLY: torflux_map, torflux_setup, torflux_attach, torflux_unwrap
@@ -823,6 +823,55 @@ IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
 CALL gs_update_mu(tMaker_obj%gs_equil)
 END SUBROUTINE tokamaker_update_mu
+!---------------------------------------------------------------------------------
+!> Get or set the relative permeability of each region
+!!
+!! - `mode = 0`: Return the present permeability of each region
+!! - `mode = 1`: Return the permeability from the B-H curve for the present \f$ \psi \f$ (see @ref gs_iron_mu), without applying it
+!! - `mode = 3`: Return the area-averaged poloidal field [T] in each iron region (0 elsewhere)
+!! - `mode = 2`: Set the permeability of iron regions from `mu_reg` and rebuild the operators (see @ref gs_iron_rebuild)
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_iron_mu(tMaker_ptr,mu_reg,mode,error_str) BIND(C,NAME="tokamaker_iron_mu")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+TYPE(c_ptr), VALUE, INTENT(in) :: mu_reg !< Relative permeability of each region [nreg]
+INTEGER(c_int), VALUE, INTENT(in) :: mode !< Operation (see above)
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+INTEGER(4) :: i
+REAL(8), POINTER, DIMENSION(:) :: vals_tmp
+REAL(8), ALLOCATABLE, DIMENSION(:) :: mu_tmp
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+TYPE(gs_factory), POINTER :: device
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+device=>tMaker_obj%device
+CALL c_f_pointer(mu_reg, vals_tmp, [device%fe_rep%mesh%nreg])
+SELECT CASE(mode)
+CASE(0)
+  vals_tmp=1.d0
+  IF(.NOT.ASSOCIATED(device%mu_cell))RETURN
+  DO i=1,device%fe_rep%mesh%nc
+    vals_tmp(device%fe_rep%mesh%reg(i))=device%mu_cell(i)
+  END DO
+CASE(1)
+  CALL gs_iron_mu(device,tMaker_obj%gs_equil%psi,tMaker_obj%gs_equil%psiscale,vals_tmp)
+CASE(3)
+  ALLOCATE(mu_tmp(device%fe_rep%mesh%nreg))
+  CALL gs_iron_mu(device,tMaker_obj%gs_equil%psi,tMaker_obj%gs_equil%psiscale,mu_tmp,bpol_reg=vals_tmp)
+  DEALLOCATE(mu_tmp)
+CASE(2)
+  IF(.NOT.(ASSOCIATED(device%mag_suscep).AND.ASSOCIATED(device%mu_cell)))THEN
+    CALL copy_string('No iron regions defined',error_str)
+    RETURN
+  END IF
+  DO i=1,device%fe_rep%mesh%nc
+    IF(device%mag_suscep(device%fe_rep%mesh%reg(i))<-1.d98)CYCLE
+    device%mu_cell(i)=vals_tmp(device%fe_rep%mesh%reg(i))
+  END DO
+  CALL gs_iron_rebuild(device)
+CASE DEFAULT
+  CALL copy_string('Invalid mode',error_str)
+END SELECT
+END SUBROUTINE tokamaker_iron_mu
 !---------------------------------------------------------------------------------
 !> Perform nonlinear solve to find equilibrium solution for given profiles, targets, etc.
 !---------------------------------------------------------------------------------

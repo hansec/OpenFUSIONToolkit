@@ -141,6 +141,10 @@ tokamaker_init_psi = ctypes_subroutine(oftpy_lib.tokamaker_init_psi,
 tokamaker_update_mu = ctypes_subroutine(oftpy_lib.tokamaker_update_mu,
     [c_void_p, c_char_p])
 
+# tokamaker_iron_mu(tMaker_ptr,mu_reg,mode,error_str)
+tokamaker_iron_mu = ctypes_subroutine(oftpy_lib.tokamaker_iron_mu,
+    [c_void_p, ctypes_numpy_array(numpy.float64,1), c_int, c_char_p])
+
 # tokamaker_solve(tMaker_ptr,vacuum,nl_its,error_str)
 tokamaker_solve = ctypes_subroutine(oftpy_lib.tokamaker_solve,
     [c_void_p, c_bool, c_int_ptr, c_char_p])

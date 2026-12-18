@@ -5059,11 +5059,12 @@ end subroutine gs_update_mu
 !! poloidal field \f$ |B_p| = |\nabla \psi|/R \f$ in that region, evaluated at cell centers. Other regions are
 !! set to 1.
 !------------------------------------------------------------------------------
-subroutine gs_iron_mu(self,psi,psiscale,mu_reg)
+subroutine gs_iron_mu(self,psi,psiscale,mu_reg,bpol_reg)
 class(gs_factory), intent(inout) :: self !< G-S device object
 class(oft_vector), target, intent(inout) :: psi !< Poloidal flux
 real(r8), intent(in) :: psiscale !< Scale factor for \f$ \psi \f$
 real(r8), intent(out) :: mu_reg(:) !< Relative permeability of each region [nreg]
+real(r8), optional, intent(out) :: bpol_reg(:) !< Area-averaged poloidal field in each region [nreg] (0 outside iron regions)
 INTEGER(i4) :: i,ireg
 REAL(r8) :: goptmp(3,3),v,gpsi(3),pt(3),ftmp(3),bpol
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: reg_area,reg_bpol
@@ -5071,6 +5072,7 @@ TYPE(oft_lag_bginterp) :: psi_geval
 CLASS(oft_bmesh), POINTER :: smesh
 smesh=>self%fe_rep%mesh
 mu_reg=1.d0
+IF(PRESENT(bpol_reg))bpol_reg=0.d0
 IF(.NOT.ASSOCIATED(self%mag_suscep))RETURN
 psi_geval%u=>psi
 CALL psi_geval%setup(self%fe_rep)
@@ -5092,6 +5094,7 @@ CALL psi_geval%delete()
 DO i=1,smesh%nreg
   IF(reg_area(i)<1.d-8)CYCLE
   mu_reg(i)=linterp(gs_iron_bvals,gs_iron_muvals,16,reg_bpol(i)/reg_area(i),1)
+  IF(PRESENT(bpol_reg))bpol_reg(i)=reg_bpol(i)/reg_area(i)
 END DO
 DEALLOCATE(reg_area,reg_bpol)
 end subroutine gs_iron_mu

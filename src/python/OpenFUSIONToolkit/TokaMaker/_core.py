@@ -733,6 +733,45 @@ class TokaMaker():
         if error_string.value != b'':
             raise Exception(error_string.value)
 
+    def get_mu(self,from_psi=False):
+        r'''! Get the relative permeability of each mesh region
+
+        @param from_psi Return the value from the B-H curve for the present \f$ \psi \f$ (see @ref update_mu)
+        instead of the present permeability (not applied in either case)
+        @result Relative permeability of each region [nregs] (indexed by region number - 1)
+        '''
+        mu_reg = numpy.ones((self.nregs,),dtype=numpy.float64)
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_iron_mu(self._tMaker_ptr,mu_reg,1 if from_psi else 0,error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
+        return mu_reg
+
+    def get_iron_bpol(self):
+        r'''! Get the area-averaged poloidal field in each iron region, as used by @ref update_mu
+
+        @result Area-averaged \f$ |B_p| \f$ [T] in each region [nregs] (0 outside iron regions)
+        '''
+        bpol_reg = numpy.zeros((self.nregs,),dtype=numpy.float64)
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_iron_mu(self._tMaker_ptr,bpol_reg,3,error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
+        return bpol_reg
+
+    def set_mu(self,mu_reg):
+        r'''! Set the relative permeability of iron regions and rebuild the vacuum operator and coil fluxes
+
+        @param mu_reg Relative permeability of each region [nregs] (values for non-iron regions are ignored)
+        '''
+        mu_reg = numpy.ascontiguousarray(mu_reg,dtype=numpy.float64)
+        if mu_reg.shape[0] != self.nregs:
+            raise ValueError('Incorrect shape of "mu_reg", should be [nregs]')
+        error_string = self._oft_env.get_c_errorbuff()
+        tokamaker_iron_mu(self._tMaker_ptr,mu_reg,2,error_string)
+        if error_string.value != b'':
+            raise Exception(error_string.value)
+
     @property
     def c_ptr(self):
         r'''! C pointer to Fortran-side TokaMaker object'''
