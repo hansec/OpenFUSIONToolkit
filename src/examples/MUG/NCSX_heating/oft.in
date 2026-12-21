@@ -1,0 +1,64 @@
+&runtime_options
+ ppn=1
+ debug=0
+/
+
+&mesh_options
+ meshname='ncsx'
+ cad_type=0
+ nlevels=1
+ nbase=1
+ grid_order=2      ! Use quadratic cells to follow the plasma boundary
+/
+
+&native_mesh_options
+ filename='NCSX_period.h5'
+ ref_periodic=T    ! Apply periodicity information in mesh file
+/
+
+&ncsx_heat_options
+ order=2           ! Order of FE representation
+ minlev=-1         ! Single level preconditioner
+ flux=0.5          ! Toroidal flux [Wb] (RMS field of 1.55 T)
+ p_heat=1.E5       ! Heating power in full device (3 field periods) [W]
+ n0=5.E19          ! Initial density [m^-3]
+ t0=10.            ! Initial temperature [eV]
+ fixed_temp=T      ! Temperature fixed on boundary (consistent with `tbc`)
+ init_only=F
+ plot_run=F
+/
+
+&xmhd_options
+ mu_ion=2000.      ! Ion mass (atomic units), 1000x deuterium
+ xmhd_hall=F       ! No Hall terms
+ xmhd_ohmic=T      ! Include Ohmic heating
+ xmhd_visc_heat=T  ! Include viscous heating
+ bbc='bc'          ! Perfectly-conducting BC for B-field
+ vbc='all'         ! Zero-flow BC for velocity
+ nbc='n'           ! No particle flux through boundary
+ tbc='d'           ! Fixed temperature on boundary
+ visc_type='kin'   ! Isotropic kinematic viscosity
+ nu_visc=1.E3      ! Fluid viscosity [m^2/s]
+ kappa_par=1.E3    ! Parallel thermal diffusivity [m^2/s]
+ kappa_perp=1.     ! Perpendicular thermal diffusivity [m^2/s]
+ eta=12.           ! Resistivity at reference temperature (Spitzer-like) [m^2/s]
+ eta_temp=10.      ! Reference temperature for resistivity [eV]
+ d_dens=1.         ! Density diffusion [m^2/s]
+ dt=1.E-6          ! Maximum time step [s]
+ nsteps=10         ! Number of time steps to take
+ rst_freq=5        ! Restart file frequency
+ lin_tol=1.E-12    ! Linear solver tolerance
+ nl_tol=1.E-11     ! Non-linear solver tolerance
+ xmhd_mfnk=T       ! Use matrix-free Jacobian operator
+ xmhd_monitor_div=T ! Monitor divergence error
+ rst_ind=0         ! Index of file to restart from (0 -> use subroutine arguments)
+ ittarget=60       ! Target for # of linear iterations per time step
+ xmhd_prefreq=20   ! Preconditioner update frequency
+/
+
+&xmhd_plot_options
+ t0=1.E-10
+ dt=-1.            ! Plot every restart file
+ rst_start=0
+ rst_end=10
+/
