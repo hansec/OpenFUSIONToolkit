@@ -39,6 +39,7 @@ INTEGER(i4) :: np_ho = 0
 REAL(r8), ALLOCATABLE :: r_ho(:,:)
 INTEGER(i4), ALLOCATABLE :: le_ho(:,:),lf_ho(:,:)
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: per_nodes
+INTEGER(i4), ALLOCATABLE, DIMENSION(:,:) :: per_pairs !< Explicit periodic point pairs (copy, parent) [2,:]
 TYPE(oft_1d_int), POINTER, DIMENSION(:) :: nsets => NULL()
 CONTAINS
 !---------------------------------------------------------------------------------
@@ -54,6 +55,7 @@ IF(ALLOCATED(r_ho))DEALLOCATE(r_ho)
 IF(ALLOCATED(le_ho))DEALLOCATE(le_ho)
 IF(ALLOCATED(lf_ho))DEALLOCATE(lf_ho)
 IF(ALLOCATED(per_nodes))DEALLOCATE(per_nodes)
+IF(ALLOCATED(per_pairs))DEALLOCATE(per_pairs)
 IF(ASSOCIATED(nsets))THEN
     DO i=1,SIZE(nsets)
         DEALLOCATE(nsets(i)%v)
@@ -225,7 +227,25 @@ ELSE
     END IF
   END IF
   !---Read periodicity information
-  IF(ref_periodic)THEN
+  IF(ref_periodic.AND.hdf5_field_exist(TRIM(filename),"mesh/periodicity/PAIRS",handle=fh))THEN
+    IF(reflect)CALL oft_abort('Periodic point pairs cannot be used with "reflect=T"','native_load_vmesh',__FILE__)
+    CALL hdf5_field_get_sizes(TRIM(filename),"mesh/periodicity/PAIRS",ndims,dim_sizes,handle=fh)
+    IF(ndims/=2)CALL oft_abort('Invalid shape for periodic point pairs','native_load_vmesh',__FILE__)
+    IF(dim_sizes(1)/=2)CALL oft_abort('Invalid shape for periodic point pairs','native_load_vmesh',__FILE__)
+    ALLOCATE(per_pairs(2,dim_sizes(2)))
+    CALL hdf5_read(per_pairs,TRIM(filename),"mesh/periodicity/PAIRS",success,handle=fh)
+    IF(.NOT.success)CALL oft_abort('Error reading periodic point pairs','native_load_vmesh',__FILE__)
+    IF(ANY(per_pairs<1).OR.ANY(per_pairs>mesh%np))CALL oft_abort('Periodic point pair out of bounds', &
+      'native_load_vmesh',__FILE__)
+    IF(ANY(per_pairs(1,:)<per_pairs(2,:)))CALL oft_abort('Periodic points must follow their parent points', &
+      'native_load_vmesh',__FILE__)
+    ALLOCATE(mesh%periodic%lp(mesh%np))
+    mesh%periodic%lp=-1
+    DO i=1,SIZE(per_pairs,DIM=2)
+      mesh%periodic%lp(per_pairs(1,i))=per_pairs(2,i)
+    END DO
+    IF(oft_env%head_proc)WRITE(*,'(2A,I8)')oft_indent,'Found periodic point pairs',dim_sizes(2)
+  ELSE IF(ref_periodic)THEN
     IF(.NOT.hdf5_field_exist(TRIM(filename),"mesh/periodicity/nodes",handle=fh))THEN
       IF(hdf5_field_exist(TRIM(filename),"mesh/periodicity/NODES",handle=fh))THEN
       CALL hdf5_field_get_sizes(TRIM(filename),"mesh/periodicity/NODES",ndims,dim_sizes,handle=fh)
@@ -960,7 +980,7 @@ subroutine native_set_periodic(mesh)
 class(oft_mesh), intent(inout) :: mesh
 integer(i4) :: i,j,pt_e(2),ind,k,kk,np_per
 integer(i4), ALLOCATABLE :: pt_f(:)
-IF(.NOT.ALLOCATED(per_nodes))RETURN
+IF(.NOT.(ALLOCATED(per_nodes).OR.ALLOCATED(per_pairs)))RETURN
 DEBUG_STACK_PUSH
 IF(oft_debug_print(1))WRITE(*,'(2A)')oft_indent,'Setting native volume mesh periodicity'
 CALL oft_increase_indent
@@ -1054,6 +1074,8 @@ IF(i<=mesh%nbf)THEN
         mesh%periodic%vmap_mats=0.d0
     ELSE
         mesh%periodic%revolved=.TRUE.
+        !---The first basis is used for points with z>0 (see oft_lag_boundary), so swap if the copied face is at z<0
+        IF(SUM(mesh%r(3,mesh%lf(:,j)))<0.d0)mesh%periodic%vmap_mats=mesh%periodic%vmap_mats(:,:,[2,1])
         mesh%periodic%vmap_matsT(:,:,1)=TRANSPOSE(mesh%periodic%vmap_mats(:,:,1))
         mesh%periodic%vmap_matsT(:,:,2)=TRANSPOSE(mesh%periodic%vmap_mats(:,:,2))
     END IF

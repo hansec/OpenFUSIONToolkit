@@ -32,7 +32,7 @@ USE oft_solver_utils, ONLY: create_cg_solver, create_diag_pre
 !
 USE fem_composite, ONLY: oft_ml_fem_comp_type
 !---Lagrange FE space
-USE oft_lag_basis, ONLY: oft_lag_setup
+USE oft_lag_basis, ONLY: oft_lag_setup, lagrange_vector_unpack
 USE oft_lag_operators, ONLY: lag_lop_eigs, lag_setup_interp, lag_mloptions, &
   oft_lag_vgetmop, oft_lag_vproject
 !---H(Curl) FE space
@@ -105,7 +105,7 @@ lminv%its=-2
 !---Create solver fields
 CALL ML_vlagrange%vec_create(u)
 CALL ML_vlagrange%vec_create(v)
-ALLOCATE(bvout(3,u%n/3))
+ALLOCATE(bvout(3,hmodes%ML_lagrange%current_level%ne)) ! Local size, includes copies of periodic elements
 !---Save modes
 DO i=1,nmodes
   WRITE(pltnum,'(I3.3)')i
@@ -125,6 +125,7 @@ DO i=1,nmodes
   CALL u%get_local(vals,2)
   vals=>bvout(3,:)
   CALL u%get_local(vals,3)
+  CALL lagrange_vector_unpack(hmodes%ML_lagrange%current_level,bvout)
   call mg_mesh%mesh%save_vertex_vector(bvout,plot_file,'B_'//pltnum)
 END DO
 !---Finalize enviroment

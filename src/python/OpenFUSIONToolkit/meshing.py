@@ -24,7 +24,9 @@ def write_native_mesh(filename, mesh_type, r, lc, reg, nodesets=None, sidesets=N
     @param nodesets List of node sets (0-based)
     @param sidesets List of side sets (0-based)
     @param ho_info High-order grid information
-    @param periodic_info Information for mesh periodicity
+    @param periodic_info Information for mesh periodicity (0-based), either a list of nodes to make periodic following
+    mesh reflection [n] or explicit pairs of periodic nodes [n,2], where the first node of each pair is a copy of the
+    second and must have a higher index
     @param reg_attrs List of region attributes
     @param block_names List of block names
     '''
@@ -69,10 +71,18 @@ def write_native_mesh(filename, mesh_type, r, lc, reg, nodesets=None, sidesets=N
             for i, side_set in enumerate(sidesets):
                 side_set = numpy.asarray(side_set, dtype=numpy.int32)
                 h5_file.create_dataset('mesh/SIDESET{0:04d}'.format(i+1), data=side_set+1, dtype='i4') # Convert to 1-based indexing for storage
-        # Write flag for periodic nodes following mesh reflection
+        # Write periodic node pairs or flag for periodic nodes following mesh reflection
         if periodic_info is not None:
             periodic_info = numpy.asarray(periodic_info, dtype=numpy.int32)
-            h5_file.create_dataset('mesh/periodicity/NODES', data=periodic_info+1, dtype='i4') # Convert to 1-based indexing for storage
+            if periodic_info.ndim == 2:
+                if periodic_info.shape[1] != 2:
+                    raise ValueError('Periodic node pairs must have shape `[n,2]`')
+                if numpy.any(periodic_info[:,0] < periodic_info[:,1]):
+                    raise ValueError('First node in each periodic pair must have a higher index than the second')
+                periodic_name = 'mesh/periodicity/PAIRS'
+            else:
+                periodic_name = 'mesh/periodicity/NODES'
+            h5_file.create_dataset(periodic_name, data=periodic_info+1, dtype='i4') # Convert to 1-based indexing for storage
 
 
 def read_native_mesh(filename):
@@ -136,10 +146,12 @@ def read_native_mesh(filename):
         if 'NUM_SIDESETS' in mesh:
             mesh_info['sidesets'] = [mesh['SIDESET{0:04d}'.format(i+1)][()] - 1 # Convert to 0-based indexing
                                      for i in range(mesh['NUM_SIDESETS'][0])]
-        # Read flag for periodic nodes following mesh reflection
+        # Read periodic node pairs or flag for periodic nodes following mesh reflection
         if 'periodicity' in mesh:
             periodicity = mesh['periodicity']
-            if 'NODES' in periodicity:
+            if 'PAIRS' in periodicity:
+                mesh_info['periodic_info'] = periodicity['PAIRS'][()] - 1 # Convert to 0-based indexing
+            elif 'NODES' in periodicity:
                 mesh_info['periodic_info'] = periodicity['NODES'][()] - 1 # Convert to 0-based indexing
     return mesh_info
 
