@@ -14,11 +14,14 @@ Half of a field period is meshed with gmsh and the other half is generated using
 (R, phi, Z) -> (R, -phi, -Z). OFT requires revolved periodic domains to be periodic about the x-axis, so
 the mesh coordinates are a cyclic permutation of the device coordinates: (x, y, z) = (Z, X, Y). In these
 coordinates the symmetry is a reflection in z combined with a reflection in x.
+
+The mesh is refined around the sharp corners of the plasma boundary, based on its poloidal curvature, and is
+coarser elsewhere. Quadratic cells are used to follow the curved boundary.
 '''
 import os
 import sys
 import numpy as np
-from scipy.interpolate import make_interp_spline
+from scipy.interpolate import CubicSpline, make_interp_spline
 import gmsh
 oft_root_path = os.getenv('OFT_ROOTPATH')
 if oft_root_path is not None:
@@ -28,8 +31,11 @@ from OpenFUSIONToolkit.meshing import write_native_mesh
 
 BOUNDARY_FILE = '../../ThinCurr/REGCOIL/regcoil_out.li383.nc'
 MESH_FILE = 'NCSX_period.h5'
-MESH_SIZE = 0.041  # Target edge length [m]
-NTHETA, NPHI = 128, 65  # Boundary sampling (per field period); odd NPHI places a point at the half period
+MAX_SIZE = 0.07  # Edge length away from corners [m]
+MIN_SIZE = 0.008  # Smallest edge length at corners [m]
+CORNER_ANGLE = 0.8  # Angle spanned by each edge around corners [rad]
+GROWTH_RATE = 0.4  # Increase in edge length per unit distance from corners
+NTHETA, NPHI = 256, 65  # Boundary sampling (per field period); odd NPHI places a point at the half period
 STELL_SYM = np.r_[-1.0,1.0,-1.0]  # Stellarator symmetry in mesh coordinates
 
 
@@ -48,6 +54,15 @@ def add_boundary_patch(points):
     poles = [gmsh.model.occ.addPoint(*point) for point in spl_phi.c.reshape((-1,3))]
     return gmsh.model.occ.addBSplineSurface(poles, points.shape[1], degreeU=3, degreeV=3, knotsU=knots_theta,
         knotsV=knots_phi, multiplicitiesU=mults_theta, multiplicitiesV=mults_phi)
+
+
+def corner_sizes(points):
+    '''Get the edge length required by the poloidal curvature at each point of a boundary grid [nphi,ntheta,3]'''
+    theta = np.linspace(0.0,2.0*np.pi,points.shape[1])
+    spline = CubicSpline(theta, points, axis=1, bc_type='periodic')
+    d1, d2 = spline(theta,1), spline(theta,2)
+    radius = np.linalg.norm(d1,axis=2)**3/np.maximum(np.linalg.norm(np.cross(d1,d2),axis=2),1.E-10)
+    return np.clip(CORNER_ANGLE*radius, MIN_SIZE, MAX_SIZE)
 
 
 def match_points(r_find, r_ref, tol=1.E-6):
@@ -97,8 +112,20 @@ occ.synchronize()
 mirror = np.diag([-1.0,1.0,1.0,1.0]).flatten()
 for cap in caps:
     gmsh.model.mesh.setPeriodic(2, [cap[1]], [cap[0]], mirror)
-gmsh.option.setNumber('Mesh.MeshSizeMin', MESH_SIZE)
-gmsh.option.setNumber('Mesh.MeshSizeMax', MESH_SIZE)
+boundary_size = corner_sizes(rgrid)
+corner_points = rgrid[boundary_size < MAX_SIZE,:]
+boundary_size = boundary_size[boundary_size < MAX_SIZE]
+
+
+def mesh_size(dim, tag, x, y, z, size):
+    '''Edge length at a point, growing linearly with distance from the corners'''
+    dist = np.sqrt(((corner_points-[x,y,z])**2).sum(axis=1))
+    return min(MAX_SIZE, (boundary_size + GROWTH_RATE*dist).min())
+
+
+gmsh.model.mesh.setSizeCallback(mesh_size)
+gmsh.option.setNumber('Mesh.MeshSizeExtendFromBoundary', 0)
+gmsh.option.setNumber('Mesh.MeshSizeFromPoints', 0)
 gmsh.option.setNumber('Mesh.OptimizeNetgen', 1)
 gmsh.model.mesh.generate(3)
 gmsh.model.mesh.setOrder(2)
