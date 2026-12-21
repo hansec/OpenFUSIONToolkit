@@ -19,7 +19,7 @@ in the `native_mesh_options` group. The options available in this group are list
 |----|----|----|
 | `filename=""`  | Name of mesh file | str(OFT_PATH_SLEN) |
 | `reflect=F`    | Reflect mesh about xy-plane? | bool |
-| `ref_periodic=F` | Make mesh periodic in z-direction following reflection? | int |
+| `ref_periodic=F` | Apply periodicity information in mesh file (following reflection if `reflect=T`)? | bool |
 | `zstretch=1.`  | Scale for z-direction | float |
 | `cyl_mesh=F`   | Project refined and high-order nodes onto cylinders about the z-axis | bool |
 | `cyl_rmin=0.`  | Only project nodes with radius above this value when `cyl_mesh=T` | float |
@@ -35,6 +35,14 @@ periodicity are supported:
    assume this (eg. vector fields are rotated across periodic boundaries, and the axis is detected from
    \f$ y^2 + z^2 = 0 \f$). The mesh setup aborts if a periodic plane is neither normal to z nor contains
    the x-axis.
+
+Periodic points can be specified in the mesh file in one of two ways (see `periodic_info` in
+\ref OpenFUSIONToolkit.meshing.write_native_mesh "write_native_mesh()"):
+ - **Nodes** (`mesh/periodicity/NODES`): a list of points that are periodic with their mirror images when the mesh is
+   reflected about the xy-plane (`reflect=T`).
+ - **Pairs** (`mesh/periodicity/PAIRS`): explicit pairs of matching points on a mesh that already covers the full period,
+   where the first point in each pair is a copy of the second and must have a higher index. Used when the period is not mirror
+   symmetric (eg. a stellarator field period, see \ref doc_marklin_ncsx_ex) and cannot be combined with `reflect=T`.
 
 \section doc_mesh_native_conv Converting Meshes
 

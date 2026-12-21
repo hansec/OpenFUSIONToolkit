@@ -5,8 +5,8 @@
 #------------------------------------------------------------------------------
 # Regression tests for periodic native meshes (planar and revolved) and vector
 # Lagrange elements on them. Small structured tet and hex meshes are generated here
-# and written in the native HDF5 format, then reflected about z = 0 by OFT to form
-# the periodic domain.
+# and written in the native HDF5 format, then reflected about z = 0 to form the periodic
+# domain, either by OFT or before writing the mesh with explicit pairs of periodic points.
 import os
 import sys
 import itertools
@@ -35,7 +35,7 @@ oft_in_template = """
 
 &native_mesh_options
  filename='{2}'
- reflect=T
+ reflect={4}
  ref_periodic=T
 /
 
@@ -120,22 +120,38 @@ def z_slab(u, v, w, r_min):
     return [u, v, 0.5*w]
 
 
-def write_mesh(filename, mapping, cell_type):
+def reflect_mesh(r, lc, per_nodes, copy_sign):
+    '''Reflect a mesh about z = 0 and pair its periodic points, with the copied points at z*copy_sign > 0'''
+    r = r*[1.0, 1.0, -copy_sign]
+    off_plane = numpy.flatnonzero(numpy.abs(r[:, 2]) > 1.E-10)
+    new_index = numpy.arange(r.shape[0])
+    new_index[off_plane] = r.shape[0] + numpy.arange(off_plane.size)
+    pairs = numpy.column_stack((new_index[per_nodes], per_nodes))
+    return numpy.vstack((r, r[off_plane]*[1.0, 1.0, -1.0])), numpy.vstack((lc, new_index[lc])), pairs
+
+
+def write_mesh(filename, mapping, cell_type, copy_sign=None):
     r, lc, per_nodes = structured_mesh(NU, NV, NW, lambda u, v, w: mapping(u, v, w, R_MIN[cell_type]), cell_type)
+    pairs = None
+    if copy_sign is not None:
+        r, lc, pairs = reflect_mesh(r, lc, per_nodes, copy_sign)
     with h5py.File(filename, 'w') as h5_file:
         h5_file.create_dataset('mesh/R', data=r, dtype='f8')
         h5_file.create_dataset('mesh/LC', data=lc+1, dtype='i4')
         h5_file.create_dataset('mesh/REG', data=numpy.ones((lc.shape[0],)), dtype='i4')
-        h5_file.create_dataset('mesh/periodicity/nodes', data=per_nodes+1, dtype='i4')
+        if pairs is None:
+            h5_file.create_dataset('mesh/periodicity/nodes', data=per_nodes+1, dtype='i4')
+        else:
+            h5_file.create_dataset('mesh/periodicity/PAIRS', data=pairs+1, dtype='i4')
 
 
-def periodic_setup(mesh_type, cell_type, order=1, nbase=1, nlevels=1, nproc=1, expect_abort=None):
+def periodic_setup(mesh_type, cell_type, order=1, nbase=1, nlevels=1, nproc=1, expect_abort=None, copy_sign=None):
     mappings = {'x_wedge': x_wedge, 'y_wedge': y_wedge, 'z_slab': z_slab}
     os.chdir(test_dir)
     mesh_file = 'periodic_{0}_{1}.h5'.format(mesh_type, cell_type)
-    write_mesh(mesh_file, mappings[mesh_type], cell_type)
+    write_mesh(mesh_file, mappings[mesh_type], cell_type, copy_sign=copy_sign)
     with open('oft.in', 'w+') as fid:
-        fid.write(oft_in_template.format(nbase, nlevels, mesh_file, order))
+        fid.write(oft_in_template.format(nbase, nlevels, mesh_file, order, 'T' if copy_sign is None else 'F'))
     if os.path.exists('periodic.results'):
         os.remove('periodic.results')
     return run_OFT("./test_vlag_periodic", nproc, 60, expect_abort=expect_abort)
@@ -258,6 +274,19 @@ def test_planar(cell_type):
     '''
     assert periodic_setup('z_slab', cell_type)
     assert check_results(False, EXPECTED_COUNTS[('z_slab', cell_type)], cell_type)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize("cell_type", ('tet', 'hex'))
+@pytest.mark.parametrize("copy_sign", (1, -1))
+@pytest.mark.parametrize("mesh_type", ('x_wedge', 'z_slab'))
+def test_pairs(mesh_type, copy_sign, cell_type):
+    '''Periodicity from explicit point pairs on a mesh of the full period (no reflection by OFT)
+
+    Same checks as `test_revolved` and `test_planar`, with the copied points on either side of z = 0.
+    '''
+    assert periodic_setup(mesh_type, cell_type, order=2, copy_sign=copy_sign)
+    assert check_results(mesh_type == 'x_wedge', EXPECTED_COUNTS[(mesh_type, cell_type)], cell_type)
 
 
 @pytest.mark.coverage

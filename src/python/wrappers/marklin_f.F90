@@ -31,7 +31,7 @@ USE fem_base, ONLY: oft_ml_fem_type
 USE fem_composite, ONLY: oft_ml_fem_comp_type
 USE fem_utils, ONLY: fem_interp
 !---Lagrange FE space
-USE oft_lag_basis, ONLY: oft_lag_setup
+USE oft_lag_basis, ONLY: oft_lag_setup, lagrange_vector_unpack
 USE oft_lag_operators, ONLY: lag_lop_eigs, lag_setup_interp, lag_mloptions, &
     oft_lag_vgetmop, oft_lag_vproject, oft_lag_getpdop, oft_lag_getmop
 !---H1 FE space (Grad(H^1) subspace)
@@ -397,7 +397,7 @@ lminv%its=-2
 !---Create solver fields
 CALL self%ML_vlagrange%vec_create(u)
 CALL self%ML_vlagrange%vec_create(v)
-ALLOCATE(bvout(3,u%n/3))
+ALLOCATE(bvout(3,self%ML_lagrange%current_level%ne)) ! Local size, includes copies of periodic elements
 !---Project field onto plotting mesh
 SELECT CASE(int_type)
 CASE(1)
@@ -416,6 +416,7 @@ vals=>bvout(2,:)
 CALL u%get_local(vals,2)
 vals=>bvout(3,:)
 CALL u%get_local(vals,3)
+CALL lagrange_vector_unpack(self%ML_lagrange%current_level,bvout)
 call self%ml_mesh%mesh%save_vertex_vector(bvout,self%xdmf_plot,TRIM(name_tmp))
 !---Cleanup
 CALL lminv%pre%delete

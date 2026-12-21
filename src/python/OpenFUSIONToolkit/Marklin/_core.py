@@ -116,7 +116,7 @@ class Marklin():
 |_|  |_|\__,_|_|  |_|\_\_|_|_| |_|
 ''')
 
-    def setup_model(self,r=None,lc=None,reg=None,mesh_file=None,grid_order=1,order=2,minlev=-1):
+    def setup_model(self,r=None,lc=None,reg=None,mesh_file=None,grid_order=1,order=2,minlev=-1,periodic=False):
         r'''! Setup full force-free equilibrium solver (mesh and finite element space)
 
         A mesh should be specified by passing "r", "lc", and optionally "reg" or using a "mesh_file".
@@ -128,8 +128,9 @@ class Marklin():
         @param grid_order Order of mesh representation (1: linear, 2: quadratic)
         @param order Order of finite element basis functions
         @param minlev Lowest level for multigrid solver (-1: no multigrid)
+        @param periodic Apply the periodicity information stored in the mesh file? (requires `mesh_file`)
         '''
-        self._setup_mesh(r=r,lc=lc,reg=reg,mesh_file=mesh_file,grid_order=grid_order)
+        self._setup_mesh(r=r,lc=lc,reg=reg,mesh_file=mesh_file,grid_order=grid_order,periodic=periodic)
         self._setup_fe(order=order,minlev=minlev)
 
     def setup_mesh(self,r=None,lc=None,reg=None,mesh_file=None,grid_order=1):
@@ -152,7 +153,7 @@ class Marklin():
         )
         self._setup_mesh(r=r,lc=lc,reg=reg,mesh_file=mesh_file,grid_order=grid_order)
 
-    def _setup_mesh(self,r=None,lc=None,reg=None,mesh_file=None,grid_order=1):
+    def _setup_mesh(self,r=None,lc=None,reg=None,mesh_file=None,grid_order=1,periodic=False):
         '''! Setup mesh for Marklin force-free equilibrium calculations
 
         A mesh should be specified by passing "r", "lc", and optionally "reg" or using a "mesh_file".
@@ -162,9 +163,12 @@ class Marklin():
         @param reg Mesh region list [nc] (base one)
         @param mesh_file Filename containing mesh to load (native format only)
         @param grid_order Order of mesh representation (1: linear, 2: quadratic)
+        @param periodic Apply the periodicity information stored in the mesh file? (requires `mesh_file`)
         '''
         if self.nregs != -1:
             raise ValueError('Mesh already setup, must call "reset" before loading new mesh')
+        if periodic and (mesh_file is None):
+            raise ValueError('"periodic" requires a mesh file')
         nregs = c_int()
         if mesh_file is not None:
             np = c_int(-1)
@@ -176,6 +180,8 @@ class Marklin():
                 'grid_order': '{0:d}'.format(grid_order)
             }
             self._oft_env.oft_in_groups['native_mesh_options'] = {'filename': '"{0}"'.format(mesh_file)}
+            if periodic:
+                self._oft_env.oft_in_groups['native_mesh_options']['ref_periodic'] = 'T'
             self._oft_env.update_oft_in()
             oft_setup_vmesh(np,rfake,np,np,lcfake,regfake,ctypes.byref(nregs),ctypes.byref(self._mesh_ptr))
         elif r is not None:
