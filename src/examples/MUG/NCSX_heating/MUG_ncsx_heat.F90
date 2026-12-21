@@ -308,14 +308,21 @@ END PROGRAM MUG_ncsx_heat
 !!    temperature therefore diffuses with an effective coefficient of \f$ (\gamma - 1) \chi = 2 \chi / 3 \f$, see
 !!    \ref doc_mug_xmhd_eqns_temp1.
 !!  - The solver tolerances are absolute, using fields scaled by the characteristic values described in
-!!    \ref doc_mug_xmhd_eqns_conv. As the change in temperature from heating in a single time step is small in these units,
-!!    \f$ \approx 10^{-8} \f$, smaller tolerances are used than in other examples.
+!!    \ref doc_mug_xmhd_eqns_conv. As the contribution of heating to the residual in a single time step is small in these
+!!    units, \f$ \approx 10^{-7} \f$ for 1 MW and a time step of 1 \f$ \mu s \f$, smaller tolerances are used than in other
+!!    examples.
 !!  - Heating is not applied on the boundary when the temperature is fixed there, which must be specified by
 !!    setting `fixed_temp` to be consistent with `tbc`.
 !!
 !!\subsection doc_mug_ncsx_ex_input_solver Solver specification
 !!
-!! The same preconditioner is used as in \ref doc_mug_sph_ex2.
+!! The preconditioner is a fixed number of GMRES iterations, preconditioned by an overlapping Schwarz method with blocks
+!! defined by cells of the mesh (`overlap_mode=cell`). With `overlap=0` each block contains all unknowns of its cells, so
+!! neighboring blocks share the unknowns on their common faces, edges and points. The number of blocks is set by
+!! `xmhd_nparts` in the input file, which is divided across the MPI tasks, so it must be at least the number of tasks.
+!! Setting `nlocal=-3` splits each block into three, for the magnetic field, the velocity, and the density and temperature,
+!! which are each factored exactly (`lu`). This reduces the size of the factorizations, at the cost of ignoring the
+!! coupling between fields within a block.
 !!
 ! OFT_DOC_INCLUDE: oft_in.xml
 !!
@@ -323,6 +330,13 @@ END PROGRAM MUG_ncsx_heat
 !!
 !!\verbatim
 !!~$ ./MUG_ncsx_heat oft.in oft_in.xml
+!!\endverbatim
+!!
+!! To run with MPI, `nlevels=2` must be set in the `mesh_options` group, which adds a level that is distributed
+!! across the MPI tasks without refining the mesh. For example, on four tasks
+!!
+!!\verbatim
+!!~$ mpiexec -n 4 ./MUG_ncsx_heat oft.in oft_in.xml
 !!\endverbatim
 !!
 !!\section doc_mug_ncsx_ex_post Post-Processing options

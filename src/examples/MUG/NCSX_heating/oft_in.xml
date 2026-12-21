@@ -3,9 +3,11 @@
     <pre type="gmres">
       <its>8</its>
       <nrits>8</nrits>
-      <pre type="block_jacobi">
-        <nlocal>-1</nlocal>
-        <solver type="ilu"></solver>
+      <pre type="add_schwarz">
+        <overlap_mode>cell</overlap_mode>
+        <overlap>0</overlap>
+        <nlocal>-3</nlocal>
+        <solver type="lu"></solver>
       </pre>
     </pre>
   </xmhd>

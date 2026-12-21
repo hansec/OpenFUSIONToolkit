@@ -7,7 +7,7 @@
  meshname='ncsx'
  cad_type=0
  nlevels=1
- nbase=1
+ nbase=1           ! Use nlevels=2 for MPI runs (distributed level without refinement)
  grid_order=2      ! Use quadratic cells to follow the plasma boundary
 /
 
@@ -20,7 +20,7 @@
  order=2           ! Order of FE representation
  minlev=-1         ! Single level preconditioner
  flux=0.5          ! Toroidal flux [Wb] (RMS field of 1.55 T)
- p_heat=1.E5       ! Heating power in full device (3 field periods) [W]
+ p_heat=1.E6       ! Heating power in full device (3 field periods) [W]
  n0=5.E19          ! Initial density [m^-3]
  t0=10.            ! Initial temperature [eV]
  fixed_temp=T      ! Temperature fixed on boundary (consistent with `tbc`)
@@ -54,6 +54,7 @@
  rst_ind=0         ! Index of file to restart from (0 -> use subroutine arguments)
  ittarget=60       ! Target for # of linear iterations per time step
  xmhd_prefreq=20   ! Preconditioner update frequency
+ xmhd_nparts=4,4,4 ! Number of preconditioner blocks on each level (at least # of MPI tasks)
 /
 
 &xmhd_plot_options
