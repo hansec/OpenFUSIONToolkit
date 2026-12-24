@@ -66,7 +66,7 @@ class MUGToksim():
 
         @param tokamaker A TokaMaker object with an active equilibrium
         '''
-        if tokamaker._tMaker_equil is None:
+        if len(tokamaker._tMaker_equil) == 0:
             raise ValueError('TokaMaker object has no active equilibrium')
         ## Parent TokaMaker object (mesh/equilibrium/coils borrowed from it)
         self._tokamaker = tokamaker
@@ -81,7 +81,7 @@ class MUGToksim():
         ## Per-region MHD flag [nreg] (1 = MHD region); set by `setup()`
         self._mhd_flag = None
         error_string = self._oft_env.get_c_errorbuff()
-        mugtok_alloc(ctypes.byref(self._ptr), tokamaker._tMaker_equil.c_ptr, error_string)
+        mugtok_alloc(ctypes.byref(self._ptr), tokamaker._tMaker_equil[0].c_ptr, error_string)
         if error_string.value != b'':
             raise Exception(error_string.value)
 
@@ -213,6 +213,7 @@ class MUGToksim():
         @param coil_currents Coil currents as a dict of name->[A]
                              (if `None`, the equilibrium's present currents are used)
         @result new time, new dt, # nonlinear iterations, # linear iterations, # retries
+        (# retries is -4 if every attempt failed)
         '''
         c_time = ctypes.c_double(time)
         c_dt = ctypes.c_double(dt)
@@ -471,6 +472,6 @@ class MUGToksim():
         JZ[m] =  gr[m] / (mu0 * R[m])       #  (1/(mu0 R)) dF/dR
         # Toroidal current + conductor mask from the TokaMaker equilibrium
         psi = self._tokamaker.get_psi(normalized=False)
-        mask, Jphi = self._tokamaker._tMaker_equil.calc_conductor_currents(psi)
+        mask, Jphi = self._tokamaker._tMaker_equil[0].calc_conductor_currents(psi)
         J = numpy.stack([JR, Jphi, JZ], axis=-1)   # (ndof, 3): columns (R, phi, Z)
         return mask, J
