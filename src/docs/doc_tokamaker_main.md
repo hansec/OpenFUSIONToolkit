@@ -161,6 +161,24 @@ Next, geometric information about each region defined in the prior step is perfo
  * \ref OpenFUSIONToolkit.TokaMaker.meshing.gs_Domain.add_annulus "add_annulus()" defines the region as an annulus between two closed polygons that must not cross.
  * \ref OpenFUSIONToolkit.TokaMaker.meshing.gs_Domain.add_enclosed "add_enclosed()" defines the region by specifying a point within a space enclosed by other regions (eg. between a VV and a limiter). This is useful to avoid having to define a new curve(s) in complex configurations.
 
+The target mesh size in the interior of each region is set by its `dx` argument to `define_region()`. The mesh size on a curve shared by
+two regions is the smaller of their two values, so a coarse vacuum region between a limiter and VV is still well resolved at the walls
+if the VV is.
+
+\subsection doc_gs_main_mesh_gmsh Meshing with GMSH
+By default meshes are generated using Triangle, which is included with OFT. If the [gmsh](https://pypi.org/project/gmsh/) python
+package is installed (`pip install gmsh`), the same domain can instead be meshed with GMSH by passing `use_gmsh=True` to
+\ref OpenFUSIONToolkit.TokaMaker.meshing.gs_Domain.build_mesh "build_mesh()". This generally gives better shaped cells and a smoother
+variation in cell size: cells are sized to each region boundary and then grow at a fixed rate away from it, up to the `dx` of the region.
+The rate of growth and other settings are controlled with the `gmsh_options` argument, see \ref OpenFUSIONToolkit.TokaMaker.meshing.run_gmsh "run_gmsh()".
+
+```python
+gs_mesh.define_region('vv',0.01,'conductor',eta=7.E-7) # 1 cm cells in the VV and on its surface
+gs_mesh.define_region('vacuum',0.12,'vacuum')          # growing to 12 cm in the interior of the vacuum region
+...
+mesh_pts, mesh_lc, mesh_reg = gs_mesh.build_mesh(use_gmsh=True,gmsh_options={'growth': 0.5})
+```
+
 \subsection doc_gs_main_mesh_ex Mesh generation examples using gs_Domain
 The following examples illustrate usage of \ref OpenFUSIONToolkit.TokaMaker.meshing.gs_Domain "gs_Domain" to create meshes for TokaMaker.
 

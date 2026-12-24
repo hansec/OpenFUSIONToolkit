@@ -87,6 +87,334 @@ def run_triangle(alpha,switches='pqaAzQ'):
     return result
 
 
+def _get_gmsh_loops(edges,pts):
+    '''! Chain the boundary edges of a face into simple closed loops
+
+    @param edges Directed edges with the face on their left, as (start, end) vertex pairs
+    @param pts Vertex positions [np,2]
+    @result List of loops (outer boundary first, then holes), each a list of vertices
+    '''
+    next_pts = {}
+    for start, end in edges:
+        next_pts.setdefault(start,[]).append(end)
+    loops = []
+    while len(next_pts) > 0:
+        path = [next(iter(next_pts))]
+        while True:
+            ipt = path[-1]
+            options = next_pts[ipt]
+            iout = 0
+            if (len(options) > 1) and (len(path) > 1):
+                # Where the boundary touches itself, take the first edge clockwise from the incoming one,
+                # which bounds the same corner of the face
+                back = pts[path[-2],:]-pts[ipt,:]
+                out = pts[options,:]-pts[ipt,:]
+                turn = numpy.arctan2(back[1],back[0]) - numpy.arctan2(out[:,1],out[:,0])
+                iout = int(numpy.argmin(numpy.mod(turn,2.0*numpy.pi)))
+            jpt = options.pop(iout)
+            if len(options) == 0:
+                del next_pts[ipt]
+            if jpt in path:
+                istart = path.index(jpt)
+                loops.append(path[istart:])
+                path = path[:istart+1]
+                if istart == 0:
+                    break
+            else:
+                path.append(jpt)
+    areas = []
+    for loop in loops:
+        loop_pts = pts[loop,:]
+        next_loop = numpy.roll(loop_pts,-1,axis=0)
+        areas.append(0.5*numpy.sum(loop_pts[:,0]*next_loop[:,1] - loop_pts[:,1]*next_loop[:,0]))
+    iouter = int(numpy.argmax(areas))
+    return [loops[iouter]] + loops[:iouter] + loops[iouter+1:]
+
+
+def _get_gap_width(sample_pts,normal,max_gap,starts,ends):
+    '''! Get distance from points on an edge to the nearest boundary edge facing them, on either side
+
+    @param sample_pts Points on the edge [n,2]
+    @param normal Unit normal of the edge [2]
+    @param max_gap Largest distance to search
+    @param starts Start points of the boundary edges to check [ne,2]
+    @param ends End points of the boundary edges to check [ne,2]
+    @result Distance to the nearest facing edge (`inf` if none within `max_gap`) [n]
+    '''
+    gap = numpy.full((sample_pts.shape[0],), numpy.inf)
+    # Only edges near the sampled points can be close enough
+    near = numpy.all((numpy.minimum(starts,ends) <= sample_pts.max(axis=0)+max_gap)
+        & (numpy.maximum(starts,ends) >= sample_pts.min(axis=0)-max_gap), axis=1)
+    starts = starts[near,:]
+    if starts.shape[0] == 0:
+        return gap
+    tang = ends[near,:]-starts
+    # Solve sample + dist*normal = start + frac*tang for every point and edge
+    det = tang[:,0]*normal[1] - tang[:,1]*normal[0]
+    delta_r = starts[:,0] - sample_pts[:,0,numpy.newaxis]
+    delta_z = starts[:,1] - sample_pts[:,1,numpy.newaxis]
+    with numpy.errstate(divide='ignore', invalid='ignore'):
+        dist = numpy.abs((tang[:,0]*delta_z - tang[:,1]*delta_r)/det)
+        frac = (normal[0]*delta_z - normal[1]*delta_r)/det
+    valid = (frac >= 0.0) & (frac <= 1.0) & (dist > 1.E-6*max_gap) & (dist <= max_gap)
+    return numpy.where(valid,dist,numpy.inf).min(axis=1)
+
+
+class _GmshSizeField:
+    '''! Target mesh size for GMSH, growing linearly away from region boundaries
+
+    On each boundary edge the size is the smallest of the target sizes of the regions on either side, the
+    length of the edge and `gap_factor` times the distance to a facing boundary. Elsewhere it is the smallest of
+    (boundary size) + `growth`*(distance to that point on the boundary), limited to the target size of the region.
+    '''
+    def __init__(self,pts,edges,edge_dx,face_dx,growth,gap_factor,min_size,max_grid=2.E6):
+        '''! Tabulate size field on a uniform grid
+
+        @param pts Boundary vertices [np,2]
+        @param edges Boundary edges [ne,2]
+        @param edge_dx Target size on each edge [ne]
+        @param face_dx Target size in each face [nf]
+        @param growth Increase in mesh size per unit distance from a boundary
+        @param gap_factor Largest size on a boundary, relative to the distance to a facing boundary (0 to disable)
+        @param min_size Smallest size to request
+        @param max_grid Maximum number of grid points
+        '''
+        from scipy.ndimage import distance_transform_edt
+        self._edge_dx = edge_dx
+        self._face_dx = face_dx
+        starts = pts[edges[:,0],:]
+        ends = pts[edges[:,1],:]
+        lengths = numpy.linalg.norm(ends-starts,axis=1)
+        edge_size = numpy.maximum(numpy.minimum(edge_dx,lengths),min_size)
+        self._origin = pts.min(axis=0)
+        extent = pts.max(axis=0)-self._origin
+        self._grid = max(edge_size.min(), numpy.sqrt(extent[0]*extent[1]/max_grid))
+        # Sample sizes along each edge
+        sample_pts = []
+        sample_sizes = []
+        for i in range(edges.shape[0]):
+            nsamp = int(numpy.ceil(lengths[i]/self._grid))+1
+            frac = numpy.linspace(0.0,1.0,nsamp)[:,numpy.newaxis]
+            pts_tmp = (1.0-frac)*starts[i,:] + frac*ends[i,:]
+            sizes_tmp = numpy.full((nsamp,), edge_size[i])
+            if (gap_factor > 0.0) and (edge_size[i] > min_size):
+                # Edges that meet this one are at a corner, not across a gap
+                others = numpy.all((edges != edges[i,0]) & (edges != edges[i,1]), axis=1)
+                tang = (ends[i,:]-starts[i,:])/lengths[i]
+                gap = _get_gap_width(pts_tmp,numpy.r_[-tang[1],tang[0]],edge_size[i]/gap_factor,starts[others,:],ends[others,:])
+                sizes_tmp = numpy.maximum(numpy.minimum(sizes_tmp,gap_factor*gap),min_size)
+            sample_pts.append(pts_tmp)
+            sample_sizes.append(sizes_tmp)
+        sample_pts = numpy.concatenate(sample_pts)
+        sample_sizes = numpy.concatenate(sample_sizes)
+        # Combine distance from boundary points of similar size, using the smallest size in each group
+        grid_shape = numpy.ceil(extent/self._grid).astype(numpy.int32)+2
+        grid_ind = numpy.rint((sample_pts-self._origin)/self._grid).astype(numpy.int32)
+        size_max = max(face_dx.max(),sample_sizes.max())
+        group = numpy.floor(numpy.log(sample_sizes/sample_sizes.min())/numpy.log(1.1)+1.E-6).astype(numpy.int32)
+        size = numpy.full(grid_shape, size_max)
+        for i in numpy.unique(group):
+            in_group = (group == i)
+            mask = numpy.ones(grid_shape, dtype=bool)
+            mask[grid_ind[in_group,0],grid_ind[in_group,1]] = False
+            size = numpy.minimum(size,sample_sizes[in_group].min() + growth*distance_transform_edt(mask,sampling=self._grid))
+        # Nested lists are much faster than arrays for the scalar access used by GMSH
+        self._size = size.tolist()
+
+    def __call__(self,dim,tag,x,y,z,lc):
+        '''! Get mesh size (GMSH mesh size callback)
+
+        @param dim Dimension of entity being meshed
+        @param tag Tag of entity being meshed
+        @param x R position
+        @param y Z position
+        @param z Unused
+        @param lc Unused
+        @result Target size
+        '''
+        u = (x-self._origin[0])/self._grid
+        v = (y-self._origin[1])/self._grid
+        i = min(max(int(u),0),len(self._size)-2)
+        j = min(max(int(v),0),len(self._size[0])-2)
+        u -= i
+        v -= j
+        size = (1.0-u)*((1.0-v)*self._size[i][j] + v*self._size[i][j+1]) \
+            + u*((1.0-v)*self._size[i+1][j] + v*self._size[i+1][j+1])
+        if dim == 2:
+            return float(min(size,self._face_dx[tag-1]))
+        if dim == 1:
+            return float(min(size,self._edge_dx[tag-1]))
+        return float(size)
+
+
+## Options for GMSH meshing and their default values (see @ref run_gmsh)
+gmsh_default_options = {
+    'growth': 0.7,
+    'gap_factor': 1.5,
+    'min_size': None,
+    'curve_tol': 0.01,
+    'algorithm': 6,
+    'smoothing': 5,
+    'verbosity': 2,
+    'show_gui': False
+}
+
+
+def run_gmsh(mesh,gmsh_options=None):
+    '''! Generate 2D mesh using the GMSH Python API
+
+    Meshes the same boundaries and region definitions as Triangle, but with a mesh size that varies smoothly:
+    cells are sized to each region boundary and grow at a fixed rate away from it, up to the target size of the
+    region. The size on a boundary is the smaller of the target sizes of the regions on either side. Available options are
+
+     - `growth`: Increase in cell size per unit distance from a boundary (default: 0.7). Smaller values give a
+       smoother mesh with more cells.
+     - `gap_factor`: Limits cell size along narrow gaps and thin regions to this many times their width
+       (default: 1.5, 0 to disable)
+     - `min_size`: Smallest cell size to request (default: 5% of the smallest target size). Edges in the
+       geometry shorter than this still produce smaller cells.
+     - `curve_tol`: Largest distance the mesh boundary can be from the input curves when removing points from them,
+       relative to the resolution there (default: 0.01, 0 to keep all points)
+     - `algorithm`: GMSH 2D meshing algorithm (default: 6, Frontal-Delaunay)
+     - `smoothing`: Number of smoothing passes (default: 5)
+     - `verbosity`: GMSH verbosity (default: 2, errors and warnings)
+     - `show_gui`: Show mesh in GMSH GUI after it is generated? (default: False)
+
+    @param mesh @ref Mesh object with region boundaries and definitions
+    @param gmsh_options Dictionary of options, overriding the defaults above
+    @result pts[np,2], tris[nc,3], regions[nc]
+    '''
+    try:
+        import gmsh
+    except ImportError as err:
+        raise ImportError('GMSH meshing requires the "gmsh" python package (pip install gmsh)') from err
+    options = _get_gmsh_options(gmsh_options)
+    print('Generating mesh with GMSH:')
+    # Get region and resolution for each face
+    pts, tris, face, face_edges = mesh.get_faces()
+    # Drop any edge with the same face on both sides, which does not bound anything
+    face_edges = [[edge for edge in edges if edge[::-1] not in set(edges)] for edges in face_edges]
+    face_reg = numpy.zeros((len(face_edges),), dtype=numpy.int32)
+    face_dx = numpy.zeros((len(face_edges),))
+    for reg_def in mesh._reg_defs:
+        itri = _find_triangle(pts[tris,:],reg_def[:2])
+        if itri >= 0:
+            face_reg[face[itri]] = int(reg_def[2])
+            face_dx[face[itri]] = numpy.sqrt(2.0*reg_def[3])
+    if numpy.any(face_reg <= 0):
+        raise ValueError('Meshing error: unclaimed region detected!')
+    # Build list of unique edges and the loops of edges bounding each face
+    edge_ids = {}
+    edge_dx = []
+    face_loops = []
+    for i, edges in enumerate(face_edges):
+        loops = _get_gmsh_loops(edges,pts)
+        for start, end in edges:
+            iedge = edge_ids.setdefault(_edge_key(start,end),len(edge_ids))
+            if iedge == len(edge_dx):
+                edge_dx.append(face_dx[i])
+            else:
+                edge_dx[iedge] = min(edge_dx[iedge],face_dx[i])
+        face_loops.append(loops)
+    edges = numpy.asarray(list(edge_ids.keys()))
+    min_size = options['min_size']
+    if min_size is None:
+        min_size = 0.05*face_dx.min()
+    size_field = _GmshSizeField(pts,edges,numpy.asarray(edge_dx),face_dx,options['growth'],options['gap_factor'],min_size)
+    # Use a separate model, and leave GMSH running if it was started by the caller
+    was_initialized = bool(gmsh.isInitialized())
+    if was_initialized:
+        last_model = gmsh.model.getCurrent()
+    else:
+        gmsh.initialize(readConfigFiles=False,interruptible=False)
+    set_options = {
+        'General.Verbosity': options['verbosity'],
+        'Mesh.MeshSizeExtendFromBoundary': 0,
+        'Mesh.MeshSizeFromPoints': 0,
+        'Mesh.MeshSizeFromCurvature': 0,
+        'Mesh.Algorithm': options['algorithm']
+    }
+    last_options = {key: gmsh.option.getNumber(key) for key in set_options}
+    try:
+        for key, value in set_options.items():
+            gmsh.option.setNumber(key,value)
+        gmsh.model.add('TokaMaker_mesh')
+        for i in numpy.unique(edges):
+            gmsh.model.geo.addPoint(pts[i,0],pts[i,1],0.0,tag=int(i)+1)
+        for i, edge in enumerate(edges):
+            gmsh.model.geo.addLine(int(edge[0])+1,int(edge[1])+1,tag=i+1)
+        for i, loops in enumerate(face_loops):
+            loop_tags = []
+            for loop in loops:
+                loop_edges = []
+                for start, end in zip(loop,loop[1:]+loop[:1]):
+                    key = _edge_key(start,end)
+                    loop_edges.append((edge_ids[key]+1)*(1 if key[0] == start else -1))
+                loop_tags.append(gmsh.model.geo.addCurveLoop(loop_edges))
+            gmsh.model.geo.addPlaneSurface(loop_tags,tag=i+1)
+        gmsh.model.geo.synchronize()
+        gmsh.model.mesh.setSizeCallback(size_field)
+        gmsh.model.mesh.generate(2)
+        if options['smoothing'] > 0:
+            gmsh.model.mesh.optimize('Laplace2D',niter=options['smoothing'])
+        if options['show_gui']:
+            gmsh.fltk.run()
+        # Retrieve mesh
+        node_tags, coords, _ = gmsh.model.mesh.getNodes()
+        lc = []
+        reg = []
+        for i in range(len(face_loops)):
+            _, cell_nodes = gmsh.model.mesh.getElementsByType(2,tag=i+1)
+            if len(cell_nodes) == 0:
+                raise ValueError('GMSH was unable to mesh the area around ({0:.4E}, {1:.4E})'.format(*pts[face_loops[i][0][0],:]))
+            lc.append(cell_nodes.reshape((-1,3)))
+            reg.append(numpy.full((lc[-1].shape[0],), face_reg[i], dtype=numpy.int32))
+    finally:
+        if was_initialized:
+            gmsh.model.mesh.removeSizeCallback()
+            if gmsh.model.getCurrent() == 'TokaMaker_mesh':
+                gmsh.model.remove()
+            gmsh.model.setCurrent(last_model)
+            for key, value in last_options.items():
+                gmsh.option.setNumber(key,value)
+        else:
+            gmsh.finalize()
+    # Convert node tags to indices, dropping any nodes that are not used by a cell
+    used_tags, lc = numpy.unique(numpy.concatenate(lc),return_inverse=True)
+    lc = lc.reshape((-1,3)).astype(numpy.int32)
+    reg = numpy.concatenate(reg)
+    order = numpy.argsort(node_tags)
+    r = coords.reshape((-1,3))[order[numpy.searchsorted(node_tags,used_tags,sorter=order)],:2]
+    # Orient cells counter-clockwise, as in Triangle
+    v1 = r[lc[:,1],:]-r[lc[:,0],:]
+    v2 = r[lc[:,2],:]-r[lc[:,0],:]
+    flip = (v1[:,0]*v2[:,1] - v1[:,1]*v2[:,0]) < 0.0
+    lc[flip,:] = lc[flip,:][:,[0,2,1]]
+    print('  # of points  = {0}'.format(r.shape[0]))
+    print('  # of cells   = {0}'.format(lc.shape[0]))
+    print('  # of regions = {0}'.format(reg.max()))
+    return r, lc, reg
+
+
+def _get_gmsh_options(gmsh_options):
+    '''! Get full set of GMSH options from user-specified values
+
+    @param gmsh_options Dictionary of options to override (see @ref run_gmsh)
+    @result Dictionary of options
+    '''
+    options = dict(gmsh_default_options)
+    for key, value in (gmsh_options or {}).items():
+        if key not in options:
+            raise KeyError('Unknown GMSH option "{0}", valid options are: {1}'.format(key,', '.join(options)))
+        options[key] = value
+    if options['growth'] <= 0.0:
+        raise ValueError('GMSH option "growth" must be greater than zero')
+    for key in ('gap_factor','curve_tol','min_size'):
+        if (options[key] is not None) and (options[key] < 0.0):
+            raise ValueError('GMSH option "{0}" must have a non-negative value'.format(key))
+    return options
+
+
 def run_cubit(cubit_path):
     '''! Run Cubit to generate 2D mesh
 
@@ -220,7 +548,7 @@ cubit.cmd('export Genesis "tMaker_cubit.g" overwrite block all')
 
 
 class gs_Domain:
-    '''! Grad-Sharvanov domain definitions for TokaMaker with Triangle library meshing'''
+    '''! Grad-Sharvanov domain definitions for TokaMaker with meshing using Triangle (default), GMSH, or Cubit'''
     def __init__(self,rextent=None,zextents=(None,None),rpad=1.2,zpad=(1.2,1.2),json_filename=None):
         '''! Create a new Grad-Shafranov domain
 
@@ -578,11 +906,25 @@ class gs_Domain:
                     last_kept = edge_pt[0]
         return numpy.asarray(contour)
 
-    def build_mesh(self,debug=False,merge_thresh=1.E-4,require_boundary=True,setup_only=False,cubit_path=None,cubit_gradation=1.05):
+    def build_mesh(self,debug=False,merge_thresh=1.E-4,require_boundary=True,setup_only=False,cubit_path=None,cubit_gradation=1.05,use_gmsh=False,gmsh_options=None):
         '''! Build mesh for specified domains
 
+        @param debug Print additional information on the merging of points and curves?
+        @param merge_thresh Distance threshold for merging nearby points
+        @param require_boundary Require a "boundary" region if any regions other than the plasma are defined?
+        @param setup_only Set up geometry only, without generating a mesh?
+        @param cubit_path Path to Cubit executable, used to generate the mesh if specified
+        @param cubit_gradation Surface gradation for meshing with Cubit
+        @param use_gmsh Use GMSH to generate the mesh? (requires the `gmsh` Python package)
+        @param gmsh_options Dictionary of options for meshing with GMSH (see @ref run_gmsh)
         @result Meshed representation (pts[np,2], tris[nc,3], regions[nc])
         '''
+        if use_gmsh:
+            if cubit_path is not None:
+                raise ValueError('Only one of "use_gmsh" and "cubit_path" can be specified')
+            gmsh_options = _get_gmsh_options(gmsh_options)
+        elif gmsh_options is not None:
+            raise ValueError('"gmsh_options" specified without "use_gmsh=True"')
         # Check for single plasma region
         if self.reg_type_counts['plasma'] == 0:
             raise ValueError('No plasma region specified')
@@ -659,9 +1001,18 @@ class gs_Domain:
                     raise ValueError('Meshing error: unclaimed region detected!')
                 return self._r, self._lc, self._reg
         else:
-            self.mesh = Mesh(self.regions,debug=debug,extra_reg_defs=self._extra_reg_defs,merge_thresh=merge_thresh)
+            curve_tol = None
+            if use_gmsh:
+                curve_tol = gmsh_options['curve_tol']
+            self.mesh = Mesh(self.regions,debug=debug,extra_reg_defs=self._extra_reg_defs,merge_thresh=merge_thresh,curve_tol=curve_tol)
             if not setup_only:
-                self._r, self._lc, self._reg = self.mesh.get_mesh()
+                if use_gmsh:
+                    self._r, self._lc, self._reg = run_gmsh(self.mesh,gmsh_options)
+                    for key, info in self.region_info.items():
+                        if not numpy.any(self._reg == info['id']):
+                            raise ValueError('Meshing error: no cells in region "{0}"!'.format(key))
+                else:
+                    self._r, self._lc, self._reg = self.mesh.get_mesh()
                 if self._reg.min() <= 0:
                     raise ValueError('Meshing error: unclaimed region detected!')
                 return self._r, self._lc, self._reg
@@ -932,13 +1283,54 @@ def _edge_key(ipt,jpt):
     return (min(ipt,jpt), max(ipt,jpt))
 
 
+def _simplify_curve(pts,tol):
+    '''! Remove points from a curve without moving it by more than a specified distance (Douglas-Peucker method)
+
+    The first and last points are always kept, and at least three distinct points are kept for a closed curve.
+
+    @param pts Points along curve [np,2]
+    @param tol Maximum distance between removed points and the simplified curve
+    @result Indices of points to keep
+    '''
+    npts = pts.shape[0]
+    keep = numpy.zeros((npts,), dtype=bool)
+    keep[[0,-1]] = True
+    stack = [(0,npts-1)]
+    if numpy.linalg.norm(pts[-1,:]-pts[0,:]) == 0.0 and npts > 4:
+        # Split a closed curve so that it cannot collapse
+        ifar = int(numpy.argmax(numpy.linalg.norm(pts-pts[0,:],axis=1)))
+        that = (pts[ifar,:]-pts[0,:])/numpy.linalg.norm(pts[ifar,:]-pts[0,:])
+        delta = pts-pts[0,:]
+        iside = int(numpy.argmax(numpy.abs(delta[:,0]*that[1]-delta[:,1]*that[0])))
+        corners = [0] + sorted([ifar,iside]) + [npts-1]
+        keep[corners] = True
+        stack = list(zip(corners[:-1],corners[1:]))
+    while len(stack) > 0:
+        i, j = stack.pop()
+        if j-i < 2:
+            continue
+        chord = pts[j,:]-pts[i,:]
+        delta = pts[i+1:j,:]-pts[i,:]
+        frac = numpy.clip(numpy.dot(delta,chord)/max(numpy.dot(chord,chord),1.E-300),0.0,1.0)
+        dist = numpy.linalg.norm(delta-frac[:,numpy.newaxis]*chord,axis=1)
+        if dist.max() > tol:
+            k = i+1+int(numpy.argmax(dist))
+            keep[k] = True
+            stack += [(i,k),(k,j)]
+    return numpy.nonzero(keep)[0]
+
+
 class Mesh:
-    '''! Mesh builder class for triangle library'''
-    def __init__(self,region_list,merge_thresh=1.E-4,debug=False,extra_reg_defs=None):
+    '''! Mesh builder class for Triangle library and GMSH'''
+    def __init__(self,region_list,merge_thresh=1.E-4,debug=False,extra_reg_defs=None,curve_tol=None):
         '''! Initialize Mesh builder object
 
         @param region_list List of @ref oftpy.Region objects that define mesh
         @param merge_thresh Distance threshold for merging nearby points
+        @param extra_reg_defs List of additional region definition points [x, y, id, area]
+        @param curve_tol If specified, curves are not resampled at the target resolution. Instead points are removed
+        only where this moves the curve by less than `curve_tol` times the target resolution (used for GMSH, which
+        places points along each curve itself).
         '''
         self._merge_thresh = merge_thresh
         self._unique_points = []
@@ -970,6 +1362,9 @@ class Mesh:
                 if len(chain) > 1:
                     chains.append(chain)
             reg_chains.append(chains)
+        # Add points to curves wherever a point on another curve touches them (eg. the corner of a coil partway
+        # along the wall of a vessel), so that edges lying along each other share their end points
+        reg_chains = [[self._add_touching_points(chain,merge_thresh) for chain in chains] for chains in reg_chains]
         # Record which region curve segments use each boundary edge
         edge_owners = {}
         for ireg, chains in enumerate(reg_chains):
@@ -1042,6 +1437,11 @@ class Mesh:
             dl = numpy.zeros(len(segment[0]))
             for i in range(len(segment[0])-1):
                 dl[i+1] = dl[i] + numpy.linalg.norm(pts_tmp[i+1,:]-pts_tmp[i,:])
+            if curve_tol is not None:
+                if dl[-1] < segment[2]:
+                    oft_warning("Small feature (dl={0:.2E}) detected at point {1} ({2}, {3})".format(dl[-1], segment[0][0], *pts_tmp[0,:]))
+                self._resampled_segments.append([segment[0][i] for i in _simplify_curve(pts_tmp,curve_tol*dx)])
+                continue
             if int(dl[-1]/dx) >= 2:
                 for dl_samp in numpy.linspace(0.0,dl[-1],int(dl[-1]/dx)+1)[1:-1]:
                     pts_out.append([
@@ -1073,15 +1473,81 @@ class Mesh:
         #
         print('  # of unique points    = {0}'.format(self._resampled_points.shape[0]))
         print('  # of unique segments  = {0}'.format(len(self._segments)))
+        self._faces = None
         # Build list of region definitions
         self._reg_defs = [] if extra_reg_defs is None else list(extra_reg_defs)
         self._reg_defs += self._get_face_markers(region_list,self._reg_defs)
 
+    def _add_touching_points(self,chain,merge_thresh):
+        '''! Add any existing points that lie along the edges of a curve to that curve
+
+        @param chain Indices of points along curve
+        @param merge_thresh Distance threshold for treating points as on an edge and as distinct from its ends
+        @result Indices of points along curve, including added points
+        '''
+        pts = numpy.asarray(self._unique_points)
+        chain_new = [chain[0]]
+        for i, j in zip(chain[:-1],chain[1:]):
+            edge = pts[j,:]-pts[i,:]
+            length = numpy.linalg.norm(edge)
+            that = edge/length
+            delta = pts-pts[i,:]
+            dist_along = numpy.dot(delta,that)
+            dist_normal = numpy.abs(that[0]*delta[:,1] - that[1]*delta[:,0])
+            touching = numpy.nonzero((dist_normal < merge_thresh) & (dist_along > merge_thresh) & (dist_along < length-merge_thresh))[0]
+            chain_new += [int(k) for k in touching[numpy.argsort(dist_along[touching])]]
+            chain_new.append(j)
+        return chain_new
+
+    def get_faces(self):
+        '''! Get the faces of the domain, the connected areas not separated by a segment
+
+        The segments are triangulated once without refinement and the triangles are grouped into faces.
+        Vertices are added wherever segments cross or touch.
+
+        @result Vertices [np,2], triangles [nc,3], face containing each triangle [nc], and the list of boundary
+        edges of each face, as (start, end) vertex pairs with the face on their left
+        '''
+        if self._faces is not None:
+            return self._faces
+        resampled_flat = []
+        for segment in self._resampled_segments:
+            resampled_flat += [[segment[i], segment[i+1]] for i in range(len(segment)-1)]
+        beta = run_triangle(dict(vertices=self._resampled_points, segments=resampled_flat, regions=numpy.zeros((0,4))),'pznQ')
+        tris = beta['triangles']
+        neighbors = beta['neighbors']
+        seg_edges = set()
+        for seg in beta['segments']:
+            seg_edges.add((min(seg), max(seg)))
+        face = -numpy.ones((tris.shape[0],), dtype=numpy.int32)
+        face_edges = []
+        for i in range(tris.shape[0]):
+            if face[i] >= 0:
+                continue
+            iface = len(face_edges)
+            face[i] = iface
+            edges = []
+            stack = [i]
+            while len(stack) > 0:
+                j = stack.pop()
+                for k in range(3):
+                    edge = (int(tris[j,(k+1) % 3]), int(tris[j,(k+2) % 3]))
+                    if _edge_key(*edge) in seg_edges:
+                        edges.append(edge)
+                        continue
+                    jn = neighbors[j,k]
+                    if (jn < 0) or (face[jn] >= 0):
+                        continue
+                    face[jn] = iface
+                    stack.append(jn)
+            face_edges.append(edges)
+        self._faces = (beta['vertices'], tris, face, face_edges)
+        return self._faces
+
     def _get_face_markers(self,region_list,point_defs):
         '''! Get one region marker point for every face of the domain not already marked
 
-        The segments are triangulated once without refinement and the triangles are grouped into faces,
-        the connected areas not separated by a segment. A face that contains one of `point_defs`
+        Faces are the connected areas not separated by a segment, see @ref Mesh.get_faces "get_faces()". A face that contains one of `point_defs`
         (eg. from `gs_Domain.add_enclosed()`) is left to that point. Every other face
         belongs to the innermost region contour that encloses it, the one enclosing the smallest area, and
         is marked at the centroid of its largest triangle, which is always strictly inside the face.
@@ -1094,40 +1560,8 @@ class Mesh:
         @param point_defs Existing region definitions [x, y, id, area] to leave in place
         @result List of region definitions [x, y, id, area], one per unmarked face
         '''
-        resampled_flat = []
-        for segment in self._resampled_segments:
-            resampled_flat += [[segment[i], segment[i+1]] for i in range(len(segment)-1)]
-        beta = run_triangle(dict(vertices=self._resampled_points, segments=resampled_flat, regions=numpy.zeros((0,4))),'pznQ')
-        pts = beta['vertices']
-        tris = beta['triangles']
-        neighbors = beta['neighbors']
-        seg_edges = set()
-        for seg in beta['segments']:
-            seg_edges.add((min(seg), max(seg)))
-        # Group triangles into faces bounded by segments, keeping the segment edges around each face
-        face = -numpy.ones((tris.shape[0],), dtype=numpy.int32)
-        face_edges = []
-        nfaces = 0
-        for i in range(tris.shape[0]):
-            if face[i] >= 0:
-                continue
-            face[i] = nfaces
-            face_edges.append(set())
-            stack = [i]
-            while len(stack) > 0:
-                j = stack.pop()
-                for k in range(3):
-                    edge = (tris[j,(k+1) % 3], tris[j,(k+2) % 3])
-                    edge = (min(edge), max(edge))
-                    if edge in seg_edges:
-                        face_edges[nfaces].add(edge)
-                        continue
-                    jn = neighbors[j,k]
-                    if (jn < 0) or (face[jn] >= 0):
-                        continue
-                    face[jn] = nfaces
-                    stack.append(jn)
-            nfaces += 1
+        pts, tris, face, face_edges = self.get_faces()
+        nfaces = len(face_edges)
         # Find the largest triangle in each face
         tri_pts = pts[tris,:]
         tri_area = 0.5*numpy.abs((tri_pts[:,1,0]-tri_pts[:,0,0])*(tri_pts[:,2,1]-tri_pts[:,0,1])
@@ -1157,7 +1591,7 @@ class Mesh:
             edge_set = set([(min(edge), max(edge)) for edge in edges])
             for iface in range(nfaces):
                 face_in_region[ireg,iface] = _point_in_edges(edge_pts,face_pts[iface,:])
-                face_on_region[ireg,iface] = not edge_set.isdisjoint(face_edges[iface])
+                face_on_region[ireg,iface] = not edge_set.isdisjoint([_edge_key(*edge) for edge in face_edges[iface]])
         region_areas = numpy.dot(face_in_region,face_area)
         # Assign remaining faces to their innermost enclosing region contour, if the face touches that contour
         reg_defs = []

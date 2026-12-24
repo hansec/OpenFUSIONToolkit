@@ -379,3 +379,175 @@ def test_rejoining_shared_edges(conductors,gap_point,gap_area):
         assert result['areas'][name.upper()] == pytest.approx(polygon_area(pts), rel=1.E-10)
         cond_area += polygon_area(pts)
     assert result['areas']['AIR'] == pytest.approx(result['box_area']-plasma_area-gap_area-cond_area, rel=1.E-10)
+
+
+def get_cell_sizes(r, lc):
+    '''Cell centers and sizes (side of the equilateral triangle with the same area)'''
+    verts = r[lc,:]
+    area = 0.5*((verts[:,1,0]-verts[:,0,0])*(verts[:,2,1]-verts[:,0,1])
+        - (verts[:,2,0]-verts[:,0,0])*(verts[:,1,1]-verts[:,0,1]))
+    return verts.mean(axis=1), np.sqrt(4.0*np.abs(area)/np.sqrt(3.0)), area
+
+
+def build_nested_domain(wall_dx=0.1):
+    '''Plasma inside a vessel with a wide vacuum gap, a coil touching the vessel, and a pocket between two
+    conductors defined with `add_enclosed()`. The plasma and vessel, on either side of the gap, are meshed at `wall_dx`.'''
+    gs_mesh = gs_Domain(rextent=3.0, zextents=[-1.6,1.6])
+    gs_mesh.define_region('air',0.3,'boundary')
+    gs_mesh.define_region('plasma',wall_dx,'plasma')
+    gs_mesh.define_region('vac',0.2,'vacuum')
+    gs_mesh.define_region('vv',wall_dx,'conductor',eta=1.E-6)
+    gs_mesh.define_region('coil',0.05,'coil')
+    gs_mesh.define_region('plate',0.05,'conductor',eta=1.E-6)
+    gs_mesh.define_region('pocket',0.05,'vacuum')
+    theta = np.linspace(0.0,2.0*np.pi,200,endpoint=False)
+    gs_mesh.add_polygon(np.vstack((0.9+0.2*np.cos(theta),0.2*np.sin(theta))).T,'plasma',parent_name='vac')
+    gs_mesh.add_annulus(nested_inner,'vac',nested_outer,'vv',parent_name='air')
+    gs_mesh.add_polygon(nested_coil,'coil',parent_name='air')
+    gs_mesh.add_polygon(nested_plate,'plate',parent_name='air')
+    gs_mesh.add_enclosed([2.5,0.8],'pocket')
+    return gs_mesh
+
+
+nested_inner = np.array([[0.3,-1.0],[2.1,-1.0],[2.1,1.0],[0.3,1.0]])
+nested_outer = np.array([[0.2,-1.1],[2.2,-1.1],[2.2,1.1],[0.2,1.1]])
+nested_coil = np.array([[2.2,-0.2],[2.4,-0.2],[2.4,0.2],[2.2,0.2]])
+# C-shaped plate, closed off by the vessel wall, around the pocket
+nested_plate = np.array([[2.2,0.6],[2.7,0.6],[2.7,1.0],[2.2,1.0],[2.2,0.95],[2.65,0.95],[2.65,0.65],[2.2,0.65]])
+
+
+@pytest.mark.coverage
+def test_gmsh_region_areas():
+    '''GMSH must assign every region of a nested geometry correctly and give a conforming, counter-clockwise mesh'''
+    pytest.importorskip('gmsh')
+    gs_mesh = build_nested_domain()
+    r, lc, reg = gs_mesh.build_mesh(use_gmsh=True,gmsh_options={'verbosity': 0})
+    _, _, area = get_cell_sizes(r,lc)
+    assert area.min() > 0.0
+    assert np.array_equal(np.unique(lc),np.arange(r.shape[0]))
+    # Each edge is shared by at most two cells, with no overlaps, gaps or hanging nodes (Euler characteristic of 1)
+    edges = np.sort(np.concatenate((lc[:,[0,1]],lc[:,[1,2]],lc[:,[2,0]])),axis=1)
+    edges, counts = np.unique(edges,axis=0,return_counts=True)
+    assert counts.max() == 2
+    assert r.shape[0]-edges.shape[0]+lc.shape[0] == 1
+    areas = {key: area[reg == info['id']].sum() for key, info in gs_mesh.region_info.items()}
+    vv_area = polygon_area(nested_outer)-polygon_area(nested_inner)
+    assert areas['VV'] == pytest.approx(vv_area, rel=1.E-10)
+    assert areas['COIL'] == pytest.approx(polygon_area(nested_coil), rel=1.E-10)
+    assert areas['PLATE'] == pytest.approx(polygon_area(nested_plate), rel=1.E-10)
+    assert areas['POCKET'] == pytest.approx(0.45*0.3, rel=1.E-10)
+    # The plasma is a finely sampled circle, whose points are thinned to within `curve_tol` of the target size
+    assert areas['PLASMA'] == pytest.approx(np.pi*0.2**2, rel=2.E-2)
+    assert areas['VAC'] == pytest.approx(polygon_area(nested_inner)-areas['PLASMA'], rel=1.E-10)
+    assert area.sum() == pytest.approx(3.0*3.2, rel=1.E-10)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize('case', SHARED_SEGMENT_CASES.keys())
+def test_gmsh_shared_segments(case):
+    '''GMSH must handle regions sharing part of a boundary, and pockets that touch at a point'''
+    pytest.importorskip('gmsh')
+    geom = SHARED_SEGMENT_CASES[case]
+    gs_mesh = gs_Domain(rextent=2.0, zextents=[-1.0, 1.0])
+    gs_mesh.define_region('air',0.1,'boundary')
+    gs_mesh.define_region('plasma',0.02,'plasma')
+    gs_mesh.add_rectangle(0.5,0.0,0.2,0.2,'plasma')
+    for name in ('A', 'B'):
+        gs_mesh.define_region(name,0.02,'conductor',eta=1.E-6)
+        gs_mesh.add_polygon(geom[name],name)
+    if 'pocket' in geom:
+        # Without a region for the pocket meshing must fail, as with Triangle
+        with pytest.raises(ValueError, match='unclaimed region'):
+            gs_mesh.build_mesh(use_gmsh=True)
+        gs_mesh.define_region('pocket',0.02,'vacuum')
+        gs_mesh.add_enclosed(np.mean(geom['pocket'],axis=0),'pocket')
+    r, lc, reg = gs_mesh.build_mesh(use_gmsh=True,gmsh_options={'verbosity': 0})
+    _, _, area = get_cell_sizes(r,lc)
+    for name, contour in geom.items():
+        assert area[reg == gs_mesh.region_info[name.upper()]['id']].sum() == pytest.approx(polygon_area(contour), rel=1.E-10)
+
+
+@pytest.mark.coverage
+def test_gmsh_size_grading():
+    '''Cells must match the finer of the two regions' `dx` on a shared boundary and grow to the region's own `dx`
+    in its interior, at the requested rate'''
+    pytest.importorskip('gmsh')
+    ncells = {}
+    for growth in (0.3, 0.7):
+        gs_mesh = build_nested_domain(wall_dx=0.02)
+        r, lc, reg = gs_mesh.build_mesh(use_gmsh=True,gmsh_options={'verbosity': 0, 'growth': growth})
+        centers, sizes, _ = get_cell_sizes(r,lc)
+        in_vac = (reg == gs_mesh.region_info['VAC']['id'])
+        dist = np.minimum.reduce((
+            np.hypot(centers[:,0]-0.9,centers[:,1])-0.2, centers[:,0]-0.3, 2.1-centers[:,0], 1.0-np.abs(centers[:,1])
+        ))
+        assert np.median(sizes[in_vac & (dist < 0.015)]) == pytest.approx(0.02, rel=0.25)
+        # Size at distance d from the boundary should be close to 0.02 + growth*d, and never above dx
+        for dtest in (0.1, 0.2):
+            ring = in_vac & (np.abs(dist-dtest) < 0.02)
+            assert np.median(sizes[ring]) == pytest.approx(0.02+growth*dtest, rel=0.25)
+        assert sizes[in_vac].max() < 1.5*0.2
+        # The finer regions keep their own size throughout
+        for name in ('PLASMA', 'VV'):
+            assert np.median(sizes[reg == gs_mesh.region_info[name]['id']]) == pytest.approx(0.02, rel=0.25)
+        ncells[growth] = np.count_nonzero(in_vac)
+    assert ncells[0.3] > ncells[0.7]
+
+
+@pytest.mark.coverage
+def test_gmsh_existing_session():
+    '''Meshing must leave a GMSH session started by the caller running, with its model and options unchanged'''
+    gmsh = pytest.importorskip('gmsh')
+    gmsh.initialize(interruptible=False)
+    try:
+        gmsh.model.add('user_model')
+        gmsh.option.setNumber('Mesh.Algorithm',5)
+        build_nested_domain().build_mesh(use_gmsh=True,gmsh_options={'verbosity': 0})
+        assert gmsh.isInitialized()
+        assert gmsh.model.getCurrent() == 'user_model'
+        assert 'TokaMaker_mesh' not in gmsh.model.list()
+        assert gmsh.option.getNumber('Mesh.Algorithm') == 5
+    finally:
+        gmsh.finalize()
+
+
+def run_touching_mesh(use_gmsh,vac_dx,mp_q):
+    '''Mesh the nested domain, where the coil and plate touch the vessel wall away from its corners'''
+    gs_mesh = build_nested_domain()
+    for region in gs_mesh.regions:
+        region._dx_curve = min(region._dx_curve,vac_dx)
+    r, lc, reg = gs_mesh.build_mesh(use_gmsh=use_gmsh)
+    _, _, area = get_cell_sizes(r,lc)
+    mp_q.put({key: float(area[reg == info['id']].sum()) for key, info in gs_mesh.region_info.items()})
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize('use_gmsh', (False, True))
+@pytest.mark.parametrize('vac_dx', (0.2, 0.05, 0.02))
+def test_touching_regions(use_gmsh,vac_dx):
+    '''Regions that touch the middle of another region's edge, with no matching point on it, must mesh correctly.
+
+    Previously the overlapping edges were resampled separately, which could crash the Triangle library.
+    '''
+    if use_gmsh:
+        pytest.importorskip('gmsh')
+    areas = mp_run(run_touching_mesh,(use_gmsh,vac_dx))
+    assert areas is not None, 'Meshing failed or crashed'
+    assert areas['VV'] == pytest.approx(polygon_area(nested_outer)-polygon_area(nested_inner), rel=1.E-10)
+    assert areas['COIL'] == pytest.approx(polygon_area(nested_coil), rel=1.E-10)
+    assert areas['PLATE'] == pytest.approx(polygon_area(nested_plate), rel=1.E-10)
+    assert areas['POCKET'] == pytest.approx(0.45*0.3, rel=1.E-10)
+
+
+@pytest.mark.coverage
+def test_gmsh_options():
+    '''Invalid meshing options must raise an error'''
+    gs_mesh = build_nested_domain()
+    with pytest.raises(KeyError, match='Unknown GMSH option'):
+        gs_mesh.build_mesh(use_gmsh=True,gmsh_options={'grwoth': 0.5},setup_only=True)
+    with pytest.raises(ValueError, match='growth'):
+        gs_mesh.build_mesh(use_gmsh=True,gmsh_options={'growth': 0.0},setup_only=True)
+    with pytest.raises(ValueError, match='use_gmsh'):
+        gs_mesh.build_mesh(gmsh_options={'growth': 0.5},setup_only=True)
+    with pytest.raises(ValueError, match='Only one'):
+        gs_mesh.build_mesh(use_gmsh=True,cubit_path='cubit',setup_only=True)

@@ -46,6 +46,7 @@ OFT_ThinCurr_mesh_tool = "OpenFUSIONToolkit.ThinCurr._mesh_cli:script_entry"
 
 [project.optional-dependencies]
 viz = ["pyvista"]
+gmsh = ["gmsh"]
 
 [tool.setuptools.package-data]
 OpenFUSIONToolkit = ["lib*"]
