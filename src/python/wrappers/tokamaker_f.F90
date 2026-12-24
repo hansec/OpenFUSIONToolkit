@@ -171,15 +171,23 @@ END SUBROUTINE tokamaker_equil_copy
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_equil_set(tMaker_ptr,new_equil_ptr,eq_idx,error_str) BIND(C,NAME="tokamaker_equil_set")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
-TYPE(c_ptr), VALUE, INTENT(in) :: new_equil_ptr !< Pointer to old equilibrium object
+TYPE(c_ptr), VALUE, INTENT(in) :: new_equil_ptr !< Pointer to new equilibrium object
 CHARACTER(KIND=c_char), OPTIONAL, INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 TYPE(gs_equil), POINTER :: new_equil
-INTEGER(i4), VALUE, INTENT(in) :: eq_idx
+INTEGER(i4), VALUE, INTENT(in) :: eq_idx !< Index of equilibrium object (starting from 1)
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(.NOT.ASSOCIATED(tMaker_obj%gs_equils))THEN
+  IF(PRESENT(error_str))CALL copy_string('TokaMaker object not setup',error_str)
+  RETURN
+END IF
+IF((eq_idx<1).OR.(eq_idx>tMaker_obj%n_eq))THEN
+  IF(PRESENT(error_str))CALL copy_string('Equilibrium index out of range',error_str)
+  RETURN
+END IF
 IF(.NOT.tokamaker_equil_ccast(new_equil_ptr,new_equil,error_str))RETURN
 !---Release any solver in use, while the equilibrium being replaced still exists
-CALL tMaker_obj%device%gs_solvers(eq_idx)%delete(tMaker_obj%gs_equils(eq_idx)%eq)
+IF(ASSOCIATED(tMaker_obj%gs_equils(eq_idx)%eq))CALL tMaker_obj%device%gs_solvers(eq_idx)%delete(tMaker_obj%gs_equils(eq_idx)%eq)
 tMaker_obj%gs_equils(eq_idx)%eq=>new_equil
 END SUBROUTINE tokamaker_equil_set
 !---------------------------------------------------------------------------------
@@ -219,19 +227,29 @@ CALL c_f_pointer(tMaker_equil_cptr,tMaker_equil_obj)
 success=.TRUE.
 END FUNCTION tokamaker_equil_ccast
 !---------------------------------------------------------------------------------
-!> Require TokaMaker wrapper object to have TokaMaker equilibrium object allocated
+!> Require TokaMaker wrapper object to have a given TokaMaker equilibrium object allocated
 !---------------------------------------------------------------------------------
-FUNCTION tokamaker_require_equil(tMaker_obj,error_str) RESULT(success)
-TYPE(tokamaker_instance), INTENT(in) :: tMaker_obj
+FUNCTION tokamaker_require_equil(tMaker_obj,error_str,eq_idx) RESULT(success)
+TYPE(tokamaker_instance), INTENT(in) :: tMaker_obj !< TokaMaker object
 CHARACTER(KIND=c_char), OPTIONAL, INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-LOGICAL :: success
+INTEGER(i4), OPTIONAL, INTENT(in) :: eq_idx !< Index of equilibrium object, starting from 1 (default: 1)
+LOGICAL :: success !< Is the equilibrium object available?
+INTEGER(i4) :: idx
 !---Clear error flag
 IF(PRESENT(error_str))CALL copy_string('',error_str)
-success=ASSOCIATED(tMaker_obj%gs_equils)
-IF(success)success=ASSOCIATED(tMaker_obj%gs_equils(1)%eq)
-IF(.NOT.success)THEN
+success=.FALSE.
+IF(.NOT.ASSOCIATED(tMaker_obj%gs_equils))THEN
   IF(PRESENT(error_str))CALL copy_string('Equilibrium object not allocated',error_str)
+  RETURN
 END IF
+idx=1
+IF(PRESENT(eq_idx))idx=eq_idx
+IF((idx<1).OR.(idx>tMaker_obj%n_eq))THEN
+  IF(PRESENT(error_str))CALL copy_string('Equilibrium index out of range',error_str)
+  RETURN
+END IF
+success=ASSOCIATED(tMaker_obj%gs_equils(idx)%eq)
+IF((.NOT.success).AND.PRESENT(error_str))CALL copy_string('Equilibrium object not allocated',error_str)
 END FUNCTION tokamaker_require_equil
 !---------------------------------------------------------------------------------
 !> Require TokaMaker wrapper object to have TokaMaker time-dependent solver object allocated
@@ -442,14 +460,15 @@ fe_ptr=C_NULL_PTR
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 
 !------------------------------------------------------------------------------
-! Allocate GS equilibria
+! Allocate list of equilibria (set later by tokamaker_equil_set)
 !------------------------------------------------------------------------------
+IF(n_eq<1)THEN
+  CALL copy_string('Number of equilibria must be at least 1',error_str)
+  RETURN
+END IF
 tMaker_obj%n_eq = n_eq
 tMaker_obj%device%n_eq = n_eq
 ALLOCATE(tMaker_obj%gs_equils(n_eq))
-DO i=1, n_eq
-  ALLOCATE(tMaker_obj%gs_equils(i)%eq)
-END DO
 tMaker_obj%step = 1
 
 !------------------------------------------------------------------------------
@@ -507,9 +526,6 @@ DO i=1,tMaker_obj%device%nlimiter_pts
   RETURN
 END DO
 CALL tMaker_obj%device%init()
-! ALLOCATE(tMaker_obj%gs_equil)
-! tMaker_obj%gs_equils(eq_idx)%eq%mode=tMaker_obj%mode
-! CALL tMaker_obj%gs_equils(eq_idx)%eq%new(tMaker_obj%device)
 ! IF(tMaker_obj%gs%dipole_mode)THEN
 !   tMaker_obj%gs%dipole_a=0.d0
 !   CALL create_dipole_b0_prof(tMaker_obj%gs%dipole_B0,64)
@@ -861,13 +877,13 @@ REAL(c_double), VALUE, INTENT(in) :: a !< Minor radius
 REAL(c_double), VALUE, INTENT(in) :: kappa !< Elongation
 REAL(c_double), VALUE, INTENT(in) :: delta !< Triangularity
 TYPE(c_ptr), VALUE, INTENT(in) :: rhs_source !< Current source term (optional)
-INTEGER(i4), VALUE, INTENT(in) :: eq_idx
+INTEGER(i4), VALUE, INTENT(in) :: eq_idx !< Index of equilibrium object (starting from 1)
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 INTEGER(i4) :: ierr
 REAL(8), POINTER, DIMENSION(:) :: rhs_tmp
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
-IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str,eq_idx))RETURN
 IF(.NOT.tokamaker_require_mirror_lim(tMaker_obj%device,error_str))RETURN
 !---Release any solver in use, so that it is set up again from the new flux
 CALL tMaker_obj%device%gs_solvers(eq_idx)%delete(tMaker_obj%gs_equils(eq_idx)%eq)
@@ -944,9 +960,14 @@ END SUBROUTINE tokamaker_solve
 !! The solver of each equilibrium is set up from its current state on the first call after it was released,
 !! which happens on setup, @ref tokamaker_init_psi, @ref tokamaker_equil_set, @ref tokamaker_set_saddles and
 !! (for the first equilibrium) any regular solve
+!!
+!! By default every equilibrium is stepped, as inputs may have been changed since the last call to couple
+!! the equilibria. With `skip_converged` equilibria that converged on an earlier call are left unchanged
+!! until their solver is released
 !---------------------------------------------------------------------------------
-SUBROUTINE tokamaker_multistep(tMaker_ptr,sim_converged,error_str) BIND(C,NAME="tokamaker_multistep")
+SUBROUTINE tokamaker_multistep(tMaker_ptr,skip_converged,sim_converged,error_str) BIND(C,NAME="tokamaker_multistep")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+LOGICAL(c_bool), VALUE, INTENT(in) :: skip_converged !< Skip equilibria that have already converged?
 LOGICAL(c_bool), INTENT(out) :: sim_converged !< Have all equilibria converged?
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 INTEGER(i4) :: i,step_err
@@ -959,6 +980,7 @@ IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
 IF(.NOT.ANY(tMaker_obj%device%gs_solvers%initialized))tMaker_obj%step=1
 sim_converged=.TRUE.
 DO i=1,tMaker_obj%n_eq
+  IF(skip_converged.AND.tMaker_obj%device%gs_solvers(i)%converged)CYCLE
   step_err=0
   step_converged=.FALSE.
   IF(.NOT.tMaker_obj%device%gs_solvers(i)%initialized)THEN
@@ -2309,11 +2331,9 @@ tMaker_obj%device%lcfs_rule=settings%lcfs_rule
 tMaker_obj%mode=settings%mode
 
 IF(ASSOCIATED(tMaker_obj%gs_equils))THEN
-  IF(ASSOCIATED(tMaker_obj%gs_equils(1)%eq))THEN
-    DO i=1, tMaker_obj%n_eq
-      tMaker_obj%gs_equils(i)%eq%mode=tMaker_obj%mode
-    END DO
-  END IF
+  DO i=1,tMaker_obj%n_eq
+    IF(ASSOCIATED(tMaker_obj%gs_equils(i)%eq))tMaker_obj%gs_equils(i)%eq%mode=tMaker_obj%mode
+  END DO
 END IF
 
 IF((.NOT.tMaker_obj%device%dipole_mode).AND.settings%dipole_mode)CALL oft_warn("TokaMaker's dipole functionality is experimental, use with caution and report bugs")
@@ -2404,11 +2424,11 @@ REAL(c_double), VALUE, INTENT(in) :: estore_target !< Target stored energy [J]
 REAL(c_double), VALUE, INTENT(in) :: dflux_target !< Target dflux [Wb]
 REAL(c_double), VALUE, INTENT(in) :: R0_target !< Target major radius for magnetic axis
 REAL(c_double), VALUE, INTENT(in) :: Z0_target !< Target vertical position for magnetic axis
-INTEGER(i4), VALUE,  INTENT(in) :: eq_idx
+INTEGER(i4), VALUE,  INTENT(in) :: eq_idx !< Index of equilibrium object (starting from 1)
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
-IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str,eq_idx))RETURN
 tMaker_obj%gs_equils(eq_idx)%eq%R0_target=R0_target
 tMaker_obj%gs_equils(eq_idx)%eq%Z0_target=Z0_target
 tMaker_obj%gs_equils(eq_idx)%eq%pax_target=pax_target*mu0
@@ -2426,12 +2446,12 @@ END SUBROUTINE tokamaker_set_targets
 SUBROUTINE tokamaker_get_targets(tMaker_ptr,targets,eq_idx,error_str) BIND(C,NAME="tokamaker_get_targets")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< TokaMaker instance
 REAL(c_double), INTENT(out) :: targets(7) !< Ip, Ip_ratio, pax, estore, dflux, R0, Z0 targets
-INTEGER(i4), VALUE, INTENT(in) :: eq_idx !< Index of equilibrium object
+INTEGER(i4), VALUE, INTENT(in) :: eq_idx !< Index of equilibrium object (starting from 1)
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 targets=-1.d99
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
-IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str,eq_idx))RETURN
 ASSOCIATE(eq=>tMaker_obj%gs_equils(eq_idx)%eq)
 IF(eq%Ip_target>0.d0)targets(1)=eq%Ip_target/mu0
 IF(eq%Ip_ratio_target>-1.d98)targets(2)=eq%Ip_ratio_target
@@ -2452,11 +2472,11 @@ REAL(c_double), INTENT(in) :: targets(2,ntargets) !< Isoflux target locations
 REAL(c_double), INTENT(in) :: ref_points(2,ntargets) !< Reference points for isoflux targets
 REAL(c_double), INTENT(in) :: weights(ntargets) !< Weights for isoflux targets
 REAL(c_double), VALUE, INTENT(in) :: grad_wt_lim !< Limit on gradient-based weighting (negative to disable)
-INTEGER(i4), VALUE, INTENT(in) :: eq_idx
+INTEGER(i4), VALUE, INTENT(in) :: eq_idx !< Index of equilibrium object (starting from 1)
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
-IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str,eq_idx))RETURN
 IF(ASSOCIATED(tMaker_obj%gs_equils(eq_idx)%eq%isoflux_targets))DEALLOCATE(tMaker_obj%gs_equils(eq_idx)%eq%isoflux_targets)
 tMaker_obj%gs_equils(eq_idx)%eq%isoflux_ntargets=ntargets
 IF(ntargets>0)THEN
@@ -2479,11 +2499,11 @@ REAL(c_double), INTENT(in) :: locations(2,ntargets) !< Flux target locations
 REAL(c_double), INTENT(in) :: targets(ntargets) !< Flux target values
 REAL(c_double), INTENT(in) :: weights(ntargets) !< Weights for flux targets
 REAL(c_double), VALUE, INTENT(in) :: grad_wt_lim !< Limit on gradient-based weighting (negative to disable)
-INTEGER(c_int), VALUE, INTENT(in) :: eq_idx
+INTEGER(c_int), VALUE, INTENT(in) :: eq_idx !< Index of equilibrium object (starting from 1)
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
-IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str,eq_idx))RETURN
 IF(ASSOCIATED(tMaker_obj%gs_equils(eq_idx)%eq%flux_targets))DEALLOCATE(tMaker_obj%gs_equils(eq_idx)%eq%flux_targets)
 tMaker_obj%gs_equils(eq_idx)%eq%flux_ntargets=ntargets
 IF(ntargets>0)THEN
@@ -2502,7 +2522,7 @@ END SUBROUTINE tokamaker_set_flux
 SUBROUTINE tokamaker_set_mirnov(tMaker_ptr,locations,norms,targets,weights,ntargets,eq_idx,error_str) BIND(C,NAME="tokamaker_set_mirnov")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< TokaMaker instance
 INTEGER(c_int), VALUE, INTENT(in) :: ntargets !< Number of Mirnov target points
-INTEGER(c_int), VALUE, INTENT(in) :: eq_idx !< Eq index
+INTEGER(c_int), VALUE, INTENT(in) :: eq_idx !< Index of equilibrium object (starting from 1)
 REAL(c_double), INTENT(in) :: locations(2,ntargets) !< Mirnov target locations
 REAL(c_double), INTENT(in) :: norms(2,ntargets) !< Mirnov target normals
 REAL(c_double), INTENT(in) :: targets(ntargets) !< Mirnov target values
@@ -2511,7 +2531,7 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 INTEGER :: i
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
-IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str,eq_idx))RETURN
 IF(ASSOCIATED(tMaker_obj%gs_equils(eq_idx)%eq%mirnov_targets))DEALLOCATE(tMaker_obj%gs_equils(eq_idx)%eq%mirnov_targets)
 tMaker_obj%gs_equils(eq_idx)%eq%mirnov_ntargets=ntargets
 IF(ntargets>0)THEN
@@ -2530,11 +2550,11 @@ TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< TokaMaker instance
 INTEGER(c_int), VALUE, INTENT(in) :: ntargets !< Number of saddle point target points
 REAL(c_double), INTENT(in) :: targets(2,ntargets) !< Saddle point target locations
 REAL(c_double), INTENT(in) :: weights(ntargets) !< Weights for saddle point targets
-INTEGER(c_int), VALUE, INTENT(in) :: eq_idx
+INTEGER(c_int), VALUE, INTENT(in) :: eq_idx !< Index of equilibrium object (starting from 1)
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error information
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
-IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str,eq_idx))RETURN
 !---Release any solver in use, as it may have added a temporary saddle target
 CALL tMaker_obj%device%gs_solvers(eq_idx)%delete(tMaker_obj%gs_equils(eq_idx)%eq)
 IF(ASSOCIATED(tMaker_obj%gs_equils(eq_idx)%eq%saddle_targets))DEALLOCATE(tMaker_obj%gs_equils(eq_idx)%eq%saddle_targets)
@@ -2551,14 +2571,14 @@ END SUBROUTINE tokamaker_set_saddles
 SUBROUTINE tokamaker_set_coil_currents(tMaker_ptr,currents,eq_idx,error_str) BIND(C,NAME="tokamaker_set_coil_currents")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< TokaMaker instance
 TYPE(c_ptr), VALUE, INTENT(in) :: currents !< Coil currents [A]
-INTEGER(c_int), VALUE, INTENT(in) :: eq_idx
+INTEGER(c_int), VALUE, INTENT(in) :: eq_idx !< Index of equilibrium object (starting from 1)
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error information
 INTEGER(4) :: i
 REAL(8) :: curr
 REAL(8), POINTER, DIMENSION(:) :: vals_tmp
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
-IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str,eq_idx))RETURN
 CALL c_f_pointer(currents, vals_tmp, [tMaker_obj%device%ncoils])
 tMaker_obj%gs_equils(eq_idx)%eq%coil_currs = vals_tmp*mu0
 tMaker_obj%gs_equils(eq_idx)%eq%vcontrol_val = 0.d0
@@ -2572,13 +2592,13 @@ INTEGER(c_int), VALUE, INTENT(in) :: nregularize !< Number of regularization ter
 TYPE(c_ptr), VALUE, INTENT(in) :: coil_reg_mat !< Regularization matrix for coil currents
 TYPE(c_ptr), VALUE, INTENT(in) :: coil_reg_targets !< Target values for regularization
 TYPE(c_ptr), VALUE, INTENT(in) :: coil_reg_weights !< Weights for regularization terms
-INTEGER(i4), VALUE, INTENT(in) :: eq_idx
+INTEGER(i4), VALUE, INTENT(in) :: eq_idx !< Index of equilibrium object (starting from 1)
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error information
 REAL(8), POINTER, DIMENSION(:,:) :: vals_tmp
 INTEGER(4) :: i
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
-IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str,eq_idx))RETURN
 IF(ASSOCIATED(tMaker_obj%gs_equils(eq_idx)%eq%coil_reg_mat))DEALLOCATE(tMaker_obj%gs_equils(eq_idx)%eq%coil_reg_mat,tMaker_obj%gs_equils(eq_idx)%eq%coil_reg_targets)
 tMaker_obj%gs_equils(eq_idx)%eq%nregularize=nregularize
 ALLOCATE(tMaker_obj%gs_equils(eq_idx)%eq%coil_reg_mat(tMaker_obj%gs_equils(eq_idx)%eq%nregularize,tMaker_obj%device%ncoils+1))

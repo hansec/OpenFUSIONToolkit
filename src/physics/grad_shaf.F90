@@ -178,6 +178,7 @@ end type gs_ani_press
 !------------------------------------------------------------------------------
 TYPE :: oft_gs_solver
   LOGICAL :: initialized = .FALSE. !< Solver has been set up (work vectors are allocated)?
+  LOGICAL :: converged = .FALSE. !< Did the most recent step converge?
   LOGICAL :: lin_step = .FALSE. !< Take a single frozen-source step (see @ref gs_lin_solve)?
   LOGICAL :: dflux_limited = .FALSE. !< Diamagnetic flux step was limited or its target cannot be reached?
   LOGICAL :: pm_save = .FALSE. !< Saved status printing flag
@@ -2428,6 +2429,7 @@ IF(self%initialized)CALL self%delete(equil)
 IF(PRESENT(ierr))ierr=0
 self%lin_step=.FALSE.
 IF(PRESENT(lin_step))self%lin_step=lin_step
+self%converged=.FALSE.
 self%ierr=0
 self%nl_its=0
 self%tmap_fails=0
@@ -2639,6 +2641,7 @@ IF(ASSOCIATED(self%saddle_save))THEN
   NULLIFY(self%saddle_save)
 END IF
 IF(PRESENT(equil))equil%skip_targets=.FALSE.
+self%converged=.FALSE.
 self%initialized=.FALSE.
 end subroutine destroy_gs_solver
 !------------------------------------------------------------------------------
@@ -2674,6 +2677,7 @@ CHARACTER(LEN=80) :: err_reason
 logical :: fail_test
 IF(PRESENT(ierr))ierr=0
 converged=.FALSE.
+self%converged=.FALSE.
 error_flag=0
 self%ierr=0
 self%nl_its=i
@@ -3151,6 +3155,7 @@ IF(self%lin_step)THEN
   ELSE
     converged=.TRUE.
   END IF
+  self%converged=converged
   RETURN
 END IF
 !---Update vacuum field part
@@ -3177,6 +3182,7 @@ IF(self%tmap_fails>0)RETURN ! Do not converge on a stale toroidal flux map
 IF(equil%prof_failed)RETURN ! Nor on a failed flux function update (ends the solve on the next step)
 IF(self%dflux_limited)RETURN ! Nor while the diamagnetic flux step is limited (target not reached)
 converged=(SQRT(self%nl_res)<factory%nl_tol)
+self%converged=converged
 CONTAINS
 !---Flag a failed step
 SUBROUTINE step_fail(flag)

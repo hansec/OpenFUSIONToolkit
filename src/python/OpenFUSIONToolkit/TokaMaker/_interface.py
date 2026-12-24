@@ -70,7 +70,7 @@ tokamaker_alloc = ctypes_subroutine(oftpy_lib.tokamaker_alloc,
 tokamaker_equil_copy = ctypes_subroutine(oftpy_lib.tokamaker_equil_copy,
     [c_void_p, c_void_p, c_void_ptr_ptr, c_char_p])
 
-# tokamaker_equil_set(tMaker_ptr,new_equil_ptr,error_str)
+# tokamaker_equil_set(tMaker_ptr,new_equil_ptr,eq_idx,error_str)
 tokamaker_equil_set = ctypes_subroutine(oftpy_lib.tokamaker_equil_set,
     [c_void_p, c_void_p, c_int, c_char_p])
 
@@ -141,9 +141,9 @@ tokamaker_init_psi = ctypes_subroutine(oftpy_lib.tokamaker_init_psi,
 tokamaker_solve = ctypes_subroutine(oftpy_lib.tokamaker_solve,
     [c_void_p, c_bool, c_int_ptr, c_char_p])
 
-# tokamaker_multistep(tMaker_ptr,sim_converged,error_str)
+# tokamaker_multistep(tMaker_ptr,skip_converged,sim_converged,error_str)
 tokamaker_multistep = ctypes_subroutine(oftpy_lib.tokamaker_multistep,
-    [c_void_p, c_bool_ptr, c_char_p])
+    [c_void_p, c_bool, c_bool_ptr, c_char_p])
 
 # tokamaker_lin_solve(tMaker_ptr,error_str)
 tokamaker_lin_solve = ctypes_subroutine(oftpy_lib.tokamaker_lin_solve,
@@ -308,27 +308,27 @@ tokamaker_set_targets = ctypes_subroutine(oftpy_lib.tokamaker_set_targets,
 tokamaker_get_targets = ctypes_subroutine(oftpy_lib.tokamaker_get_targets,
     [c_void_p, ctypes_numpy_array(numpy.float64,1), c_int, c_char_p])
 
-# tokamaker_set_isoflux(tMaker_ptr,targets,ref_points,weights,ntargets,grad_wt_lim,error_str)
+# tokamaker_set_isoflux(tMaker_ptr,targets,ref_points,weights,ntargets,grad_wt_lim,eq_idx,error_str)
 tokamaker_set_isoflux = ctypes_subroutine(oftpy_lib.tokamaker_set_isoflux,
     [c_void_p, ctypes_numpy_array(numpy.float64,2), ctypes_numpy_array(numpy.float64,2), ctypes_numpy_array(numpy.float64,1), c_int, c_double, c_int, c_char_p])
 
-# tokamaker_set_flux(tMaker_ptr,locations,targets,weights,ntargets,grad_wt_lim,error_str)
+# tokamaker_set_flux(tMaker_ptr,locations,targets,weights,ntargets,grad_wt_lim,eq_idx,error_str)
 tokamaker_set_flux = ctypes_subroutine(oftpy_lib.tokamaker_set_flux,
     [c_void_p, ctypes_numpy_array(numpy.float64,2), ctypes_numpy_array(numpy.float64,1), ctypes_numpy_array(numpy.float64,1), c_int, c_double, c_int, c_char_p])
 
-# tokamaker_set_mirnov(tMaker_ptr,locations,norms,targets,weights,ntargets,error_str)
+# tokamaker_set_mirnov(tMaker_ptr,locations,norms,targets,weights,ntargets,eq_idx,error_str)
 tokamaker_set_mirnov = ctypes_subroutine(oftpy_lib.tokamaker_set_mirnov,
     [c_void_p, ctypes_numpy_array(numpy.float64,2), ctypes_numpy_array(numpy.float64,2), ctypes_numpy_array(numpy.float64,1), ctypes_numpy_array(numpy.float64,1), c_int, c_int, c_char_p])
 
-# tokamaker_set_saddles(tMaker_ptr,targets,weights,ntargets,error_str)
+# tokamaker_set_saddles(tMaker_ptr,targets,weights,ntargets,eq_idx,error_str)
 tokamaker_set_saddles = ctypes_subroutine(oftpy_lib.tokamaker_set_saddles,
     [c_void_p, ctypes_numpy_array(numpy.float64,2), ctypes_numpy_array(numpy.float64,1), c_int, c_int, c_char_p])
 
-# tokamaker_set_coil_currents(tMaker_ptr,currents,error_str)
+# tokamaker_set_coil_currents(tMaker_ptr,currents,eq_idx,error_str)
 tokamaker_set_coil_currents = ctypes_subroutine(oftpy_lib.tokamaker_set_coil_currents,
     [c_void_p, ctypes_numpy_array(numpy.float64,1), c_int, c_char_p])
 
-# tokamaker_set_coil_regmat(tMaker_ptr,nregularize,coil_reg_mat,coil_reg_targets,coil_reg_weights,error_str)
+# tokamaker_set_coil_regmat(tMaker_ptr,nregularize,coil_reg_mat,coil_reg_targets,coil_reg_weights,eq_idx,error_str)
 tokamaker_set_coil_regmat = ctypes_subroutine(oftpy_lib.tokamaker_set_coil_regmat,
     [c_void_p, c_int, ctypes_numpy_array(numpy.float64,2),ctypes_numpy_array(numpy.float64,1),ctypes_numpy_array(numpy.float64,1), c_int, c_char_p])
 
