@@ -42,6 +42,7 @@ run_test ITER ITER_baseline_ex.ipynb
 run_test ITER ITER_disruption_forces.ipynb
 run_test ITER ITER_reconstruction_ex.ipynb
 run_test ITER ITER_Hmode_ex.ipynb
+run_test ITER ITER_coil_coupling_ex.ipynb
 
 # LTX cases
 run_test LTX LTX_mesh_ex.ipynb
