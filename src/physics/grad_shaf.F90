@@ -45,7 +45,8 @@ USE oft_blag_operators, ONLY: oft_blag_project, oft_lag_brinterp, oft_lag_bginte
 USE fem_utils, ONLY: fem_interp
 USE mhd_utils, ONLY: mu0
 USE axi_green, ONLY: axi_coil_set, green
-USE tracing_2d, ONLY: active_tracer, tracinginv_fs, set_tracer, cylinv_interp
+USE tracing_2d, ONLY: active_tracer, tracinginv_fs, tracing_fs, tracing_region_bisect, set_tracer, &
+  cylinv_interp
 IMPLICIT NONE
 #include "local.h"
 INTEGER(4), PARAMETER :: max_xpoints = 20
@@ -55,6 +56,9 @@ REAL(r8), PARAMETER :: qprof_trace_tol = -1.d0 !< Tracer tolerance override for 
 !! the toroidal flux map and the Sauter factors: 0 contour where supported, 1 field-line tracer (testing only;
 !! the sawtooth reset needs the contour and is skipped)
 INTEGER(i4), PARAMETER :: qprof_backend = 0
+!> Rules for the plasma integrals at the LCFS (setting `lcfs_rule`, see @ref gs_plasma_rule_setup)
+INTEGER(i4), PARAMETER :: gs_lcfs_point_test = 0 !< Test each point of the cell's standard rule
+INTEGER(i4), PARAMETER :: gs_lcfs_cut_cells = 1 !< Cut-cell quadrature (see @ref gs_plasma_cell_rule)
 !------------------------------------------------------------------------------
 !> Interpolation class for uniform source with simple tokamak representation
 !------------------------------------------------------------------------------
@@ -88,6 +92,8 @@ CONTAINS
   PROCEDURE :: fpp => dummy_fpp
   !> Coordinate of the profile (0 "psi_n", 1 "phi_n_deriv", 2 "phi_n_val")
   PROCEDURE :: coord => flux_func_coord
+  !> Flux values where the profile's derivative may change slope (eg. interpolation knots)
+  PROCEDURE :: knots => flux_func_knots
   !> Update function to match new equilibrium solution
   PROCEDURE(flux_func_update), DEFERRED :: update
   !> Update function with new parameterization
@@ -164,29 +170,75 @@ contains
   !> Needs docs
   procedure(ani_press_update), deferred :: update
 end type gs_ani_press
-
+!------------------------------------------------------------------------------
+!> Solver state for the Picard iteration of a single Grad-Shafranov equilibrium
+!!
+!! Use `setup`, then `step` until converged, then `delete` (see @ref gs_solve). Several solvers can be
+!! advanced together, one per equilibrium, to couple a set of equilibria between iterations
+!------------------------------------------------------------------------------
 TYPE :: oft_gs_solver
-  ! class(gs_factory) :: factory !< G-S factory/device object
-  ! class(gs_equil) :: equil !< G-S equilibrium object
-  class(oft_vector), pointer :: rhs,rhs_bc,psip,psiin,psi_bc,psi_eddy,psi_dt
-  class(oft_vector), pointer :: tmp_vec,psi_ffp,psi_press,psi_vac,psi_vcont,psi_aug,tmp_aug
-  type(oft_vector_ptr) :: param_psi(2)
-  real(r8), pointer, DIMENSION(:) :: vals_tmp
-  type(oft_lag_bginterp) :: psi_geval
-  real(8) :: goptmp(3,3),pt(2),v,pmax,pmin,dpnorm,curr
-  real(8) :: opoint(2),R0_in,f(3),Z0_in,Z0_tmp,estored
-  REAL(8) :: nl_res,psimax,ffp_scale_in,ffp_scale_prev,itor,pnorm0,pnormp,itor_ffp,itor_press,dflux_ffp
-  REAL(8) :: R0_tmp,R0_hist(2),gpsi0(3),gpsi1(3),gpsi2(3),t0,t1
-  REAL(8) :: param_mat(3,3),mat_save(2,2),param_vec(3),param_rhs(3)
-  REAL(r8), POINTER :: saddle_save(:,:)
-  integer(i4) :: i,ii,j,k,cell
-  integer(i4) :: nl_its,ierr
-  integer(i4) :: eq_count = 0
+  LOGICAL :: initialized = .FALSE. !< Solver has been set up (work vectors are allocated)?
+  LOGICAL :: lin_step = .FALSE. !< Take a single frozen-source step (see @ref gs_lin_solve)?
+  LOGICAL :: dflux_limited = .FALSE. !< Diamagnetic flux step was limited or its target cannot be reached?
+  LOGICAL :: pm_save = .FALSE. !< Saved status printing flag
+  INTEGER(i4) :: ierr = 0 !< Error flag from most recent solve
+  INTEGER(i4) :: nl_its = 0 !< Number of nonlinear iterations in most recent solve (negative if it failed)
+  INTEGER(i4) :: eq_count = 0 !< Number of plot timesteps saved
   INTEGER(i4) :: tmap_fails = 0 !< Consecutive toroidal flux map failures
-  logical :: pm_save,fail_test
+  INTEGER(i4) :: cell = 0 !< Cell containing `pt`
+  REAL(r8) :: nl_res = 1.d99 !< Squared norm of the nonlinear residual
+  REAL(r8) :: pt(2) = 0.d0 !< Desired O-point location for linear fit
+  REAL(r8) :: f(3) = 0.d0 !< Logical coordinates of `pt` in `cell`
+  REAL(r8) :: goptmp(3,3) = 0.d0 !< Logical gradients in `cell`
+  REAL(r8) :: v = 0.d0 !< Volume of `cell`
+  REAL(r8) :: R0_in = 0.d0 !< Initial radial O-point location (start of target ramp)
+  REAL(r8) :: Z0_in = 0.d0 !< Initial vertical O-point location (start of target ramp)
+  REAL(r8) :: R0_tmp = 0.d0 !< Current ramped R0 target
+  REAL(r8) :: Z0_tmp = 0.d0 !< Current ramped Z0 target
+  REAL(r8) :: estored = 0.d0 !< Stored energy of current source
+  REAL(r8) :: itor_ffp = 0.d0 !< Toroidal current from \f$ F F' \f$ source
+  REAL(r8) :: itor_press = 0.d0 !< Toroidal current from \f$ P' \f$ source
+  REAL(r8) :: dflux_ffp = 0.d0 !< Diamagnetic flux of current source
+  REAL(r8) :: dflux_dffp = 0.d0 !< Derivative of diamagnetic flux with `ffp_scale`
+  REAL(r8) :: f_quad(2) = 0.d0 !< Smallest and largest profile value \f$ f \f$ at the source quadrature points
+  REAL(r8) :: psimax = 0.d0 !< Maximum absolute flux
+  REAL(r8) :: ffp_scale_in = 0.d0 !< Initial \f$ F F' \f$ scale factor
+  REAL(r8) :: ffp_scale_prev = 0.d0 !< Previous \f$ F F' \f$ scale factor
+  REAL(r8) :: pnorm0 = 0.d0 !< Initial pressure scale factor
+  REAL(r8) :: pnormp = 0.d0 !< Previous pressure scale factor
+  REAL(r8) :: gpsi0(3) = 0.d0 !< Flux gradient at `pt` (vacuum and vertical control)
+  REAL(r8) :: gpsi1(3) = 0.d0 !< Flux gradient at `pt` (\f$ F F' \f$ source)
+  REAL(r8) :: gpsi2(3) = 0.d0 !< Flux gradient at `pt` (\f$ P' \f$ source)
+  REAL(r8) :: t0 = 0.d0 !< Start time of solve
+  REAL(r8) :: t1 = 0.d0 !< Start time of linear solve
+  REAL(r8) :: param_mat(3,3) = 0.d0 !< Matrix for global targets
+  REAL(r8) :: mat_save(2,2) = 0.d0 !< Copy of plasma block of `param_mat`
+  REAL(r8) :: param_vec(3) = 0.d0 !< Solution for global targets
+  REAL(r8) :: param_rhs(3) = 0.d0 !< RHS for global targets
+  REAL(r8), POINTER, DIMENSION(:) :: vals_tmp => NULL() !< Local vector values
+  REAL(r8), POINTER, DIMENSION(:,:) :: saddle_save => NULL() !< Input saddle targets, when a target is added
+  CLASS(oft_vector), POINTER :: rhs => NULL() !< Plasma source/RHS vector
+  CLASS(oft_vector), POINTER :: rhs_bc => NULL() !< RHS for fixed boundary flux
+  CLASS(oft_vector), POINTER :: psip => NULL() !< Previous flux/residual
+  CLASS(oft_vector), POINTER :: psiin => NULL() !< Initial flux
+  CLASS(oft_vector), POINTER :: psi_bc => NULL() !< Flux from fixed boundary condition
+  CLASS(oft_vector), POINTER :: psi_eddy => NULL() !< Flux from eddy currents
+  CLASS(oft_vector), POINTER :: psi_dt => NULL() !< Flux from inductive terms (time-dependent only)
+  CLASS(oft_vector), POINTER :: tmp_vec => NULL() !< Temporary vector
+  CLASS(oft_vector), POINTER :: psi_ffp => NULL() !< Source/flux from \f$ F F' \f$
+  CLASS(oft_vector), POINTER :: psi_press => NULL() !< Source/flux from \f$ P' \f$
+  CLASS(oft_vector), POINTER :: psi_vac => NULL() !< Vacuum flux
+  CLASS(oft_vector), POINTER :: psi_vcont => NULL() !< Flux from vertical control coils
+  CLASS(oft_vector), POINTER :: psi_aug => NULL() !< Augmented (flux + coils) solution (time-dependent only)
+  CLASS(oft_vector), POINTER :: tmp_aug => NULL() !< Augmented (flux + coils) RHS (time-dependent only)
+  TYPE(oft_vector_ptr) :: param_psi(2) !< Plasma fluxes passed to coil fit
+  TYPE(oft_lag_bginterp) :: psi_geval !< Flux gradient interpolator
 CONTAINS
-  PROCEDURE :: step => gs_step
+  !> Setup solver for a new solve
   PROCEDURE :: setup => create_gs_solver
+  !> Take a single iteration
+  PROCEDURE :: step => gs_step
+  !> Release solver
   PROCEDURE :: delete => destroy_gs_solver
   !> Track consecutive toroidal flux map failures
   PROCEDURE :: count_tmap_fails => gs_solver_count_tmap_fails
@@ -211,6 +263,8 @@ TYPE :: gs_factory
   INTEGER(i4) :: nR0_ramp = 6 !< Number of iterations for R0 ramp if R0 target is used
   INTEGER(i4) :: trace_type = 3 !< Field-line tracer for flux surface tracing, when the contour method is not used
   !! (1: LSODE, 3: Runge-Kutta with steps limited at cell boundaries; see @ref tracing_2d::set_tracer "set_tracer")
+  INTEGER(i4) :: lcfs_rule = gs_lcfs_cut_cells !< Rule for the plasma integrals at the LCFS
+  !! (0: point test, 1: cut-cell quadrature; see @ref gs_plasma_rule_setup)
   INTEGER(i4) :: ncoils = 0 !< Number of coils in device
   INTEGER(i4) :: ncoils_ext = 0 !< Number of external (non-meshed) coils in device
   INTEGER(i4) :: ncoil_regs = 0 !< Number of meshed coil regions in device
@@ -222,16 +276,17 @@ TYPE :: gs_factory
   INTEGER(i4) :: bc_nrhs = 0 !< Number of terms in free-boundary BC
   INTEGER(i4) :: nlim_con = 0 !< Number of node points in limiter contour list
   INTEGER(i4) :: lim_nloops = 0 !< Number of limiter loops
-  INTEGER(i4) :: n_eq = 1 !< Number of limiter loops
-  REAL(r8) :: rmin = 0.d0 !< Minimum radial coordinate in model
+  INTEGER(i4) :: n_eq = 1 !< Number of equilibria that can be advanced together (size of `gs_solvers`)
+  REAL(r8) :: rmin = 0.d0 !< Minimum radial coordinate in model (see \ref doc_tokamaker_model_options_lim)
   REAL(r8) :: rmax = 0.d0 !< Maximum radial coordinate in model
   REAL(r8) :: urf = .2d0 !< Under-relaxation factor for Picard iteration
   REAL(r8) :: dt = -1.d0 !< Timestep size for time-dependent and quasi-static solves
   REAL(r8) :: dt_last = -1.d0 !< Timestep size for current LHS matrix
   REAL(r8) :: nl_tol = 1.d-8 !< Tolerance for nonlinear solve
   REAL(r8) :: spatial_bounds(2,2) = RESHAPE([-1.d99,1.d99,-1.d99,1.d99],[2,2]) !< Maximum R,Z extents of plasma
-  REAL(r8) :: lim_zmax = 1.d99 !< Vertical position cutoff for limiter points
+  REAL(r8) :: lim_zmax = 1.d99 !< Vertical position cutoff for limiter points (see \ref doc_tokamaker_model_options_lim)
   REAL(r8) :: lim_area = -1.d0 !< Area inside the limiter
+  REAL(r8) :: plasma_hrms = -1.d0 !< Characteristic cell size in the plasma region (square root of the RMS cell area)
   REAL(r8) :: timing(4) = 0.d0 !< Timing for each phase of solve
   REAL(r8) :: target_weights(3) = -1.d0 !< Weight for global targets when treated as soft constraints (negative for hard constraints)
   REAL(r8) :: isoflux_grad_wt_lim = -1.d0 !< Limit for isoflux inverse gradient weighting (negative to disable)
@@ -251,27 +306,27 @@ TYPE :: gs_factory
   REAL(r8), POINTER, DIMENSION(:) :: coils_dt => NULL() !< Coil currents at start of step for quasi-static calculations
   REAL(r8), POINTER, DIMENSION(:) :: coils_volt => NULL() !< Coil voltages for (valid for Vcoils only)
   REAL(r8), POINTER, DIMENSION(:,:) :: rlimiter_nds => NULL() !< Location of limiter nodes
-  REAL(r8), POINTER, DIMENSION(:,:) :: limiter_pts => NULL() !< Location of non-node limiter points
+  REAL(r8), POINTER, DIMENSION(:,:) :: limiter_pts => NULL() !< Location of non-node limiter points (see \ref doc_tokamaker_model_options_lim)
   REAL(r8), POINTER, DIMENSION(:,:) :: bc_lmat => NULL() !< First part of free-boundary BC matrix
   REAL(r8), POINTER, DIMENSION(:,:) :: bc_bmat => NULL() !< Second part of free-boundary BC matrix
   REAL(r8), POINTER, DIMENSION(:,:) :: coil_bounds => NULL() !< Coil current bounds
   REAL(r8), POINTER, DIMENSION(:,:) :: coil_nturns => NULL() !< Number of turns for each coil in each region
   REAL(r8), POINTER, DIMENSION(:,:) :: Lcoils => NULL() !< Coil mutual inductance matrix
   REAL(r8), POINTER, DIMENSION(:,:) :: Lcoils_asym => NULL() !< Lcoils minus the one-directional coil mutuals
-  LOGICAL :: free = .FALSE. !< Computing free-boundary equilibrium?
+  LOGICAL :: free = .FALSE. !< Computing free-boundary equilibrium? (see \ref doc_tokamaker_model_options_bc)
   LOGICAL :: compute_chi = .FALSE. !< Compute toroidal field potential?
   LOGICAL :: plot_step = .TRUE. !< Save solver steps for plotting
   LOGICAL :: plot_final = .TRUE. !< Save solver result for plotting
   LOGICAL :: full_domain = .FALSE. !< Solve across full domain (for Solov'ev test cases)
-  LOGICAL :: dipole_mode = .FALSE. !< Include modifications for Dipole geometry
-  LOGICAL :: mirror_mode = .FALSE. !< Include modifications for Mirror/FRC geometry
+  LOGICAL :: dipole_mode = .FALSE. !< Include modifications for Dipole geometry (see \ref doc_tokamaker_model_options_dipole)
+  LOGICAL :: mirror_mode = .FALSE. !< Include modifications for Mirror/FRC geometry (see \ref doc_tokamaker_model_options_mirror)
   LOGICAL :: save_visit = .TRUE. !< Save information for plotting?
   CHARACTER(LEN=OFT_PATH_SLEN) :: coil_file = 'none' !< File containing coil definitions
-  CHARACTER(LEN=OFT_PATH_SLEN) :: limiter_file = 'none' !< File non-node limiter points
+  CHARACTER(LEN=OFT_PATH_SLEN) :: limiter_file = 'none' !< File non-node limiter points (see \ref doc_tokamaker_model_options_lim)
   TYPE(xdmf_plot_file) :: xdmf !< XDMF plotting object
   TYPE(oft_lusolver) :: lu_solver !< \f$ \frac{1}{R} \Delta^* \f$ inverse solver
   TYPE(oft_lusolver) :: lu_solver_dt !< LHS inverse solver with time dependence
-  TYPE(oft_gs_solver), POINTER, DIMENSION(:) :: gs_solvers => NULL() !< GS solvers
+  TYPE(oft_gs_solver), POINTER, DIMENSION(:) :: gs_solvers => NULL() !< Solver state for each equilibrium [n_eq]
   TYPE(axi_coil_set), POINTER, DIMENSION(:) :: coils_ext => NULL() !< External coil definitions
   TYPE(coil_region), POINTER, DIMENSION(:) :: coil_regions => NULL() !< Meshed coil regions
   TYPE(oft_1d_real), POINTER, DIMENSION(:) :: dist_coil => NULL() !< Current distribution for each coil (if defined)
@@ -304,9 +359,11 @@ CONTAINS
   PROCEDURE :: init_psi => gs_init_psi
   !> Load non-node limiter points
   PROCEDURE :: load_limiters => gs_load_limiters
+  !> Check that a non-node limiter point lies within the plasma region
+  PROCEDURE :: check_limiter_pt => gs_check_limiter_pt
   !> Solve nonlinear G-S system
   PROCEDURE :: solve => gs_solve
-  !> Solve linearized version of G-S system (fixed RHS)
+  !> Take one frozen-source step of the nonlinear G-S solve (fixed RHS, all targets applied)
   PROCEDURE :: lin_solve => gs_lin_solve
   !> Solve vacuum field for given \f$ J_{\phi} \f$
   PROCEDURE :: vac_solve => gs_vac_solve
@@ -389,11 +446,12 @@ CONTAINS
   !> Destory G-S object
   PROCEDURE :: delete => equil_destroy
 END TYPE gs_equil
-
+!------------------------------------------------------------------------------
+!> Pointer to a Grad-Shafranov equilibrium object, for lists of equilibria
+!------------------------------------------------------------------------------
 TYPE :: gs_eq_ptr
-  TYPE(gs_equil), POINTER :: eq => NULL()
+  TYPE(gs_equil), POINTER :: eq => NULL() !< Equilibrium object
 END TYPE gs_eq_ptr
-
 !------------------------------------------------------------------------------
 !> Interpolate G-S profiles at a specific point in space
 !------------------------------------------------------------------------------
@@ -415,6 +473,9 @@ end type gs_prof_interp
 !------------------------------------------------------------------------------
 type, extends(gs_prof_interp) :: gs_b_interp
   LOGICAL :: normalized = .FALSE.
+  LOGICAL :: trace_layout = .FALSE. !< Return \f$ [B_R, B_Z, |B|] \f$ instead of \f$ [B_R, B_{\phi}, B_Z] \f$, for
+  !! field-line tracing in pseudo-time with \f$ B \f$ as the velocity (the third component then gives the
+  !! length along the field line)
 contains
   !> Evaluate magnetic field
   procedure :: interp => gs_b_interp_apply
@@ -659,12 +720,20 @@ INTEGER(i4) :: coord
 coord=0
 END FUNCTION flux_func_coord
 !------------------------------------------------------------------------------
+!> Flux values where the profile's derivative may change slope, used as extra samples when locating the
+!! extrema of the profile (none by default: the profile is treated as smooth)
+!------------------------------------------------------------------------------
+SUBROUTINE flux_func_knots(self,psi)
+CLASS(flux_func), INTENT(inout) :: self
+REAL(r8), ALLOCATABLE, INTENT(out) :: psi(:) !< Knot locations in \f$ \psi \f$
+ALLOCATE(psi(0))
+END SUBROUTINE flux_func_knots
+!------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
 subroutine gs_setup(self,ML_lag_2d)
 class(gs_factory), intent(inout) :: self !< G-S object
 class(oft_ml_fem_type), target, intent(inout) :: ML_lag_2d
-! type(gs_eq_ptr), allocatable, eqs :: self
 SELECT TYPE(this=>ML_lag_2d%current_level)
   CLASS IS(oft_scalar_bfem)
     self%ML_fe_rep=>ML_lag_2d
@@ -701,6 +770,43 @@ CLOSE(io_unit)
 IF(oft_debug_print(1))WRITE(*,'(2A,2X,I4,A)')oft_indent,'Found ', &
   self%nlimiter_pts,' limiter points'
 end subroutine gs_load_limiters
+!------------------------------------------------------------------------------
+!> Check that a non-node limiter point lies within the plasma region (region 1)
+!!
+!! A point on the edge of a plasma cell is accepted (to round-off), even when the
+!! cell search returns the neighboring cell of another region.
+!!
+!! @result 0 if the point is in the plasma region, 1 if it is outside the mesh,
+!! or 2 if it is in the mesh but outside the plasma region
+!------------------------------------------------------------------------------
+FUNCTION gs_check_limiter_pt(self,pt) RESULT(status)
+CLASS(gs_factory), INTENT(in) :: self !< G-S object
+REAL(r8), INTENT(in) :: pt(2) !< Point location (R,Z)
+INTEGER(i4) :: status
+INTEGER(i4) :: j,k,cell
+REAL(r8) :: f(3),pt3(3)
+REAL(r8), PARAMETER :: tol=1.d-8 ! Same barycentric tolerance as limiter search in gs_update_bounds
+CLASS(oft_bmesh), POINTER :: smesh
+smesh=>self%fe_rep%mesh
+cell=0
+CALL bmesh_findcell(smesh,cell,pt,f)
+IF((cell==0).OR.(MAXVAL(f)>1.d0+tol).OR.(MINVAL(f)<-tol))THEN
+  status=1
+  RETURN
+END IF
+status=0
+IF(smesh%reg(cell)==1)RETURN
+!---A point on the edge of a plasma cell may be found in the neighboring cell
+pt3=[pt(1),pt(2),0.d0]
+DO j=1,3
+  DO k=smesh%kpc(smesh%lc(j,cell)),smesh%kpc(smesh%lc(j,cell)+1)-1
+    IF(smesh%reg(smesh%lpc(k))/=1)CYCLE
+    CALL smesh%phys2log(smesh%lpc(k),pt3,f)
+    IF(MINVAL(f)>-tol)RETURN
+  END DO
+END DO
+status=2
+END FUNCTION gs_check_limiter_pt
 !------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
@@ -830,12 +936,9 @@ DO i=1,self%fe_rep%ne
   IF(emark(1,i)==1.AND.self%fe_rep%be(i))eflag(i)=1
 END DO
 DEALLOCATE(emark)
-IF(self%mirror_mode)THEN
-  eflag=0 ! No mesh-based limiters in mirror mode!
-  self%nlimiter_pts=1
-  ALLOCATE(self%limiter_pts(2,self%nlimiter_pts))
-  self%limiter_pts(:,1)=[0.03425d0,-0.761d0]
-END IF
+!---No mesh-based limiters in mirror mode, limiting is set only by non-node limiter points
+!---("limiter_file" or "tokamaker_set_limiter_pts"), at least one is required (see gs_update_bounds)
+IF(self%mirror_mode)eflag=0
 !---
 self%nlimiter_nds=SUM(ABS(eflag))
 nlim_tmp=self%nlimiter_nds
@@ -1017,6 +1120,7 @@ self%lim_area=0.d0
 DO i=1,smesh%nc
   IF(smesh%reg(i)==1)self%lim_area=self%lim_area+smesh%ca(i)
 END DO
+self%plasma_hrms=SQRT(SQRT(SUM(smesh%ca**2,MASK=(smesh%reg==1))/REAL(MAX(1,COUNT(smesh%reg==1)),8)))
 !
 NULLIFY(tmp_vec,psi_vals)
 CALL self%fe_rep%vec_create(tmp_vec)
@@ -1897,9 +2001,14 @@ real(8), intent(out) :: itor !< Plasma toroidal current
 real(r8), pointer, dimension(:) :: btmp
 real(8) :: psitmp(1),goptmp(3,3),det,pt(3),v,t1,b_tmp,itor_loc,pani(2),bcross_kappa(1),gpsitmp(3)
 real(8), allocatable :: rhs_loc(:),cond_fac(:),rop(:)
+REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
+REAL(r8), POINTER, DIMENSION(:,:) :: qpts
+REAL(r8), POINTER, DIMENSION(:) :: qwts
 integer(4) :: j,m,l,k
+INTEGER(i4) :: nq,ncut_max,rule
 integer(4), allocatable :: j_lag(:)
 logical :: curved
+LOGICAL :: clipped
 type(oft_lag_brinterp), target :: psi_eval,bcross_kappa_fun
 type(oft_lag_bginterp), target :: psi_geval
 type(gs_factory), pointer :: device
@@ -1921,21 +2030,25 @@ END IF
 !---
 mutual=0.d0
 itor=0.d0
+CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
 !$omp parallel private(j,j_lag,curved,goptmp,v,m,det,pt,psitmp,b_tmp,l,rop,itor_loc,pani,bcross_kappa,gpsitmp) reduction(+:mutual) &
-!$omp reduction(+:itor)
+!$omp private(cut_pts,cut_wts,qpts,qwts,nq) reduction(+:itor)
 allocate(rop(device%fe_rep%nce))
 allocate(j_lag(device%fe_rep%nce))
+allocate(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
 !$omp do schedule(static)
 DO j=1,device%fe_rep%mesh%nc
   IF(device%fe_rep%mesh%reg(j)/=1)CYCLE
   call device%fe_rep%ncdofs(j,j_lag)
   curved=cell_is_curved(device%fe_rep%mesh,j)
-  do m=1,device%fe_rep%quad%np
-    if(curved.OR.(m==1))call device%fe_rep%mesh%jacobian(j,device%fe_rep%quad%pts(:,m),goptmp,v)
-    call psi_eval%interp(j,device%fe_rep%quad%pts(:,m),goptmp,psitmp)
-    pt=device%fe_rep%mesh%log2phys(j,device%fe_rep%quad%pts(:,m))
+  CALL gs_plasma_cell_quad(self,j,rule,psi_eval%vals,cut_pts,cut_wts,nq,qpts,qwts)
+  do m=1,nq
+    if(curved.OR.(m==1))call device%fe_rep%mesh%jacobian(j,qpts(:,m),goptmp,v)
+    call psi_eval%interp(j,qpts(:,m),goptmp,psitmp)
+    pt=device%fe_rep%mesh%log2phys(j,qpts(:,m))
+    IF(clipped)psitmp(1)=MAX(psitmp(1),self%plasma_bounds(1))
     !---Compute Magnetic Field
-    IF(gs_test_bounds(self,pt).AND.psitmp(1)>self%plasma_bounds(1))THEN
+    IF(clipped.OR.(gs_test_bounds(self,pt).AND.psitmp(1)>self%plasma_bounds(1)))THEN
       IF(self%mode==0)THEN
         itor_loc = self%I%Fp(psitmp(1))*((self%ffp_scale**2)*self%I%f(psitmp(1))+self%ffp_scale*self%I%f_offset)/(pt(1)+gs_epsilon)
       ELSE
@@ -1943,24 +2056,24 @@ DO j=1,device%fe_rep%mesh%nc
       END IF
       ! Handle anisotropic pressure
       IF(ASSOCIATED(self%P_ani))THEN
-        CALL self%P_ani%interp(j,device%fe_rep%quad%pts(:,m),goptmp,pani)
-        CALL bcross_kappa_fun%interp(j,device%fe_rep%quad%pts(:,m),goptmp,bcross_kappa)
+        CALL self%P_ani%interp(j,qpts(:,m),goptmp,pani)
+        CALL bcross_kappa_fun%interp(j,qpts(:,m),goptmp,bcross_kappa)
         itor_loc = itor_loc + self%p_scale*pt(1)*(self%P%fp(psitmp(1))*pani(2)+self%P%f(psitmp(1))*(pani(1)-pani(2))*bcross_kappa(1))
       ELSE
         itor_loc = itor_loc + self%p_scale*pt(1)*self%P%Fp(psitmp(1))
       END IF
       b_tmp=0.d0
       DO l=1,device%fe_rep%nce
-        CALL oft_blag_eval(device%fe_rep,j,l,device%fe_rep%quad%pts(:,m),rop(l))
+        CALL oft_blag_eval(device%fe_rep,j,l,qpts(:,m),rop(l))
         b_tmp=b_tmp+btmp(j_lag(l))*rop(l)
       END DO
-      det = v*device%fe_rep%quad%wts(m)
+      det = v*qwts(m)
       itor = itor + itor_loc*det
       mutual = mutual + b_tmp*itor_loc*det
     END IF
   end do
 end do
-deallocate(j_lag,rop)
+deallocate(j_lag,rop,cut_pts,cut_wts)
 !$omp end parallel
 mutual=mu0*2.d0*pi*mutual/itor
 IF(ASSOCIATED(bcross_kappa_fun%u))THEN
@@ -1990,7 +2103,6 @@ integer(4), allocatable :: cells(:)
 real(r8) :: itor,curr,f(3),goptmp(3,4),pol_val(1),v,pt(2),theta,gpsi(3),wt_max,wt_min
 real(r8), allocatable :: err_mat(:,:),rhs(:),err_inv(:,:),currs(:),wt_tmp(:)
 real(r8), allocatable :: err_mat_old(:,:),coil_rhs(:),coil_op_inv(:,:)
-logical :: pm_save
 type(gs_factory), pointer :: device
 !
 device=>self%device
@@ -2264,9 +2376,7 @@ IF(ASSOCIATED(device%coil_bounds))THEN
   END BLOCK
 ELSE
   err_inv=MATMUL(TRANSPOSE(err_mat),err_mat)
-  pm_save=oft_env%pm; oft_env%pm=.FALSE.
-  CALL lapack_matinv(nDof,err_inv,ierr)
-  oft_env%pm=pm_save
+  CALL lapack_matinv(nDof,err_inv,ierr,pm=.FALSE.)
   currs=MATMUL(err_inv,MATMUL(TRANSPOSE(err_mat),rhs))
 END IF
 !---Add coil/conductor fields to IC
@@ -2295,19 +2405,30 @@ END IF
 DEALLOCATE(err_mat,err_inv,rhs,currs,cells)
 CALL psi_eval%delete
 CALL psi_geval%delete
+CALL psi_geval2%delete
 end subroutine gs_fit_isoflux
 !------------------------------------------------------------------------------
-!> Setup GS Solver object
+!> Setup G-S solver object for a new solve
+!!
+!! Allocates the work vectors, evaluates the plasma source for the current state (\f$ \psi \f$, profiles
+!! and scale factors) and resolves conflicting targets. Changes to the state or the profiles after this
+!! call only enter through the source evaluation at the end of the next @ref gs_step. If the solver is
+!! already set up its previous state is released first, so `equil` must then be the same equilibrium
 !------------------------------------------------------------------------------
-subroutine create_gs_solver(self, factory, equil, ierr)
+subroutine create_gs_solver(self,factory,equil,lin_step,ierr)
 USE, INTRINSIC :: ieee_arithmetic, ONLY: ieee_is_finite
 class(oft_gs_solver), intent(inout) :: self !< G-S solver object
 class(gs_factory), intent(inout) :: factory !< G-S factory/device object
-class(gs_equil), intent(inout) :: equil !< G-S eq object
+class(gs_equil), intent(inout) :: equil !< G-S equilibrium object
+logical, optional, intent(in) :: lin_step !< Solver takes a single frozen-source step (see @ref gs_lin_solve)?
 integer(i4), optional, intent(out) :: ierr !< Error flag (-10 if the initial flux is non-finite, solver not set up)
 integer(i4) :: j
 CHARACTER(LEN=80) :: err_reason
+IF(self%initialized)CALL self%delete(equil)
 IF(PRESENT(ierr))ierr=0
+self%lin_step=.FALSE.
+IF(PRESENT(lin_step))self%lin_step=lin_step
+self%ierr=0
 self%nl_its=0
 self%tmap_fails=0
 equil%skip_targets=.FALSE.
@@ -2320,7 +2441,7 @@ ELSE
     ALLOCATE(factory%lu_solver%sec_rhs(equil%psi%n,2))
   END IF
 END IF
-!---Prevent NaNs with Dflux target and zero initial FFP scale
+!---Start from a nonzero FFP scale with a Dflux target (the FF' load, and so its response, scale with it)
 IF(equil%dflux_target>-1.d98.AND.ABS(equil%ffp_scale)<1.d-8)equil%ffp_scale=1.d0
 !---
 ALLOCATE(self%vals_tmp(equil%psi%n))
@@ -2330,7 +2451,6 @@ CALL equil%psi%get_local(self%vals_tmp)
 IF(.NOT.ALL(ieee_is_finite(self%vals_tmp)))THEN
   DEALLOCATE(self%vals_tmp)
   self%ierr=-10
-  self%nl_its=0
   CALL oft_warn('gs_solve: initial flux is non-finite (NaN/Inf), solve not started')
   IF(PRESENT(ierr))THEN
     ierr=self%ierr
@@ -2340,6 +2460,7 @@ IF(.NOT.ALL(ieee_is_finite(self%vals_tmp)))THEN
   END IF
   RETURN
 END IF
+self%initialized=.TRUE.
 CALL equil%psi%new(self%tmp_vec)
 CALL equil%psi%new(self%psip)
 CALL equil%psi%new(self%psiin)
@@ -2377,7 +2498,7 @@ CALL equil%p%update(equil)
 IF(ASSOCIATED(equil%P_ani))CALL equil%P_ani%update(equil)
 CALL self%count_tmap_fails(equil)
 !---Get J_phi source term
-CALL gs_source(equil,equil%psi,self%rhs,self%psi_ffp,self%psi_press,self%itor_ffp,self%itor_press,self%estored,self%dflux_ffp)
+CALL gs_source(equil,equil%psi,self%rhs,self%psi_ffp,self%psi_press,self%itor_ffp,self%itor_press,self%estored,self%dflux_ffp,self%dflux_dffp,self%f_quad)
 IF(factory%dt>0.d0)THEN
   CALL equil%psi%new(self%psi_dt)
   IF(factory%ncoils>0)THEN
@@ -2406,7 +2527,7 @@ DO j=1,factory%ncoils
   CALL self%psi_vcont%add(1.d0,factory%coil_vcont(j),factory%psi_coil(j)%f)
 END DO
 !---Save input solution
-IF(factory%save_visit.AND.factory%plot_final.AND.(self%eq_count==0))THEN
+IF(factory%save_visit.AND.(.NOT.self%lin_step).AND.factory%plot_final.AND.(self%eq_count==0))THEN
   CALL factory%xdmf%add_timestep(REAL(self%eq_count,8))
   CALL equil%psi%get_local(self%vals_tmp)
   IF(equil%plasma_bounds(1)<-1.d98)THEN
@@ -2424,6 +2545,7 @@ IF(factory%save_visit.AND.factory%plot_final.AND.(self%eq_count==0))THEN
 END IF
 !---
 self%nl_res=1.d99
+self%dflux_limited=.FALSE.
 self%pnorm0 = equil%p_scale
 self%pnormp = equil%p_scale
 self%R0_in = equil%o_point(1)
@@ -2466,14 +2588,16 @@ IF(((equil%R0_target>0.d0).OR.(equil%Z0_target>-1.d98)).AND.ALL(factory%target_w
   IF(equil%saddle_ntargets>1)equil%saddle_targets(:,1:equil%saddle_ntargets-1)=self%saddle_save
   equil%saddle_targets(3,equil%saddle_ntargets)=factory%target_weights(3)
 END IF
-! IF(.NOT.ASSOCIATED(self%psip))CALL equil%psi%new(psip)
 end subroutine create_gs_solver
-
-subroutine destroy_gs_solver(self, factory, equil)
-class(oft_gs_solver), intent(inout) :: self !< G-S factory/device object
-class(gs_factory), intent(inout) :: factory !< G-S factory/device object
-class(gs_equil), intent(inout) :: equil !< G-S factory/device object
-
+!------------------------------------------------------------------------------
+!> Release work vectors and restore equilibrium state modified by @ref create_gs_solver
+!!
+!! Results of the last solve (`nl_its`, `ierr`) and the plot counter are kept. No effect if the solver is not set up
+!------------------------------------------------------------------------------
+subroutine destroy_gs_solver(self,equil)
+class(oft_gs_solver), intent(inout) :: self !< G-S solver object
+class(gs_equil), optional, intent(inout) :: equil !< G-S equilibrium object used in setup (omit if it may no longer exist)
+IF(.NOT.self%initialized)RETURN
 CALL self%rhs%delete
 CALL self%psip%delete
 CALL self%psiin%delete
@@ -2484,30 +2608,38 @@ CALL self%psi_vcont%delete
 CALL self%psi_eddy%delete
 CALL self%psi_ffp%delete
 CALL self%psi_press%delete
+CALL self%tmp_vec%delete
 DEALLOCATE(self%rhs,self%psip,self%psiin)
 DEALLOCATE(self%rhs_bc,self%psi_bc,self%psi_ffp,self%psi_press,self%psi_vac,self%psi_vcont)
-DEALLOCATE(self%vals_tmp,self%psi_eddy)
-IF(factory%dt>0.d0)THEN
+DEALLOCATE(self%vals_tmp,self%psi_eddy,self%tmp_vec)
+CALL self%psi_geval%delete
+!---Time-dependent vectors (the time step may have changed since setup, so check the vectors themselves)
+IF(ASSOCIATED(self%psi_dt))THEN
   CALL self%psi_dt%delete
-  IF(factory%ncoils>0)THEN
-    CALL self%psi_aug%delete
-    CALL self%tmp_aug%delete
-    DEALLOCATE(self%psi_aug,self%tmp_aug)
-  END IF
   DEALLOCATE(self%psi_dt)
 END IF
+IF(ASSOCIATED(self%psi_aug))THEN
+  CALL self%psi_aug%delete
+  CALL self%tmp_aug%delete
+  DEALLOCATE(self%psi_aug,self%tmp_aug)
+END IF
+!---Remove temporary saddle target
 IF(ASSOCIATED(self%saddle_save))THEN
-  DEALLOCATE(equil%saddle_targets)
-  equil%saddle_ntargets=equil%saddle_ntargets-1
-  IF(equil%saddle_ntargets>0)THEN
-    equil%saddle_targets=>self%saddle_save
+  IF(PRESENT(equil))THEN
+    DEALLOCATE(equil%saddle_targets)
+    equil%saddle_ntargets=equil%saddle_ntargets-1
+    IF(equil%saddle_ntargets>0)THEN
+      equil%saddle_targets=>self%saddle_save
+    ELSE
+      DEALLOCATE(self%saddle_save)
+    END IF
   ELSE
     DEALLOCATE(self%saddle_save)
   END IF
+  NULLIFY(self%saddle_save)
 END IF
-equil%skip_targets=.FALSE.
-!---
-IF(factory%compute_chi)CALL equil%get_chi
+IF(PRESENT(equil))equil%skip_targets=.FALSE.
+self%initialized=.FALSE.
 end subroutine destroy_gs_solver
 !------------------------------------------------------------------------------
 !> Track consecutive toroidal flux map failures
@@ -2521,26 +2653,32 @@ ELSE
   self%tmap_fails=self%tmap_fails+1
 END IF
 end subroutine gs_solver_count_tmap_fails
-
+!------------------------------------------------------------------------------
+!> Take a single Picard iteration of the nonlinear Grad-Shafranov solve (or the full frozen-source step
+!! if set up with `lin_step`)
+!------------------------------------------------------------------------------
 subroutine gs_step(self,factory,equil,i,converged,ierr)
 USE, INTRINSIC :: ieee_arithmetic, ONLY: ieee_is_finite
 class(oft_gs_solver), intent(inout) :: self !< G-S solver object
-class(gs_factory), intent(inout) :: factory!< G-S factory/device object
+class(gs_factory), intent(inout) :: factory !< G-S factory/device object
 class(gs_equil), intent(inout) :: equil !< G-S equilibrium object
-integer(i4), intent(in) :: i !< Loop iteration
-logical, optional, intent(out) :: converged
+integer(i4), intent(in) :: i !< Iteration number (starting from 1)
+logical, intent(out) :: converged !< Is the new state converged?
 integer(i4), optional, intent(out) :: ierr !< Error flag
-integer(i4) :: j
-logical :: fail_test
-logical :: pm_save
-integer(i4) :: ierr_loc, error_flag
+REAL(r8) :: ffp_step,ffp_step0,fsamp,f2samp,f2drop,fpsamp,fp_prev,f_range(2),psi_lo,psi_hi,psi_mid
+REAL(r8), ALLOCATABLE :: psi_samp(:),psi_knots(:)
+INTEGER(i4), ALLOCATABLE :: samp_ind(:)
+integer(i4) :: j,ibis,nsamp,ierr_loc,error_flag
 INTEGER(i4), PARAMETER :: tmap_fail_max = 3 !< Consecutive toroidal flux map failures before the solve fails
 CHARACTER(LEN=80) :: err_reason
-IF(PRESENT(ierr))ierr = 0
-ierr_loc = 0
-error_flag = 0
-converged = .FALSE.
-IF(self%tmap_fails>=tmap_fail_max)THEN
+logical :: fail_test
+IF(PRESENT(ierr))ierr=0
+converged=.FALSE.
+error_flag=0
+self%ierr=0
+self%nl_its=i
+!---A frozen-source step has a single source evaluation, so it must not use a stale toroidal flux map
+IF((self%tmap_fails>=tmap_fail_max).OR.(self%lin_step.AND.(self%tmap_fails>0)))THEN
   CALL step_fail(-9)
   RETURN
 END IF
@@ -2548,12 +2686,11 @@ IF(equil%prof_failed)THEN
   CALL step_fail(-10)
   RETURN
 END IF
-
 !---Ramp R0 target
 self%R0_tmp=(i-1)*(equil%R0_target-self%R0_in)/REAL(factory%nR0_ramp,8) + self%R0_in
 self%Z0_tmp=(i-1)*(equil%Z0_target-self%Z0_in)/REAL(factory%nR0_ramp,8) + self%Z0_in
-IF(i>factory%nR0_ramp)self%R0_tmp=equil%R0_target
-IF(i>factory%nR0_ramp)self%Z0_tmp=equil%Z0_target
+IF((i>factory%nR0_ramp).OR.self%lin_step)self%R0_tmp=equil%R0_target
+IF((i>factory%nR0_ramp).OR.self%lin_step)self%Z0_tmp=equil%Z0_target
 !---
 CALL self%psip%add(0.d0,1.d0,equil%psi)
 
@@ -2579,11 +2716,12 @@ oft_env%pm=self%pm_save
 
 self%param_mat=0.d0
 self%param_rhs=0.d0
+self%dflux_limited=.FALSE.
 IF(factory%dipole_mode.OR.factory%mirror_mode)THEN
   self%param_mat(1,1)=1.d0
   self%param_rhs(1)=0.d0
 ELSE
-  IF(equil%skip_targets)THEN
+  IF(equil%skip_targets.OR.(.NOT.equil%has_plasma))THEN ! Plasma targets do not apply to a vacuum solve
     self%param_mat(1,1)=1.d0
     self%param_rhs(1)=equil%ffp_scale
   ELSE
@@ -2607,7 +2745,7 @@ CALL factory%fe_rep%mesh%jacobian(self%cell,self%f,self%goptmp,self%v)
 
 !---Add row for radial control (beta)
 IF(factory%dipole_mode)THEN
-  IF(equil%pax_target>0.d0)THEN
+  IF(equil%pax_target>0.d0.AND.equil%has_plasma)THEN ! Plasma targets do not apply to a vacuum solve
     self%param_mat(2,2)=-1.d99
     self%param_rhs(2)=equil%plasma_bounds(2)
     DO j=1,101
@@ -2650,9 +2788,90 @@ ELSE
         CALL self%psi_geval%interp(self%cell,self%f,self%goptmp,self%gpsi2)
         self%param_mat(2,:)=[self%gpsi1(1),self%gpsi2(1),self%gpsi0(1)]
       END IF
+    ELSE IF(.NOT.equil%has_plasma)THEN ! Plasma targets do not apply to a vacuum solve
+      self%param_mat(2,2)=1.d0
+      self%param_rhs(2)=equil%p_scale
     ELSE IF(equil%dflux_target>-1.d98)THEN
-      self%param_rhs(2)=SIGN(equil%dflux_target**2,equil%dflux_target)
-      self%param_mat(2,:)=[SIGN(self%dflux_ffp**2,self%dflux_ffp)/equil%ffp_scale,0.d0,0.d0]
+      IF(self%dflux_dffp/=0.d0)THEN
+        ! Diamagnetic flux linearized in ffp_scale at fixed psi: dflux + d(dflux)/d(ffp_scale)*(ffp_scale_new-ffp_scale) = target
+        ffp_step=(equil%dflux_target-self%dflux_ffp)/self%dflux_dffp
+        ! dflux varies with |F| = SQRT(F0^2 + ffp_scale*f), so the linear step can overshoot and drive F^2
+        ! negative: limit it so F^2 falls by at most 75% at any flux on [psi_LCFS,psi_axis], and not below
+        ! (F0/10)^2. A target that needs a smaller F^2 keeps the step limited, which blocks convergence (the
+        ! solve fails on "maxits"); a limit that costs less than 1E-6 of dflux (round-off steps of a met
+        ! target, from a state already below the floor) does not
+        IF(equil%mode==1)THEN
+          ffp_step0=ffp_step
+          ! The limit depends on psi only through f and is concave in f, so it holds at every flux if it holds
+          ! at the smallest and largest f. Find them from 101 flux samples and the profile's knots (where f'
+          ! may change slope), the stationary points of f between them (by bisection on f'), and the
+          ! quadrature points where the source evaluates F^2. This is exact for piecewise-linear F*F'
+          !---full_domain (Solov'ev test cases) sets the plasma bounds to sentinels, which are not flux values
+          IF(factory%full_domain)CALL oft_abort('Diamagnetic flux target not supported with "full_domain"', &
+            'gs_step',__FILE__)
+          CALL equil%I%knots(psi_knots)
+          ALLOCATE(psi_samp(101+SIZE(psi_knots)),samp_ind(101+SIZE(psi_knots)))
+          DO j=0,100
+            psi_samp(j+1)=equil%plasma_bounds(1)+(equil%plasma_bounds(2)-equil%plasma_bounds(1))*REAL(j,8)/1.d2
+          END DO
+          nsamp=101
+          DO j=1,SIZE(psi_knots)
+            IF((psi_knots(j)-equil%plasma_bounds(1))*(psi_knots(j)-equil%plasma_bounds(2))<0.d0)THEN
+              nsamp=nsamp+1
+              psi_samp(nsamp)=psi_knots(j)
+            END IF
+          END DO
+          samp_ind=0
+          CALL sort_array(psi_samp,samp_ind,nsamp)
+          f_range=self%f_quad
+          fp_prev=equil%I%fp(psi_samp(1))
+          DO j=1,nsamp
+            fsamp=equil%I%f(psi_samp(j))
+            f_range=[MIN(f_range(1),fsamp),MAX(f_range(2),fsamp)]
+            fpsamp=equil%I%fp(psi_samp(j))
+            IF(fpsamp*fp_prev<0.d0)THEN
+              psi_lo=psi_samp(j-1); psi_hi=psi_samp(j)
+              DO ibis=1,50
+                psi_mid=(psi_lo+psi_hi)/2.d0
+                IF(equil%I%fp(psi_mid)*fp_prev<0.d0)THEN
+                  psi_hi=psi_mid
+                ELSE
+                  psi_lo=psi_mid
+                END IF
+              END DO
+              fsamp=equil%I%f((psi_lo+psi_hi)/2.d0)
+              f_range=[MIN(f_range(1),fsamp),MAX(f_range(2),fsamp)]
+            END IF
+            fp_prev=fpsamp
+          END DO
+          DEALLOCATE(psi_samp,samp_ind,psi_knots)
+          DO j=1,2
+            fsamp=f_range(j)
+            f2samp=equil%ffp_scale*fsamp+equil%I%f_offset**2
+            IF(ffp_step*fsamp<0.d0)THEN
+              f2drop=MAX(0.d0,f2samp-MAX(0.25d0*f2samp,1.d-2*equil%I%f_offset**2)) ! Largest allowed decrease
+              IF(ABS(ffp_step*fsamp)>f2drop)ffp_step=SIGN(f2drop/ABS(fsamp),ffp_step)
+            END IF
+          END DO
+          IF(ABS(self%dflux_dffp*(ffp_step0-ffp_step))>1.d-6*MAX(ABS(equil%dflux_target),ABS(self%dflux_ffp),TINY(1.d0))) &
+            self%dflux_limited=.TRUE.
+        END IF
+        self%param_rhs(2)=self%dflux_dffp*(equil%ffp_scale+ffp_step)
+        self%param_mat(2,:)=[self%dflux_dffp,0.d0,0.d0]
+      ELSE
+        ! Diamagnetic flux does not depend on ffp_scale (no F*F' source), so an unmet target cannot be reached
+        ! and blocks convergence. Hold the scale factor row 1 leaves free: ffp_scale when row 1 sets Ip
+        ! (through p_scale if F*F' is zero), otherwise p_scale (row 1 already holds ffp_scale)
+        IF(ABS(equil%dflux_target-self%dflux_ffp)>1.d-6*MAX(ABS(equil%dflux_target),ABS(self%dflux_ffp),TINY(1.d0))) &
+          self%dflux_limited=.TRUE.
+        IF(equil%Ip_target>0.d0)THEN
+          self%param_mat(2,1)=1.d0
+          self%param_rhs(2)=equil%ffp_scale
+        ELSE
+          self%param_mat(2,2)=1.d0
+          self%param_rhs(2)=equil%p_scale
+        END IF
+      END IF
     ELSE IF(equil%estore_target>0.d0)THEN
       self%param_rhs(2)=equil%estore_target
       self%param_mat(2,2)=self%estored*3.d0/2.d0
@@ -2703,14 +2922,9 @@ self%mat_save=self%param_mat(1:2,1:2)
 CALL equil%psi%set(0.d0)
 IF(ALL(factory%target_weights<=0.d0))THEN
   ! Solve for parameters
-  self%pm_save=oft_env%pm; oft_env%pm=.FALSE.
-  CALL lapack_matinv(3,self%param_mat,ierr_loc)
-  oft_env%pm=self%pm_save
+  CALL lapack_matinv(3,self%param_mat,ierr_loc,pm=.FALSE.)
   IF(ierr_loc/=0)THEN
-    IF(PRESENT(ierr))THEN
-      ierr=-6
-      self%ierr = ierr
-    END IF
+    CALL step_fail(-6)
     RETURN
   END IF
   self%param_vec=MATMUL(self%param_mat,self%param_rhs)
@@ -2730,10 +2944,7 @@ IF(equil%isoflux_ntargets+equil%flux_ntargets+equil%saddle_ntargets>0)THEN
     self%param_psi(2)%f=>self%psi_press
     CALL equil%fit_isoflux(self%psip,ierr_loc,self%mat_save,self%param_rhs,self%param_psi)
     IF(ierr_loc/=0)THEN
-      IF(PRESENT(ierr))THEN
-        ierr=-7
-        self%ierr = ierr
-      END IF
+      CALL step_fail(-7)
       RETURN
     END IF
     equil%ffp_scale=self%param_rhs(1)
@@ -2742,10 +2953,7 @@ IF(equil%isoflux_ntargets+equil%flux_ntargets+equil%saddle_ntargets>0)THEN
   ELSE
     CALL equil%fit_isoflux(self%psip,ierr_loc)
     IF(ierr_loc/=0)THEN
-      IF(PRESENT(ierr))THEN
-        ierr=-7
-        self%ierr = ierr
-      END IF
+      CALL step_fail(-7)
       RETURN
     END IF
   END IF
@@ -2861,13 +3069,11 @@ IF(fail_test)THEN
   IF((equil%plasma_bounds(2) < equil%plasma_bounds(1)).AND.equil%has_plasma)error_flag=-3
   IF((equil%o_point(1) < factory%rmin).AND.equil%has_plasma)error_flag=-4
   ! WRITE(*,*)error_flag
-  self%nl_its=-i
-  self%ierr=error_flag
-  IF(PRESENT(ierr))ierr=error_flag
+  CALL step_fail(error_flag)
   RETURN
 END IF
 !---Under-relax solution
-CALL equil%psi%add(1.d0-factory%urf,factory%urf,self%psip)
+IF(.NOT.self%lin_step)CALL equil%psi%add(1.d0-factory%urf,factory%urf,self%psip)
 !---Update flux scale for free and fixed boundary
 IF(.NOT.factory%free)THEN
   CALL equil%psi%add(1.d0,-1.d0,self%psi_vac)
@@ -2879,6 +3085,15 @@ IF(.NOT.factory%free)THEN
     CALL equil%psi%scale(1.d0/equil%psimax)
     equil%ffp_scale=SQRT((equil%ffp_scale**2)/equil%psimax)
     equil%psimax=1.d0
+  ! ELSE IF(self%Ip_target>0.d0)THEN
+  !   itor=self%itor()
+  !   IF(itor<=0.d0)THEN
+  !     error_flag=-5
+  !     EXIT
+  !   END IF
+  !   ffp_scale_prev=itor/self%Ip_target
+  !   CALL self%psi%scale(1.d0/ffp_scale_prev)
+  !   self%ffp_scale=SQRT((self%ffp_scale**2)/ffp_scale_prev)
   END IF
   CALL equil%psi%add(1.d0,1.d0,self%psi_vac)
   CALL equil%psi%add(1.d0,equil%vcontrol_val,self%psi_vcont)
@@ -2892,13 +3107,25 @@ IF(.NOT.(ALL(ieee_is_finite(equil%plasma_bounds)).AND.ALL(ieee_is_finite(equil%o
   CALL step_fail(-10)
   RETURN
 END IF
+!---Reject a new state without closed flux surfaces before it is used (gs_update_bounds collapses the bounds
+!---when no O-point is found), as a frozen-source step returns it without another source evaluation
+IF(equil%has_plasma.AND.(.NOT.(factory%full_domain.OR.factory%dipole_mode.OR.factory%mirror_mode)))THEN
+  IF(equil%plasma_bounds(2)<=equil%plasma_bounds(1))THEN
+    CALL step_fail(-3)
+    RETURN
+  END IF
+  IF(equil%o_point(1)<factory%rmin)THEN
+    CALL step_fail(-4)
+    RETURN
+  END IF
+END IF
 IF(ASSOCIATED(equil%torflux))CALL equil%torflux%update(equil)
 CALL equil%I%update(equil)
 CALL equil%p%update(equil)
 IF(ASSOCIATED(equil%P_ani))CALL equil%P_ani%update(equil)
 CALL self%count_tmap_fails(equil)
 !---Output
-IF(factory%save_visit.AND.factory%plot_step)THEN
+IF(factory%save_visit.AND.(.NOT.self%lin_step).AND.factory%plot_step)THEN
   self%eq_count=self%eq_count+1
   CALL factory%xdmf%add_timestep(REAL(self%eq_count,8))
   CALL equil%psi%get_local(self%vals_tmp)
@@ -2915,8 +3142,19 @@ IF(factory%save_visit.AND.factory%plot_step)THEN
   self%vals_tmp=self%vals_tmp*equil%vcontrol_val
   CALL factory%fe_rep%mesh%save_vertex_scalar(self%vals_tmp,factory%xdmf,'Psi_vcont')
 END IF
+!---A frozen-source step ends here: no new source or residual
+IF(self%lin_step)THEN
+  IF(equil%prof_failed)THEN ! Flux function update of the new state failed
+    CALL step_fail(-10)
+  ELSE IF(self%tmap_fails>0)THEN ! Toroidal flux map of the new state failed
+    CALL step_fail(-9)
+  ELSE
+    converged=.TRUE.
+  END IF
+  RETURN
+END IF
 !---Update vacuum field part
-CALL gs_source(equil,equil%psi,self%rhs,self%psi_ffp,self%psi_press,self%itor_ffp,self%itor_press,self%estored,self%dflux_ffp)
+CALL gs_source(equil,equil%psi,self%rhs,self%psi_ffp,self%psi_press,self%itor_ffp,self%itor_press,self%estored,self%dflux_ffp,self%dflux_dffp,self%f_quad)
 !---Compute error in NL function
 CALL self%tmp_vec%set(0.d0)
 CALL self%tmp_vec%add(0.d0,1.d0,equil%psi,-1.d0,self%psi_vac)
@@ -2932,32 +3170,13 @@ IF(.NOT.ieee_is_finite(self%nl_res))THEN
   CALL step_fail(-10)
   RETURN
 END IF
-
 !---Check if converged
 IF((equil%R0_target>0.d0).AND.(ABS(self%R0_tmp-equil%R0_target)>1.d-8))RETURN
 IF((equil%Z0_target>-1.d98).AND.(ABS(self%Z0_tmp-equil%Z0_target)>1.d-8))RETURN
-! IF((equil%R0_target>0.d0).AND.(i<self%nR0_ramp))CYCLE
 IF(self%tmap_fails>0)RETURN ! Do not converge on a stale toroidal flux map
 IF(equil%prof_failed)RETURN ! Nor on a failed flux function update (ends the solve on the next step)
-IF(SQRT(self%nl_res)<factory%nl_tol)THEN
-  self%nl_its=i
-  converged = .TRUE.
-  RETURN
-END IF
-
-! IF(oft_env%pm)CALL oft_decrease_indent
-IF(i>factory%maxits)THEN
-  error_flag=-1
-END IF
-IF(error_flag==0)THEN
-  self%nl_its=i
-ELSE
-  self%nl_its=-i
-END IF
-IF(PRESENT(ierr))THEN
-  ierr=error_flag
-  self%ierr = ierr
-END IF
+IF(self%dflux_limited)RETURN ! Nor while the diamagnetic flux step is limited (target not reached)
+converged=(SQRT(self%nl_res)<factory%nl_tol)
 CONTAINS
 !---Flag a failed step
 SUBROUTINE step_fail(flag)
@@ -2967,367 +3186,116 @@ self%ierr=flag
 IF(PRESENT(ierr))ierr=flag
 END SUBROUTINE step_fail
 end subroutine gs_step
-
 !------------------------------------------------------------------------------
-!> Calculate a single equilibrium using one GS Solver object
+!> Compute Grad-Shafranov solution for current flux function definitions and targets
 !------------------------------------------------------------------------------
 subroutine gs_solve(self,equil,ierr)
 class(gs_factory), intent(inout) :: self !< G-S factory/device object
 class(gs_equil), intent(inout) :: equil !< G-S equilibrium object
-integer(i4), optional, intent(out) :: ierr !< Error flag
-integer(i4) :: step_err
-logical :: converged = .FALSE.
-integer(i4) :: i
-CHARACTER(LEN=80) :: err_reason
-IF(PRESENT(ierr))ierr = 0
-step_err = 0
-
-IF(oft_env%pm)THEN
-  WRITE(*,'(2A)')oft_indent,'Starting non-linear GS solver (update)'
-  CALL oft_increase_indent
-END IF
-! CALL self%gs_solvers(1)%setup(self, equil, step_err)
-IF(step_err/=0)THEN ! Solver was not set up (eg. non-finite initial flux), nothing to clean up
-  IF(oft_env%pm)CALL oft_decrease_indent
-  IF(PRESENT(ierr))THEN
-    ierr=step_err
-  ELSE
-    err_reason=gs_err_reason(step_err)
-    WRITE(*,'(3A)')oft_indent,'Equilibrium solve Failed: ',TRIM(err_reason)
-  END IF
-  RETURN
-END IF
-DO i=1,self%maxits
-  CALL self%gs_solvers(1)%step(self, equil, i, converged, step_err)
-  IF(oft_env%pm)THEN
-    WRITE(*,'(A,I4,6ES12.4)')oft_indent,i,equil%ffp_scale,equil%p_scale, &
-        SQRT(self%gs_solvers(1)%nl_res),equil%o_point(1),equil%o_point(2),equil%vcontrol_val/mu0
-  END IF
-  IF(step_err /= 0)THEN
-    IF(PRESENT(ierr))THEN
-      ierr = step_err
-      err_reason=gs_err_reason(step_err)
-    END IF
-    IF(oft_env%pm)WRITE(*,'(3A)')oft_indent,'Equilibrium solve Failed: ',TRIM(err_reason)
-    EXIT
-  END IF
-  IF(converged)THEN
-    !---Output
-    IF(self%save_visit.AND.self%plot_final)THEN
-      self%gs_solvers(1)%eq_count=self%gs_solvers(1)%eq_count+1
-      CALL self%xdmf%add_timestep(REAL(self%gs_solvers(1)%eq_count,8))
-      CALL equil%psi%get_local(self%gs_solvers(1)%vals_tmp)
-      IF(equil%plasma_bounds(1)<-1.d98)THEN
-        CALL self%fe_rep%mesh%save_vertex_scalar(self%gs_solvers(1)%vals_tmp,self%xdmf,'Psi')
-      ELSE
-        CALL self%fe_rep%mesh%save_vertex_scalar(self%gs_solvers(1)%vals_tmp-equil%plasma_bounds(1),self%xdmf,'Psi')
-      END IF
-      CALL self%gs_solvers(1)%psi_vac%get_local(self%gs_solvers(1)%vals_tmp)
-      CALL self%fe_rep%mesh%save_vertex_scalar(self%gs_solvers(1)%vals_tmp,self%xdmf,'Psi_vac')
-      CALL self%gs_solvers(1)%psi_eddy%get_local(self%gs_solvers(1)%vals_tmp)
-      CALL self%fe_rep%mesh%save_vertex_scalar(self%gs_solvers(1)%vals_tmp,self%xdmf,'Psi_eddy')
-      CALL self%gs_solvers(1)%psi_vcont%get_local(self%gs_solvers(1)%vals_tmp)
-      self%gs_solvers(1)%vals_tmp=self%gs_solvers(1)%vals_tmp*equil%vcontrol_val
-      CALL self%fe_rep%mesh%save_vertex_scalar(self%gs_solvers(1)%vals_tmp,self%xdmf,'Psi_vcont')
-    END IF
-    self%timing(1)=self%timing(1)+(omp_get_wtime()-self%gs_solvers(1)%t0)
-    ! CALL oft_decrease_indent
-    IF(oft_env%pm)THEN
-      WRITE(*,*)'Timing:',self%timing(1)
-      WRITE(*,*)'  Source:  ',self%timing(2)
-      WRITE(*,*)'  Solve:   ',self%timing(3)
-      WRITE(*,*)'  Boundary:',self%timing(4)
-      WRITE(*,*)'  Other:   ',self%timing(1)-SUM(self%timing(2:4))
-    END IF
-    !---
-    EXIT
-  END IF
-END DO
-IF(oft_env%pm)CALL oft_decrease_indent
-IF(i>self%maxits)THEN
-  step_err=-1
-  IF(self%gs_solvers(1)%tmap_fails>0)step_err=-9 ! Ran out of iterations on a stale toroidal flux map
-  IF(equil%prof_failed)step_err=-10
-  IF(PRESENT(ierr))ierr=step_err
-  self%gs_solvers(1)%nl_its=-self%maxits
-  self%gs_solvers(1)%ierr=step_err
-  err_reason=gs_err_reason(step_err)
-  WRITE(*,'(3A)')oft_indent,'Equilibrium solve Failed: ',TRIM(err_reason)
-END IF
-IF(equil%x_cut_skipped)CALL oft_warn('X-point core axis more than 60 degrees from O - X, second cut skipped')
-! CALL self%gs_solvers(1)%delete(self, equil)
+integer(4), optional, intent(out) :: ierr !< Error flag
+CALL gs_picard_solve(self,equil,.FALSE.,ierr)
 end subroutine gs_solve
 !------------------------------------------------------------------------------
-!> Compute solution to linearized Grad-Shafranov without updating \f$ \psi \f$ for RHS
+!> Compute one frozen-source step of the nonlinear Grad-Shafranov solve
+!!
+!! The source terms are evaluated once from the current \f$ \psi \f$ (and the current profiles, scale
+!! factors, targets and coil currents), and the step then imposes every global and coil target exactly as
+!! one iteration of @ref gs_solve, without under-relaxation or the \f$ R_0 \f$/\f$ Z_0 \f$ target ramp.
+!! Plasma bounds and flux functions are updated from the new \f$ \psi \f$. Starting from a converged
+!! equilibrium with unchanged inputs the step returns the same equilibrium (to the nonlinear tolerance),
+!! and its change under perturbed inputs is the frozen-source linearization used by the reconstruction
+!! Jacobian (see `linearized_fit`).
 !------------------------------------------------------------------------------
-subroutine gs_lin_solve(self,equil,adjust_r0,ierr)
+subroutine gs_lin_solve(self,equil,ierr)
 class(gs_factory), intent(inout) :: self !< G-S factory/device object
 class(gs_equil), intent(inout) :: equil !< G-S equilibrium object
-logical, intent(in) :: adjust_r0 !< Needs docs
 integer(4), optional, intent(out) :: ierr !< Error flag
-class(oft_vector), pointer :: rhs,rhs_bc,psip,psiin,psi_bc,psi_ffp,psi_press
-class(oft_vector), pointer :: psi_vac,psi_vcont
-real(r8), pointer, dimension(:) :: vals_tmp
-type(oft_lag_bginterp), target :: psi_geval
-real(8) :: goptmp(3,3),pt(2),v,pmax,pmin,dpnorm
-real(8) :: opoint(2),f(3),t0,t1,curr,itor_ffp,itor_press,estored,dflux_ffp
-REAL(8) :: psimax,ffp_scale_in,ffp_scale_prev,pnorm0,R0_hist(2),gpsi0(3),gpsi1(3),gpsi2(3)
-REAL(8) :: param_mat(3,3),param_vec(3),param_rhs(3)
-integer(4) :: ii,j,k,error_flag,cell,ierr_loc
+CALL gs_picard_solve(self,equil,.TRUE.,ierr)
+end subroutine gs_lin_solve
+!------------------------------------------------------------------------------
+!> Picard iteration for the nonlinear Grad-Shafranov solve (@ref gs_solve), or a single frozen-source
+!! step of it (@ref gs_lin_solve), using the first solver object (`gs_solvers(1)`)
+!------------------------------------------------------------------------------
+subroutine gs_picard_solve(self,equil,lin_step,ierr)
+class(gs_factory), intent(inout) :: self !< G-S factory/device object
+class(gs_equil), intent(inout) :: equil !< G-S equilibrium object
+logical, intent(in) :: lin_step !< Take a single frozen-source step (no under-relaxation, ramp or convergence check)?
+integer(i4), optional, intent(out) :: ierr !< Error flag
+integer(i4) :: i,nits,error_flag
+logical :: converged
 CHARACTER(LEN=80) :: err_reason
-logical :: pm_save
-t0=omp_get_wtime()
-!---
-error_flag=0
-!---
-ALLOCATE(vals_tmp(equil%psi%n))
-CALL equil%psi%new(psip)
-CALL equil%psi%new(psiin)
-CALL psiin%add(0.d0,1.d0,equil%psi)
-CALL psip%add(0.d0,1.d0,equil%psi)
-ffp_scale_in=equil%ffp_scale
-ffp_scale_prev=equil%ffp_scale
-!---
-CALL equil%psi%new(rhs)
-CALL equil%psi%new(rhs_bc)
-CALL equil%psi%new(psi_bc)
-CALL equil%psi%new(psi_vac)
-CALL equil%psi%new(psi_vcont)
-CALL equil%psi%new(psi_ffp)
-CALL equil%psi%new(psi_press)
-IF(oft_env%pm)THEN
-  WRITE(*,'(2A)')oft_indent,'Starting Linearized GS solver'
-  CALL oft_increase_indent
+IF(.NOT.ASSOCIATED(self%gs_solvers))CALL oft_abort("G-S factory not setup","gs_solve",__FILE__)
+ASSOCIATE(solver=>self%gs_solvers(1))
+!---A frozen-source step is one iteration from the current state, without relaxation or output
+nits=self%maxits
+IF(lin_step)nits=1
+CALL solver%setup(self,equil,lin_step,error_flag)
+IF(error_flag==0)THEN
+  IF(oft_env%pm)THEN
+    IF(lin_step)THEN
+      WRITE(*,'(2A)')oft_indent,'Starting frozen-source GS step'
+    ELSE
+      WRITE(*,'(2A)')oft_indent,'Starting non-linear GS solver'
+    END IF
+    CALL oft_increase_indent
+  END IF
+  converged=.FALSE.
+  DO i=1,nits
+    CALL solver%step(self,equil,i,converged,error_flag)
+    IF(error_flag/=0)EXIT
+    IF(oft_env%pm)THEN
+      IF(lin_step)THEN
+        WRITE(*,'(A,I4,2ES12.4,12X,3ES12.4)')oft_indent,i,equil%ffp_scale,equil%p_scale, &
+          equil%o_point(1),equil%o_point(2),equil%vcontrol_val/mu0
+      ELSE
+        WRITE(*,'(A,I4,6ES12.4)')oft_indent,i,equil%ffp_scale,equil%p_scale, &
+          SQRT(solver%nl_res),equil%o_point(1),equil%o_point(2),equil%vcontrol_val/mu0
+      END IF
+    END IF
+    IF(converged)EXIT
+  END DO
+  IF(oft_env%pm)CALL oft_decrease_indent
+  IF((error_flag==0).AND.(.NOT.converged))THEN
+    error_flag=-1
+    IF(solver%dflux_limited)CALL oft_warn("gs_solve: diamagnetic flux target not reached, it may require F^2 < 0 in the "// &
+      "plasma or depend on a zero F*F' profile")
+    IF(solver%tmap_fails>0)error_flag=-9 ! Ran out of iterations on a stale toroidal flux map
+    IF(equil%prof_failed)error_flag=-10
+    solver%nl_its=-nits
+    solver%ierr=error_flag
+  END IF
+  IF(equil%x_cut_skipped)CALL oft_warn('X-point core axis more than 60 degrees from O - X, second cut skipped')
+  !---Output
+  IF(self%save_visit.AND.(.NOT.lin_step).AND.self%plot_final)THEN
+    solver%eq_count=solver%eq_count+1
+    CALL self%xdmf%add_timestep(REAL(solver%eq_count,8))
+    CALL equil%psi%get_local(solver%vals_tmp)
+    IF(equil%plasma_bounds(1)<-1.d98)THEN
+      CALL self%fe_rep%mesh%save_vertex_scalar(solver%vals_tmp,self%xdmf,'Psi')
+    ELSE
+      CALL self%fe_rep%mesh%save_vertex_scalar(solver%vals_tmp-equil%plasma_bounds(1),self%xdmf,'Psi')
+    END IF
+    CALL solver%psi_vac%get_local(solver%vals_tmp)
+    CALL self%fe_rep%mesh%save_vertex_scalar(solver%vals_tmp,self%xdmf,'Psi_vac')
+    CALL solver%psi_eddy%get_local(solver%vals_tmp)
+    CALL self%fe_rep%mesh%save_vertex_scalar(solver%vals_tmp,self%xdmf,'Psi_eddy')
+    CALL solver%psi_vcont%get_local(solver%vals_tmp)
+    solver%vals_tmp=solver%vals_tmp*equil%vcontrol_val
+    CALL self%fe_rep%mesh%save_vertex_scalar(solver%vals_tmp,self%xdmf,'Psi_vcont')
+  END IF
+  self%timing(1)=self%timing(1)+(omp_get_wtime()-solver%t0)
+  IF(oft_env%pm)THEN
+    WRITE(*,*)'Timing:',self%timing(1)
+    WRITE(*,*)'  Source:  ',self%timing(2)
+    WRITE(*,*)'  Solve:   ',self%timing(3)
+    WRITE(*,*)'  Boundary:',self%timing(4)
+    WRITE(*,*)'  Other:   ',self%timing(1)-SUM(self%timing(2:4))
+  END IF
+  CALL solver%delete(equil)
+  !---
+  IF(self%compute_chi)CALL equil%get_chi
 END IF
-!---Update flux functions
-CALL gs_update_bounds(equil)
-IF(ASSOCIATED(equil%torflux))CALL equil%torflux%update(equil)
-CALL equil%I%update(equil)
-CALL equil%p%update(equil)
-IF(ASSOCIATED(equil%P_ani))CALL equil%P_ani%update(equil)
-!---Get J_phi source term
-CALL gs_source(equil,equil%psi,rhs,psi_ffp,psi_press,itor_ffp,itor_press,estored,dflux_ffp)
-IF(ABS(equil%ffp_scale)>TINY(equil%ffp_scale)*1.d2)CALL psi_ffp%scale(1.d0/equil%ffp_scale)
-!---Update vacuum field part
-CALL psi_vac%set(0.d0)
-DO j=1,self%ncoils
-  ! curr = self%coil_regions(j)%curr
-  CALL psi_vac%add(1.d0,equil%coil_currs(j),self%psi_coil(j)%f)
-END DO
-CALL psi_vcont%set(0.d0)
-DO j=1,self%ncoils
-  ! curr = self%coil_regions(j)%vcont_gain
-  CALL psi_vcont%add(1.d0,self%coil_vcont(j),self%psi_coil(j)%f)
-END DO
-
-param_mat=0.d0
-param_rhs=0.d0
-IF(equil%Ip_target>0.d0)THEN
-  itor_ffp=equil%itor(psi_ffp)
-  itor_press=equil%itor(psi_press)
-  param_mat(1,:)=[itor_ffp,itor_press,0.d0]
-  param_rhs(1)=equil%Ip_target
-ELSE
-  param_mat(1,1)=1.d0
-  param_rhs(1)=equil%ffp_scale
-END IF
-
-!---Get desired O-point location for linear fit
-cell=0
-pt=equil%o_point
-IF(equil%R0_target>0.d0)pt(1)=equil%R0_target
-IF(equil%Z0_target>-1.d98)pt(2)=equil%Z0_target
-CALL bmesh_findcell(self%fe_rep%mesh,cell,pt,f)
-CALL self%fe_rep%mesh%jacobian(cell,f,goptmp,v)
-
-!---Add row for radial control (beta)
-IF((equil%R0_target>0.d0).AND.adjust_r0)THEN
-  !
-  psi_geval%u=>psi_vac
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi0)
-  param_rhs(2)=-gpsi0(1)
-  !
-  psi_geval%u=>psi_vcont
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi0)
-  psi_geval%u=>psi_ffp
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi1)
-  psi_geval%u=>psi_press
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi2)
-  param_mat(2,:)=[gpsi1(1),gpsi2(1),gpsi0(1)]
-ELSE
-  param_mat(2,2)=1.d0
-  param_rhs(2)=equil%p_scale
-END IF
-
-!---Add row for vertical control
-IF((equil%Z0_target>-1.d98).AND.adjust_r0)THEN
-  !
-  CALL bmesh_findcell(self%fe_rep%mesh,cell,pt,f)
-  CALL self%fe_rep%mesh%jacobian(cell,f,goptmp,v)
-  psi_geval%u=>psi_vac
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi0)
-  param_rhs(3)=-gpsi0(2)
-  !
-  psi_geval%u=>psi_vcont
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi0)
-  psi_geval%u=>psi_ffp
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi1)
-  psi_geval%u=>psi_press
-  CALL psi_geval%setup(self%fe_rep)
-  CALL psi_geval%interp(cell,f,goptmp,gpsi2)
-  param_mat(3,:)=[gpsi1(2),gpsi2(2),gpsi0(2)]
-ELSE
-  param_mat(3,3)=1.d0
-  param_rhs(3)=0.d0
-END IF
-
-! Solve for parameters
-pm_save=oft_env%pm; oft_env%pm=.FALSE.
-CALL lapack_matinv(3,param_mat,ierr_loc)
-oft_env%pm=pm_save
-param_vec=MATMUL(param_mat,param_rhs)
-equil%ffp_scale=param_vec(1)
-equil%p_scale=param_vec(2)
-equil%vcontrol_val=param_vec(3)
-
-! Create plasma poloidal flux
-CALL equil%psi%set(0.d0)
-CALL equil%psi%add(0.d0,equil%ffp_scale,psi_ffp,equil%p_scale,psi_press)
-CALL equil%psi%add(1.d0,1.d0,psi_vac)
-CALL equil%psi%add(1.d0,equil%vcontrol_val,psi_vcont)
-
-
-! !---Compute initial guess based on zeroing r-gradient
-! IF(equil%R0_target>0.d0.AND.adjust_r0)THEN
-!   !---Compute toroidal flux contribution
-!   CALL rhs%add(0.d0,1.d0,psi_ffp)
-!   IF(equil%free)THEN ! Set BC for dirichlet flux
-!     CALL psi_bc%set(0.d0)
-!     CALL gs_set_bc(self,self%u_hom,psi_bc)
-!     CALL self%zerob_bc%apply(rhs)
-!     CALL rhs%add(1.d0,1.d0,psi_bc)
-!   ELSE
-!     CALL self%zerob_bc%apply(rhs)
-!   END IF
-!   !---Solve linear system
-!   CALL rhs%get_local(vals_tmp)
-!   self%lu_solver%sec_rhs(:,1) = vals_tmp
-!   !---Compute pressure contribution
-!   CALL rhs%add(0.d0,1.d0,psi_press)
-!   CALL self%zerob_bc%apply(rhs)
-!   pm_save=oft_env%pm; oft_env%pm=.FALSE.
-!   t1=omp_get_wtime()
-!   self%lu_solver%nrhs=2
-!   CALL self%lu_solver%apply(psi_press,rhs)
-!   CALL psi_ffp%restore_local(self%lu_solver%sec_rhs(:,1))
-!   self%lu_solver%nrhs=1
-!   self%timing(3)=self%timing(3)+(omp_get_wtime()-t1)
-!   oft_env%pm=pm_save
-!   !---Update pressure with fixed R0 using bissection
-!   pmin=-1.d99
-!   pmax=-1.d99
-!   pnorm0=self%p_scale
-!   dpnorm=.1d0
-!   R0_hist=0.d0
-!   R0_tmp=self%R0_target
-!   opoint=self%o_point
-!   DO j=1,30
-!     !---Compute initial guess based on zeroing r-gradient
-!     IF(j==1)THEN
-!       pt=[R0_tmp,self%o_point(2)]
-!       cell=0
-!       CALL bmesh_findcell(self%fe_rep%mesh,cell,pt,f)
-!       CALL self%fe_rep%mesh%jacobian(cell,f,goptmp,v)
-!       !
-!       psi_geval%u=>psi_ffp
-!       CALL psi_geval%setup(self%fe_rep)
-!       CALL psi_geval%interp(cell,f,goptmp,gpsi1)
-!       psi_geval%u=>psi_press
-!       CALL psi_geval%setup(self%fe_rep)
-!       CALL psi_geval%interp(cell,f,goptmp,gpsi2)
-!       IF(gpsi2(1)/=0.d0)self%p_scale=-gpsi1(1)/gpsi2(1)
-!       opoint=pt
-!     END IF
-!     !
-!     CALL self%psi%set(0.d0)
-!     CALL self%psi%add(0.d0,1.d0,psi_ffp,self%p_scale,psi_press)
-!     IF(self%R0_target<0.d0)EXIT
-!     !---Compute R0
-!     CALL gs_psimax(self,psimax,opoint(1),opoint(2))
-!     IF(ABS(opoint(1)-R0_tmp)<1.d-4)EXIT
-!     !---Compute next guess for pnorm
-!     IF(opoint(1)>R0_tmp)THEN
-!       R0_hist(2)=opoint(1)
-!       pmax=self%p_scale
-!     END IF
-!     IF(opoint(1)<R0_tmp)THEN
-!       R0_hist(1)=opoint(1)
-!       pmin=self%p_scale
-!     END IF
-!     IF(pmin>-1.d98.AND.pmax>-1.d98)THEN
-!       self%p_scale = (R0_tmp-R0_hist(1))*(pmax-pmin)/(R0_hist(2)-R0_hist(1)) + pmin
-!       CYCLE
-!     END IF
-!     IF(opoint(1)>R0_tmp)self%p_scale = self%p_scale - dpnorm
-!     IF(opoint(1)<R0_tmp)self%p_scale = self%p_scale + dpnorm
-!   END DO
-! ELSE
-!   !---Compute full contribution
-!   CALL rhs%add(0.d0,1.d0,psi_ffp,self%p_scale,psi_press)
-!   IF(self%free)THEN ! Set BC for dirichlet flux
-!     CALL psi_bc%set(0.d0)
-!     CALL gs_set_bc(self,self%u_hom,psi_bc)
-!     IF(self%use_lu)THEN
-!       CALL self%zerob_bc%apply(rhs)
-!       CALL rhs%add(1.d0,1.d0,psi_bc)
-!     ! ELSE
-!     !   CALL self%solver%a%apply(psi_bc,rhs_bc)
-!     !   CALL rhs%add(1.d0,-1.d0,rhs_bc)
-!     END IF
-!   ELSE
-!     CALL self%zerob_bc%apply(rhs)
-!   END IF
-!   !---Solve linear system
-!   t1=omp_get_wtime()
-!   IF(self%use_lu)THEN
-!     CALL self%lu_solver%apply(self%psi,rhs)
-!   ! ELSE
-!   !   pm_save=oft_env%pm; oft_env%pm=.FALSE.
-!   !   CALL self%psi%add(0.d0,1.d0,psi_bc)
-!   !   CALL self%solver%apply(self%psi,rhs)
-!   !   oft_env%pm=pm_save
-!   END IF
-!   self%timing(3)=self%timing(3)+(omp_get_wtime()-t1)
-! END IF
-IF(oft_env%pm)CALL oft_decrease_indent
-! !---Update flux functions
-! CALL gs_update_bounds(self)
-! CALL self%I%update(self)
-! CALL self%p%update(self)
-! IF(ASSOCIATED(self%P_ani))CALL self%P_ani%update(self) ! Is this needed?
-!---
-CALL rhs%delete
-CALL psip%delete
-CALL psiin%delete
-CALL rhs_bc%delete
-CALL psi_bc%delete
-CALL psi_vac%delete
-CALL psi_vcont%delete
-CALL psi_ffp%delete
-CALL psi_press%delete
-DEALLOCATE(rhs,psip,psiin)
-DEALLOCATE(rhs_bc,psi_bc,psi_ffp,psi_press,psi_vac,psi_vcont)
-DEALLOCATE(vals_tmp)
-!---
-IF(self%compute_chi)CALL equil%get_chi
-self%timing(1)=self%timing(1)+(omp_get_wtime()-t0)
+END ASSOCIATE
 IF(PRESENT(ierr))THEN
   ierr=error_flag
 ELSE
@@ -3336,7 +3304,7 @@ ELSE
     WRITE(*,'(3A)')oft_indent,'Equilibrium solve Failed: ',TRIM(err_reason)
   END IF
 END IF
-end subroutine gs_lin_solve
+end subroutine gs_picard_solve
 !------------------------------------------------------------------------------
 !> Compute Grad-Shafranov solution for vacuum (no plasma)
 !------------------------------------------------------------------------------
@@ -3621,24 +3589,39 @@ end subroutine gs_fixed_vflux
 !------------------------------------------------------------------------------
 !> Compute plasma component of RHS source for Grad-Shafranov equation
 !------------------------------------------------------------------------------
-subroutine gs_source(self,a,b,b2,b3,itor_ffp,itor_press,estore,dflux_ffp)
+subroutine gs_source(self,a,b,b2,b3,itor_ffp,itor_press,estore,dflux_ffp,dflux_dffp,f_range)
 class(gs_equil), intent(inout) :: self !< G-S object
 class(oft_vector), TARGET, intent(inout) :: a !< \f$ \psi \f$
 CLASS(oft_vector), intent(inout) :: b !< Full RHS source
 CLASS(oft_vector), intent(inout) :: b2 !< F*F' component of source (including `ffp_scale`)
 CLASS(oft_vector), intent(inout) :: b3 !< P' component of source (without `p_scale`)
 REAL(8), INTENT(out) :: itor_ffp,itor_press,estore,dflux_ffp
+REAL(8), OPTIONAL, INTENT(out) :: dflux_dffp !< Derivative of `dflux_ffp` with respect to `ffp_scale` at fixed \f$ \psi \f$
+REAL(8), OPTIONAL, INTENT(out) :: f_range(2) !< Smallest and largest `I%f` at the plasma quadrature points ([HUGE,-HUGE] if none)
 real(r8), pointer, dimension(:) :: atmp,btmp,b2tmp,b3tmp
 real(8) :: psitmp,gpsitmp(3),goptmp(3,3),det,pt(3),v,ffp(3),t1,gop(3),bcross_kappa(1),pani(2),fpsi(2),ppsi(2)
+real(8) :: dflux_d,ftmp,fq_min,fq_max
 real(8), allocatable :: rhs_loc(:,:),cond_fac(:),rop(:),vcache(:)
+REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
+REAL(r8), POINTER, DIMENSION(:,:) :: qpts
+REAL(r8), POINTER, DIMENSION(:) :: qwts
 integer(4) :: j,m,l
+INTEGER(i4) :: nq,ncut_max,rule
 integer(4), allocatable :: j_lag(:)
 logical :: curved
+LOGICAL :: clipped,in_plasma
 type(oft_lag_brinterp) :: bcross_kappa_fun
 type(gs_factory), pointer :: device
 t1=omp_get_wtime()
 !---
-NULLIFY(atmp,btmp,b2tmp,b3tmp)
+NULLIFY(atmp,btmp,b2tmp,b3tmp,qpts,qwts)
+itor_ffp=0.d0
+itor_press=0.d0
+estore=0.d0
+dflux_ffp=0.d0
+IF(PRESENT(dflux_dffp))dflux_dffp=0.d0
+fq_min=HUGE(1.d0); fq_max=-HUGE(1.d0)
+IF(PRESENT(f_range))f_range=[fq_min,fq_max]
 call b%set(0.d0)
 call b2%set(0.d0)
 call b3%set(0.d0)
@@ -3656,15 +3639,17 @@ ELSE
   NULLIFY(bcross_kappa_fun%u)
 END IF
 !---
-itor_ffp=0.d0
-itor_press=0.d0
-estore=0.d0
-dflux_ffp=0.d0
+dflux_d=0.d0
+!---Rule for the plasma integrals at the LCFS (see gs_plasma_rule_setup)
+CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
 !$omp parallel private(rhs_loc,j_lag,ffp,curved,goptmp,v,m,det,pt,psitmp,l,rop,gop,vcache,bcross_kappa,pani,gpsitmp,fpsi,ppsi) &
-!$omp reduction(+:itor_ffp) reduction(+:itor_press) reduction(+:estore) reduction(+:dflux_ffp)
+!$omp private(cut_pts,cut_wts,qpts,qwts,nq,in_plasma,ftmp) &
+!$omp reduction(+:itor_ffp) reduction(+:itor_press) reduction(+:estore) reduction(+:dflux_ffp) reduction(+:dflux_d) &
+!$omp reduction(min:fq_min) reduction(max:fq_max)
 allocate(rhs_loc(device%fe_rep%nce,3))
 allocate(rop(device%fe_rep%nce),vcache(device%fe_rep%nce))
 allocate(j_lag(device%fe_rep%nce))
+allocate(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
 !$omp do schedule(static)
 do j=1,device%fe_rep%mesh%nc
   ! IF(self%cflag(j)==3)CYCLE ! Vacuum region (no source)
@@ -3675,42 +3660,58 @@ do j=1,device%fe_rep%mesh%nc
     vcache(l) = atmp(j_lag(l))
   END DO
   curved=cell_is_curved(device%fe_rep%mesh,j)
-  do m=1,device%fe_rep%quad%np
-    if(curved.OR.(m==1))call device%fe_rep%mesh%jacobian(j,device%fe_rep%quad%pts(:,m),goptmp,v)
-    det=v*device%fe_rep%quad%wts(m)
-    CALL oft_blag_eval_all(device%fe_rep,j,device%fe_rep%quad%pts(:,m),rop)
+  CALL gs_plasma_cell_quad(self,j,rule,atmp,cut_pts,cut_wts,nq,qpts,qwts)
+  IF(nq==0)CYCLE ! No plasma in this cell
+  do m=1,nq
+    if(curved.OR.(m==1))call device%fe_rep%mesh%jacobian(j,qpts(:,m),goptmp,v)
+    det=v*qwts(m)
+    CALL oft_blag_eval_all(device%fe_rep,j,qpts(:,m),rop)
     ffp=0.d0
-    pt=device%fe_rep%mesh%log2phys(j,device%fe_rep%quad%pts(:,m))
-    IF(gs_test_bounds(self,pt))THEN
+    pt=device%fe_rep%mesh%log2phys(j,qpts(:,m))
+    IF(clipped)THEN
+      in_plasma=.TRUE. ! Points of the plasma part of the cell
+    ELSE
+      in_plasma=gs_test_bounds(self,pt)
+    END IF
+    IF(in_plasma)THEN
       psitmp=0.d0
       !$omp simd reduction(+:psitmp)
       DO l=1,device%fe_rep%nce
         psitmp=psitmp+vcache(l)*rop(l)
       END DO
-      IF(psitmp>self%plasma_bounds(1))THEN
+      IF(clipped)THEN
+        psitmp=MAX(psitmp,self%plasma_bounds(1)) ! Linearized boundary: flux functions held at their LCFS values
+        in_plasma=.TRUE.
+      ELSE
+        in_plasma=(psitmp>self%plasma_bounds(1))
+      END IF
+      IF(in_plasma)THEN
         fpsi=[self%I%f(psitmp),self%I%fp(psitmp)]
         ppsi=[self%P%f(psitmp),self%P%fp(psitmp)]
+        fq_min=MIN(fq_min,fpsi(1)); fq_max=MAX(fq_max,fpsi(1))
         IF(self%mode==0)THEN
           ffp(1:2)=((self%ffp_scale**2)*fpsi(1)+self%ffp_scale*self%I%f_offset)*fpsi(2)
-          itor_ffp = itor_ffp + fpsi(2)*(fpsi(1)+self%I%f_offset)/(pt(1)+gs_epsilon)*v*device%fe_rep%quad%wts(m)
-          dflux_ffp = dflux_ffp + (self%ffp_scale*fpsi(1))/(pt(1)+gs_epsilon)*v*device%fe_rep%quad%wts(m)
+          itor_ffp = itor_ffp + fpsi(2)*(fpsi(1)+self%I%f_offset)/(pt(1)+gs_epsilon)*v*qwts(m)
+          dflux_ffp = dflux_ffp + (self%ffp_scale*fpsi(1))/(pt(1)+gs_epsilon)*v*qwts(m)
+          dflux_d = dflux_d + fpsi(1)/(pt(1)+gs_epsilon)*v*qwts(m)
         ELSE
           ffp(1:2)=0.5d0*self%ffp_scale*fpsi(2)
-          itor_ffp = itor_ffp + 0.5d0*fpsi(2)/(pt(1)+gs_epsilon)*v*device%fe_rep%quad%wts(m)
-          dflux_ffp = dflux_ffp + (SIGN(1.d0,self%I%f_offset)*SQRT(self%ffp_scale*fpsi(1) + self%I%f_offset**2) &
-            - self%I%f_offset)/(pt(1)+gs_epsilon)*v*device%fe_rep%quad%wts(m)
+          itor_ffp = itor_ffp + 0.5d0*fpsi(2)/(pt(1)+gs_epsilon)*v*qwts(m)
+          ftmp = SQRT(self%ffp_scale*fpsi(1) + self%I%f_offset**2) ! |F|, with F^2 = F0^2 + ffp_scale*f
+          dflux_ffp = dflux_ffp + (SIGN(1.d0,self%I%f_offset)*ftmp - self%I%f_offset)/(pt(1)+gs_epsilon)*v*qwts(m)
+          IF(ftmp>0.d0)dflux_d = dflux_d + SIGN(1.d0,self%I%f_offset)*fpsi(1)/(2.d0*ftmp*(pt(1)+gs_epsilon))*v*qwts(m)
         END IF
         ! Handle anisotropic pressure
         IF(ASSOCIATED(self%P_ani))THEN
-          CALL self%P_ani%interp(j,device%fe_rep%quad%pts(:,m),goptmp,pani)
-          CALL bcross_kappa_fun%interp(j,device%fe_rep%quad%pts(:,m),goptmp,bcross_kappa)
+          CALL self%P_ani%interp(j,qpts(:,m),goptmp,pani)
+          CALL bcross_kappa_fun%interp(j,qpts(:,m),goptmp,bcross_kappa)
           ffp([1,3]) = ffp([1,3]) + [self%p_scale,1.d0]*(ppsi(2)*pani(2)+ppsi(1)*(pani(1)-pani(2))*bcross_kappa(1))*(pt(1)**2)
         ELSE
           ffp([1,3]) = ffp([1,3]) + [self%p_scale,1.d0]*ppsi(2)*(pt(1)**2)
         END IF
         !
-        estore = estore + ppsi(1)*v*device%fe_rep%quad%wts(m)*pt(1)
-        itor_press = itor_press + pt(1)*ppsi(2)*v*device%fe_rep%quad%wts(m)
+        estore = estore + ppsi(1)*v*qwts(m)*pt(1)
+        itor_press = itor_press + pt(1)*ppsi(2)*v*qwts(m)
       END IF
     END IF
     pt(1) = MAX(pt(1),gs_epsilon)
@@ -3731,7 +3732,7 @@ do j=1,device%fe_rep%mesh%nc
     b3tmp(m)=b3tmp(m)+rhs_loc(l,3)
   end do
 end do
-deallocate(rhs_loc,j_lag,rop,vcache)
+deallocate(rhs_loc,j_lag,rop,vcache,cut_pts,cut_wts)
 !$omp end parallel
 CALL b%restore_local(btmp,add=.TRUE.)
 CALL b2%restore_local(b2tmp,add=.TRUE.)
@@ -3746,8 +3747,372 @@ estore = estore*2.d0*pi*self%psiscale
 itor_ffp = itor_ffp*self%psiscale
 itor_press = itor_press*self%psiscale
 dflux_ffp = dflux_ffp*self%psiscale
+IF(PRESENT(dflux_dffp))dflux_dffp = dflux_d*self%psiscale
+IF(PRESENT(f_range))f_range=[fq_min,fq_max]
 device%timing(2)=device%timing(2)+(omp_get_wtime()-t1)
 end subroutine gs_source
+!------------------------------------------------------------------------------
+!> Quadrature rule for the plasma part of a cell (cut-cell quadrature, `lcfs_rule` = 1)
+!!
+!! The plasma part of a plasma-region cell is the part where the linear interpolant of
+!! \f$ \psi - \psi_{LCFS} \f$ on the cell's vertices is positive, restricted to the plasma side of the
+!! X-point half-planes of @ref gs_test_bounds, including the second cut at the active X-point when it is set
+!! (all functions are interpolated linearly from the vertices; the spatial bounds of that test enclose every
+!! plasma-region vertex and never cut a cell). Point arrays are sized for `nx_points+1` half-planes.
+!! Points and weights are those of @ref gs_cut_cell_rule, so integrals over the plasma part are continuous
+!! functions of the nodal \f$ \psi \f$, of \f$ \psi_{LCFS} \f$ and of the X-point locations. Integrands
+!! are evaluated at \f$ \max(\psi,\psi_{LCFS}) \f$ (the linear boundary differs from the contour by
+!! \f$ O(h^2) \f$). Cells wholly inside use the cell's standard rule (`whole = .TRUE.`, no points returned).
+!------------------------------------------------------------------------------
+SUBROUTINE gs_plasma_cell_rule(self,cell,psi_verts,npts,pts,wts,whole)
+CLASS(gs_equil), INTENT(inout) :: self !< G-S object
+INTEGER(i4), INTENT(in) :: cell !< Cell index (plasma region)
+REAL(r8), INTENT(in) :: psi_verts(3) !< \f$ \psi \f$ at the cell's vertices
+INTEGER(i4), INTENT(out) :: npts !< Number of points (0 if the cell has no plasma)
+REAL(r8), INTENT(inout) :: pts(:,:) !< Points in logical coordinates [3,:] (size from @ref gs_cut_cell_maxpts)
+REAL(r8), INTENT(inout) :: wts(:) !< Weights, as fractions of the cell (may be negative in cells cut by a half-plane)
+LOGICAL, INTENT(out) :: whole !< Whole cell is plasma: use the cell's standard rule
+INTEGER(i4) :: nplanes,status
+REAL(r8) :: dv(3),hv(3,max_xpoints+1)
+npts=0
+CALL gs_plasma_cell_planes(self,cell,psi_verts,dv,nplanes,hv,status)
+whole=(status==1)
+IF(status/=0)RETURN
+CALL gs_cut_cell_rule(self%device%fe_rep%quad%np,self%device%fe_rep%quad%pts,self%device%fe_rep%quad%wts, &
+  dv,nplanes,hv,npts,pts,wts)
+END SUBROUTINE gs_plasma_cell_rule
+!------------------------------------------------------------------------------
+!> Functions bounding the plasma part of a plasma-region cell (see @ref gs_plasma_cell_rule)
+!!
+!! Returns the vertex values of \f$ \psi - \psi_{LCFS} \f$ and of the X-point half-plane functions that cross the
+!! cell, and whether the cell has no plasma (`status` = -1), is cut (0) or is wholly plasma (1).
+!------------------------------------------------------------------------------
+SUBROUTINE gs_plasma_cell_planes(self,cell,psi_verts,dv,nplanes,hv,status)
+CLASS(gs_equil), INTENT(in) :: self !< G-S object
+INTEGER(i4), INTENT(in) :: cell !< Cell index (plasma region)
+REAL(r8), INTENT(in) :: psi_verts(3) !< \f$ \psi \f$ at the cell's vertices
+REAL(r8), INTENT(out) :: dv(3) !< \f$ \psi - \psi_{LCFS} \f$ at the cell's vertices
+INTEGER(i4), INTENT(out) :: nplanes !< Number of half-planes crossing the cell
+REAL(r8), INTENT(out) :: hv(3,max_xpoints+1) !< Half-plane function values at the cell's vertices [3,nplanes]
+INTEGER(i4), INTENT(out) :: status !< -1: no plasma, 0: cut cell, 1: whole cell is plasma
+INTEGER(i4) :: i,k
+REAL(r8) :: htmp(3)
+CLASS(oft_bmesh), POINTER :: smesh
+smesh=>self%device%fe_rep%mesh
+status=-1
+nplanes=0
+dv=psi_verts-self%plasma_bounds(1)
+IF(ALL(dv<=0.d0))RETURN
+!---X-point half-planes crossing the cell
+DO i=1,self%nx_points
+  DO k=1,3
+    htmp(k)=DOT_PRODUCT(smesh%r(1:2,smesh%lc(k,cell))-self%x_points(:,i),self%x_vecs(:,i))
+  END DO
+  IF(ALL(htmp<=0.d0))RETURN ! Cell on the excluded side
+  IF(ALL(htmp>0.d0))CYCLE
+  nplanes=nplanes+1
+  hv(:,nplanes)=htmp
+END DO
+!---Second cut at the active X-point (same condition as in gs_test_bounds)
+IF((self%nx_points>0).AND.ANY(self%x_cut/=0.d0))THEN
+  DO k=1,3
+    htmp(k)=DOT_PRODUCT(smesh%r(1:2,smesh%lc(k,cell))-self%x_points(:,self%nx_points),self%x_cut)
+  END DO
+  IF(ALL(htmp<=0.d0))RETURN ! Cell on the excluded side
+  IF(.NOT.ALL(htmp>0.d0))THEN
+    nplanes=nplanes+1
+    hv(:,nplanes)=htmp
+  END IF
+END IF
+status=0
+IF(ALL(dv>0.d0).AND.(nplanes==0))status=1
+END SUBROUTINE gs_plasma_cell_planes
+!------------------------------------------------------------------------------
+!> Quadrature rule on the LCFS inside a plasma-region cell, for the variation of the cut-cell integrals
+!!
+!! The LCFS of the cut-cell quadrature (@ref gs_plasma_cell_rule) is, in each cell it crosses, the segment where
+!! the linear interpolant \f$ L \f$ of \f$ \psi - \psi_{LCFS} \f$ on the cell's vertices vanishes, restricted to
+!! the plasma side of the X-point half-planes. The points and weights returned give
+!! \f$ \int_{L=0} f \, dl / |\nabla L| \approx \sum_m f(x_m) \, 2 v(x_m) \, w_m \f$, with \f$ v \f$ the Jacobian
+!! from `mesh%jacobian` at each point (co-area formula, the segment length and \f$ \nabla L \f$ both taken in
+!! the logical coordinates \f$ (\lambda_2,\lambda_3) \f$). The variation of the integral of \f$ f \f$ over the
+!! plasma part of the cell when the vertex values of \f$ \psi \f$ and \f$ \psi_{LCFS} \f$ change is then this
+!! contour integral with the change of \f$ L \f$ at each point (\f$ \sum_k \lambda_k \delta\psi_k -
+!! \delta\psi_{LCFS} \f$) as a factor. The motion of the X-point half-planes is not included.
+!------------------------------------------------------------------------------
+SUBROUTINE gs_plasma_cell_lcfs_quad(self,cell,psi_verts,quad_1d,npts,pts,wts)
+CLASS(gs_equil), INTENT(in) :: self !< G-S object
+INTEGER(i4), INTENT(in) :: cell !< Cell index (plasma region)
+REAL(r8), INTENT(in) :: psi_verts(3) !< \f$ \psi \f$ at the cell's vertices
+TYPE(oft_quad_type), INTENT(in) :: quad_1d !< Line rule on [0,1] (weights summing to one)
+INTEGER(i4), INTENT(out) :: npts !< Number of points (0 if the LCFS does not cross the cell)
+REAL(r8), INTENT(inout) :: pts(:,:) !< Points in logical coordinates [3,quad_1d%np]
+REAL(r8), INTENT(inout) :: wts(:) !< Weights [quad_1d%np]
+INTEGER(i4) :: i,i2,k,nc,nplanes,status
+REAL(r8) :: dv(3),hv(3,max_xpoints+1),ends(3,2),a(3),b(3),t0,t1,ts,h1,h2,glen,slen
+npts=0
+CALL gs_plasma_cell_planes(self,cell,psi_verts,dv,nplanes,hv,status)
+IF(status/=0)RETURN
+!---Ends of the segment L = 0 (on the edges where L changes sign, as in the cut-cell rule)
+nc=0
+DO i=1,3
+  i2=MOD(i,3)+1
+  IF((dv(i)>0.d0).NEQV.(dv(i2)>0.d0))THEN
+    nc=nc+1
+    IF(nc>2)RETURN
+    ts=dv(i)/(dv(i)-dv(i2))
+    ends(:,nc)=0.d0
+    ends(i,nc)=1.d0-ts
+    ends(i2,nc)=ts
+  END IF
+END DO
+IF(nc/=2)RETURN ! Cell cut only by a half-plane
+!---Part of the segment on the plasma side of the half-planes
+t0=0.d0
+t1=1.d0
+DO k=1,nplanes
+  h1=DOT_PRODUCT(ends(:,1),hv(:,k))
+  h2=DOT_PRODUCT(ends(:,2),hv(:,k))
+  IF((h1<=0.d0).AND.(h2<=0.d0))RETURN
+  IF((h1>0.d0).AND.(h2>0.d0))CYCLE
+  ts=h1/(h1-h2)
+  IF(h1>0.d0)THEN
+    t1=MIN(t1,ts)
+  ELSE
+    t0=MAX(t0,ts)
+  END IF
+END DO
+IF(t1<=t0)RETURN
+a=ends(:,1)+t0*(ends(:,2)-ends(:,1))
+b=ends(:,1)+t1*(ends(:,2)-ends(:,1))
+!---Segment length over |grad L|, both in (lambda_2,lambda_3)
+glen=SQRT((dv(2)-dv(1))**2+(dv(3)-dv(1))**2)
+slen=SQRT((b(2)-a(2))**2+(b(3)-a(3))**2)
+IF((glen<=0.d0).OR.(slen<=0.d0))RETURN
+IF(SIZE(wts)<quad_1d%np)CALL oft_abort('Point arrays too small','gs_plasma_cell_lcfs_quad',__FILE__)
+DO i=1,quad_1d%np
+  npts=npts+1
+  pts(:,npts)=a+quad_1d%pts(1,i)*(b-a)
+  wts(npts)=quad_1d%wts(i)*slen/glen
+END DO
+END SUBROUTINE gs_plasma_cell_lcfs_quad
+!------------------------------------------------------------------------------
+!> Rule for the plasma integrals at the LCFS in effect (setting `lcfs_rule`) and what it needs
+!!
+!! - @ref gs_lcfs_point_test (0): the cell's standard rule, and the caller tests each point
+!!   (@ref gs_test_bounds and \f$ \psi > \psi_{LCFS} \f$).
+!! - @ref gs_lcfs_cut_cells (1, default): the points of @ref gs_plasma_cell_rule, all in the plasma part of the
+!!   cell; integrands are evaluated at \f$ \max(\psi,\psi_{LCFS}) \f$ without a point test.
+!!
+!! The point test is used while the LCFS is not set. Every plasma integral takes its rule from here and its points
+!! from @ref gs_plasma_cell_quad, so a further rule is one more case in these two routines.
+!------------------------------------------------------------------------------
+SUBROUTINE gs_plasma_rule_setup(self,rule,maxpts,clipped)
+CLASS(gs_equil), INTENT(in) :: self !< G-S object
+INTEGER(i4), INTENT(out) :: rule !< Rule in effect
+INTEGER(i4), INTENT(out) :: maxpts !< Size of the point storage for @ref gs_plasma_cell_quad
+LOGICAL, INTENT(out) :: clipped !< Points lie in the plasma part (no point test)?
+rule=self%device%lcfs_rule
+IF(self%plasma_bounds(1)<=-1.d98)rule=gs_lcfs_point_test
+maxpts=0
+clipped=.FALSE.
+SELECT CASE(rule)
+CASE(gs_lcfs_point_test)
+CASE(gs_lcfs_cut_cells)
+  maxpts=gs_cut_cell_maxpts(self%device%fe_rep%quad%np,self%nx_points+1)
+  clipped=.TRUE.
+CASE DEFAULT
+  CALL oft_abort('Invalid value of "lcfs_rule"','gs_plasma_rule_setup',__FILE__)
+END SELECT
+END SUBROUTINE gs_plasma_rule_setup
+!------------------------------------------------------------------------------
+!> Points and weights for an integral over the plasma part of a plasma-region cell (rule from
+!! @ref gs_plasma_rule_setup)
+!!
+!! With the point test these are the cell's standard rule; with cut cells they are those of
+!! @ref gs_plasma_cell_rule (the standard rule for cells wholly inside).
+!------------------------------------------------------------------------------
+SUBROUTINE gs_plasma_cell_quad(self,cell,rule,psi_vals,cut_pts,cut_wts,nq,qpts,qwts)
+CLASS(gs_equil), INTENT(inout) :: self !< G-S object
+INTEGER(i4), INTENT(in) :: cell !< Cell index (plasma region)
+INTEGER(i4), INTENT(in) :: rule !< Rule in effect (from @ref gs_plasma_rule_setup)
+REAL(r8), INTENT(in) :: psi_vals(:) !< \f$ \psi \f$ at all nodes (vertices first)
+REAL(r8), TARGET, INTENT(inout) :: cut_pts(:,:) !< Point storage [3,maxpts]
+REAL(r8), TARGET, INTENT(inout) :: cut_wts(:) !< Weight storage [maxpts]
+INTEGER(i4), INTENT(out) :: nq !< Number of points (0 if the cell has no plasma)
+REAL(r8), POINTER, INTENT(out) :: qpts(:,:) !< Points in logical coordinates [3,nq]
+REAL(r8), POINTER, INTENT(out) :: qwts(:) !< Weights (fractions of the cell) [nq]
+LOGICAL :: whole
+nq=self%device%fe_rep%quad%np
+qpts=>self%device%fe_rep%quad%pts
+qwts=>self%device%fe_rep%quad%wts
+SELECT CASE(rule)
+CASE(gs_lcfs_cut_cells)
+  CALL gs_plasma_cell_rule(self,cell,psi_vals(self%device%fe_rep%mesh%lc(:,cell)),nq,cut_pts,cut_wts,whole)
+  IF(whole)THEN
+    nq=self%device%fe_rep%quad%np
+  ELSE
+    qpts=>cut_pts
+    qwts=>cut_wts
+  END IF
+END SELECT
+END SUBROUTINE gs_plasma_cell_quad
+!------------------------------------------------------------------------------
+!> Size of the point arrays needed by @ref gs_cut_cell_rule
+!------------------------------------------------------------------------------
+PURE FUNCTION gs_cut_cell_maxpts(nq,nplanes) RESULT(maxpts)
+INTEGER(i4), INTENT(in) :: nq !< Number of points in the cell rule
+INTEGER(i4), INTENT(in) :: nplanes !< Maximum number of half-planes
+INTEGER(i4) :: maxpts
+! Two triangles after the first cut; the j-th half-plane adds two polygons of at most 4+j edges
+maxpts=nq*(2+8*nplanes+nplanes*(nplanes+1))
+END FUNCTION gs_cut_cell_maxpts
+!------------------------------------------------------------------------------
+!> Quadrature rule for the part of a triangle where a linear function is positive (cut-cell rule)
+!!
+!! The region is the part of the cell where the linear function with vertex values `dv` is positive,
+!! restricted to where each of the `nplanes` linear functions with vertex values `hv` is positive.
+!! The cell's rule (`qpts`, `qwts`; fully symmetric, as all OFT triangle rules) is mapped onto triangles
+!! covering the region, and the construction makes every point and weight a continuous function of `dv`
+!! and `hv`, also when the region changes shape:
+!! - Clip by `dv` (vertices visited in cell order) and triangulate from the first vertex of the kept
+!!   polygon. When the region is the whole cell this is the cell itself, so the result is the cell's rule
+!!   exactly; when a vertex value crosses zero the triangles change only by members of zero area or by a
+!!   cyclic relabeling of one triangle, which leaves a fully symmetric rule unchanged. A cell entering or
+!!   leaving the region therefore changes the integral continuously, from zero to the standard rule.
+!! - A half-plane splits the current region \f$ K \f$ into a kept part \f$ K' \f$ and a removed part
+!!   \f$ R \f$. The integral over \f$ K' \f$ is taken as \f$ w (I_K - C_R) + (1-w) C_{K'} \f$, with
+!!   \f$ w = |K'|/|K| \f$ and \f$ C \f$ the rule on the triangles joining a polygon's area centroid to
+!!   its edges (unchanged by relabeling or repeated vertices). It is continuous as \f$ R \f$ vanishes
+!!   (\f$ w \to 1 \f$) and as \f$ K' \f$ vanishes (\f$ w \to 0 \f$); weights may then be negative.
+!!
+!! Weights are fractions of the cell (the cell's rule sums to one).
+!------------------------------------------------------------------------------
+SUBROUTINE gs_cut_cell_rule(nq,qpts,qwts,dv,nplanes,hv,npts,pts,wts)
+INTEGER(i4), INTENT(in) :: nq !< Number of points in the cell rule
+REAL(r8), INTENT(in) :: qpts(:,:) !< Cell rule points in logical (barycentric) coordinates [3,nq]
+REAL(r8), INTENT(in) :: qwts(:) !< Cell rule weights [nq]
+REAL(r8), INTENT(in) :: dv(3) !< Values at the cell's vertices of the function whose positive part is integrated
+INTEGER(i4), INTENT(in) :: nplanes !< Number of half-plane functions
+REAL(r8), INTENT(in) :: hv(:,:) !< Half-plane function values at the cell's vertices [3,nplanes]
+INTEGER(i4), INTENT(out) :: npts !< Number of points (0 if the region is empty)
+REAL(r8), INTENT(inout) :: pts(:,:) !< Points in logical coordinates [3,:]
+REAL(r8), INTENT(inout) :: wts(:) !< Weights, fractions of the cell [:]
+INTEGER(i4), PARAMETER :: maxv=32
+REAL(r8), PARAMETER :: area_tol=1.d-14
+INTEGER(i4) :: i,j,k,np,nk,nr
+REAL(r8) :: poly(3,maxv),kept(3,maxv),rem(3,maxv),pv(maxv),area_old,area_new,w
+npts=0
+!---Clip the cell by dv and triangulate from the first kept vertex
+np=3
+poly=0.d0
+DO i=1,3
+  poly(i,i)=1.d0
+END DO
+pv(1:3)=dv
+CALL clip_poly(np,poly,pv,nk,kept)
+IF(nk<3)RETURN
+np=nk
+poly(:,1:np)=kept(:,1:np)
+DO k=2,np-1
+  CALL add_tri(poly(:,1),poly(:,k),poly(:,k+1),1.d0)
+END DO
+!---Half-planes
+DO j=1,nplanes
+  DO i=1,np
+    pv(i)=DOT_PRODUCT(poly(:,i),hv(:,j))
+  END DO
+  IF(ALL(pv(1:np)>0.d0))CYCLE
+  area_old=poly_area(np,poly)
+  CALL clip_poly(np,poly,pv,nk,kept)
+  area_new=0.d0
+  IF(nk>=3)area_new=poly_area(nk,kept)
+  IF((area_old<=area_tol).OR.(area_new<=0.d0))THEN
+    npts=0 ! Nothing left (continuous: w and C_K' vanish together)
+    RETURN
+  END IF
+  pv(1:np)=-pv(1:np)
+  CALL clip_poly(np,poly,pv,nr,rem)
+  w=area_new/area_old
+  wts(1:npts)=w*wts(1:npts)
+  IF(nr>=3)CALL add_centroid_fan(nr,rem,-w)
+  CALL add_centroid_fan(nk,kept,1.d0-w)
+  np=nk
+  poly(:,1:np)=kept(:,1:np)
+END DO
+CONTAINS
+!> Keep the part of a convex polygon where a linear function (vertex values `fv`) is positive
+SUBROUTINE clip_poly(n,p,fv,nout,pout)
+INTEGER(i4), INTENT(in) :: n
+REAL(r8), INTENT(in) :: p(:,:),fv(:)
+INTEGER(i4), INTENT(out) :: nout
+REAL(r8), INTENT(out) :: pout(:,:)
+INTEGER(i4) :: ii,i2
+REAL(r8) :: s
+nout=0
+DO ii=1,n
+  i2=MOD(ii,n)+1
+  IF(fv(ii)>0.d0)THEN
+    IF(nout>=SIZE(pout,2))CALL oft_abort('Polygon size exceeded','gs_cut_cell_rule',__FILE__)
+    nout=nout+1
+    pout(:,nout)=p(:,ii)
+  END IF
+  IF((fv(ii)>0.d0).NEQV.(fv(i2)>0.d0))THEN
+    s=fv(ii)/(fv(ii)-fv(i2))
+    IF(nout>=SIZE(pout,2))CALL oft_abort('Polygon size exceeded','gs_cut_cell_rule',__FILE__)
+    nout=nout+1
+    pout(:,nout)=p(:,ii)+s*(p(:,i2)-p(:,ii))
+  END IF
+END DO
+END SUBROUTINE clip_poly
+!> Twice the signed area of a polygon in the first two logical coordinates (1 for the whole cell)
+FUNCTION poly_area(n,p) RESULT(a)
+INTEGER(i4), INTENT(in) :: n
+REAL(r8), INTENT(in) :: p(:,:)
+REAL(r8) :: a
+INTEGER(i4) :: ii,i2
+a=0.d0
+DO ii=2,n-1
+  i2=ii+1
+  a=a+(p(1,ii)-p(1,1))*(p(2,i2)-p(2,1))-(p(2,ii)-p(2,1))*(p(1,i2)-p(1,1))
+END DO
+END FUNCTION poly_area
+!> Map the cell rule onto triangle (a,b,c), weights scaled by `scale`
+SUBROUTINE add_tri(a,b,c,scale)
+REAL(r8), INTENT(in) :: a(3),b(3),c(3),scale
+REAL(r8) :: frac
+INTEGER(i4) :: m
+frac=(b(1)-a(1))*(c(2)-a(2))-(b(2)-a(2))*(c(1)-a(1))
+IF(frac==0.d0)RETURN
+IF(npts+nq>SIZE(wts))CALL oft_abort('Point arrays too small','gs_cut_cell_rule',__FILE__)
+DO m=1,nq
+  npts=npts+1
+  pts(:,npts)=a*qpts(1,m)+b*qpts(2,m)+c*qpts(3,m)
+  wts(npts)=scale*frac*qwts(m)
+END DO
+END SUBROUTINE add_tri
+!> Map the cell rule onto the triangles joining the area centroid of a convex polygon to its edges
+SUBROUTINE add_centroid_fan(n,p,scale)
+INTEGER(i4), INTENT(in) :: n
+REAL(r8), INTENT(in) :: p(:,:),scale
+REAL(r8) :: cen(3),a,cr
+INTEGER(i4) :: ii,i2
+a=0.d0
+cen=0.d0
+DO ii=2,n-1 ! Centroid relative to the first vertex
+  i2=ii+1
+  cr=(p(1,ii)-p(1,1))*(p(2,i2)-p(2,1))-(p(2,ii)-p(2,1))*(p(1,i2)-p(1,1))
+  a=a+cr
+  cen=cen+cr*(p(:,ii)+p(:,i2)-2.d0*p(:,1))
+END DO
+IF(ABS(a)<=area_tol)RETURN
+cen=p(:,1)+cen/(3.d0*a)
+DO ii=1,n
+  i2=MOD(ii,n)+1
+  CALL add_tri(cen,p(:,ii),p(:,i2),scale)
+END DO
+END SUBROUTINE add_centroid_fan
+END SUBROUTINE gs_cut_cell_rule
 !------------------------------------------------------------------------------
 !> Compute toroidal flux potential from Grad-Shafranov solution
 !------------------------------------------------------------------------------
@@ -3829,6 +4194,8 @@ call dels_grnd%delete
 DEALLOCATE(rhs,psihat,dels_grnd)
 CALL solver%delete(.TRUE.)
 DEALLOCATE(solver)
+CALL psi_interp%delete
+DEALLOCATE(vals_tmp)
 end subroutine gs_get_chi
 !------------------------------------------------------------------------------
 !> Compute toroidal current for Grad-Shafranov equilibrium
@@ -3864,7 +4231,12 @@ type(oft_lag_brinterp), target :: psi_eval,bcross_kappa_fun
 type(oft_lag_bginterp), target :: psi_geval
 real(8) :: itor_loc,goptmp(3,3),v,psitmp(1),bcross_kappa(1),H,ani_fac,pani(2)
 real(8) :: pt(3),curr_cent(2)
+REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
+REAL(r8), POINTER, DIMENSION(:,:) :: qpts
+REAL(r8), POINTER, DIMENSION(:) :: qwts
 integer(4) :: i,m
+INTEGER(i4) :: nq,ncut_max,rule
+LOGICAL :: clipped
 type(gs_factory), pointer :: device
 IF(.NOT.self%has_plasma)THEN
   IF(PRESENT(centroid))centroid = 0.d0
@@ -3886,15 +4258,19 @@ END IF
 !---
 itor=0.d0
 curr_cent=0.d0
+CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
+ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
 do i=1,device%fe_rep%mesh%nc
   IF(device%fe_rep%mesh%reg(i)/=1)CYCLE
-  do m=1,device%fe_rep%quad%np
-    call device%fe_rep%mesh%jacobian(i,device%fe_rep%quad%pts(:,m),goptmp,v)
-    call psi_eval%interp(i,device%fe_rep%quad%pts(:,m),goptmp,psitmp)
+  CALL gs_plasma_cell_quad(self,i,rule,psi_eval%vals,cut_pts,cut_wts,nq,qpts,qwts)
+  do m=1,nq
+    call device%fe_rep%mesh%jacobian(i,qpts(:,m),goptmp,v)
+    call psi_eval%interp(i,qpts(:,m),goptmp,psitmp)
     ! IF(psitmp(1)<self%plasma_bounds(1).OR.psitmp(1)>self%plasma_bounds(2))CYCLE
-    pt=device%fe_rep%mesh%log2phys(i,device%fe_rep%quad%pts(:,m))
+    pt=device%fe_rep%mesh%log2phys(i,qpts(:,m))
+    IF(clipped)psitmp(1)=MAX(psitmp(1),self%plasma_bounds(1))
     !---Compute Magnetic Field
-    IF(gs_test_bounds(self,pt).AND.psitmp(1)>self%plasma_bounds(1))THEN
+    IF(clipped.OR.(gs_test_bounds(self,pt).AND.psitmp(1)>self%plasma_bounds(1)))THEN
       IF(self%mode==0)THEN
         itor_loc = self%I%Fp(psitmp(1))*((self%ffp_scale**2)*self%I%f(psitmp(1))+self%ffp_scale*self%I%f_offset)/(pt(1)+gs_epsilon)
       ELSE
@@ -3902,17 +4278,18 @@ do i=1,device%fe_rep%mesh%nc
       END IF
       ! Handle anisotropic pressure
       IF(ASSOCIATED(self%P_ani))THEN
-        CALL self%P_ani%interp(i,device%fe_rep%quad%pts(:,m),goptmp,pani)
-        CALL bcross_kappa_fun%interp(i,device%fe_rep%quad%pts(:,m),goptmp,bcross_kappa)
+        CALL self%P_ani%interp(i,qpts(:,m),goptmp,pani)
+        CALL bcross_kappa_fun%interp(i,qpts(:,m),goptmp,bcross_kappa)
         itor_loc = itor_loc + self%p_scale*pt(1)*(self%P%fp(psitmp(1))*pani(2)+self%P%f(psitmp(1))*(pani(1)-pani(2))*bcross_kappa(1))
       ELSE
         itor_loc = itor_loc + self%p_scale*pt(1)*self%P%Fp(psitmp(1))
       END IF
-      itor = itor + itor_loc*v*device%fe_rep%quad%wts(m)
-      curr_cent = curr_cent + itor_loc*pt(1:2)*v*device%fe_rep%quad%wts(m)
+      itor = itor + itor_loc*v*qwts(m)
+      curr_cent = curr_cent + itor_loc*pt(1:2)*v*qwts(m)
     END IF
   end do
 end do
+DEALLOCATE(cut_pts,cut_wts)
 IF(PRESENT(centroid))centroid = curr_cent/itor
 itor=itor*self%psiscale
 IF(ASSOCIATED(bcross_kappa_fun%u))THEN
@@ -3952,6 +4329,8 @@ CALL self%psi%get_local(psi_vals)
 
 ! t1=omp_get_wtime()
 IF(device%mirror_mode)THEN
+  IF(device%nlimiter_pts==0)CALL oft_abort("Mirror mode requires at least one non-node limiter point", &
+    "gs_update_bounds",__FILE__)
   self%o_point=[0.05d0,0.d0] ! TODO: Handle this better!
   self%plasma_bounds(2)=0.d0
   x_point(1,:)=-1.d0
@@ -3989,7 +4368,7 @@ IF(self%o_point(1)<0.d0)THEN
   self%plasma_bounds(1)=MAXVAL(psi_vals) !MINVAL(psiv%v)
   self%plasma_bounds(2)=MAXVAL(psi_vals)
   self%nx_points=0
-  self%o_point=[0.5d0, 0.d0]
+  self%o_point=[(device%rmin+device%rmax)/2.d0, 0.d0]
   DEALLOCATE(psi_vals)
   RETURN
 END IF
@@ -4125,6 +4504,9 @@ END IF
 DEALLOCATE(psi_vals)
 ! t2=omp_get_wtime()
 ! WRITE(*,*)'Limiter',t2-t1
+!---In mirror mode the plasma boundary is set only by limiter points, so at least one must be used
+IF(device%mirror_mode.AND.(v<-1.d98))CALL oft_abort("Mirror mode requires at least one limiter point "// &
+  "in the plasma region","gs_update_bounds",__FILE__)
 
 IF(v>self%plasma_bounds(1).OR.self%nx_points==0)THEN
   self%plasma_bounds(1)=v
@@ -4495,6 +4877,8 @@ DO i=1,npts
   WRITE(io_unit,'(7E18.10)')pts(:,i),B
 END DO
 CLOSE(io_unit)
+CALL psi_eval%delete
+CALL psi_geval%delete
 end subroutine gs_save_fields
 !---------------------------------------------------------------------------------
 !> Needs docs
@@ -4593,22 +4977,32 @@ real(8) :: dflux !< Toroidal flux increment due to plasma
 type(oft_lag_brinterp), target :: psi_eval
 real(8) :: goptmp(3,3),v,psitmp(1),pt(3)
 real(8) :: Btor
+REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
+REAL(r8), POINTER, DIMENSION(:,:) :: qpts
+REAL(r8), POINTER, DIMENSION(:) :: qwts
 integer(4) :: i,m
+INTEGER(i4) :: nq,ncut_max,rule
+LOGICAL :: clipped
 type(gs_factory), pointer :: device
 device=>self%device
 !---
 psi_eval%u=>self%psi
 CALL psi_eval%setup(device%fe_rep)
 dflux=0.d0
-!$omp parallel do private(m,pt,goptmp,v,psitmp,Btor) reduction(+:dflux)
+CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
+!$omp parallel private(m,pt,goptmp,v,psitmp,Btor,cut_pts,cut_wts,qpts,qwts,nq) reduction(+:dflux)
+allocate(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
+!$omp do
 do i=1,device%fe_rep%mesh%nc
   IF(device%fe_rep%mesh%reg(i)/=1)CYCLE
-  do m=1,device%fe_rep%quad%np
-    call device%fe_rep%mesh%jacobian(i,device%fe_rep%quad%pts(:,m),goptmp,v)
-    call psi_eval%interp(i,device%fe_rep%quad%pts(:,m),goptmp,psitmp)
+  CALL gs_plasma_cell_quad(self,i,rule,psi_eval%vals,cut_pts,cut_wts,nq,qpts,qwts)
+  do m=1,nq
+    call device%fe_rep%mesh%jacobian(i,qpts(:,m),goptmp,v)
+    call psi_eval%interp(i,qpts(:,m),goptmp,psitmp)
     ! IF(psitmp(1)<self%plasma_bounds(1).OR.psitmp(1)>self%plasma_bounds(2))CYCLE
-    pt=device%fe_rep%mesh%log2phys(i,device%fe_rep%quad%pts(:,m))
-    IF(gs_test_bounds(self,pt).AND.(psitmp(1)>self%plasma_bounds(1)))THEN
+    pt=device%fe_rep%mesh%log2phys(i,qpts(:,m))
+    IF(clipped)psitmp(1)=MAX(psitmp(1),self%plasma_bounds(1))
+    IF(clipped.OR.(gs_test_bounds(self,pt).AND.(psitmp(1)>self%plasma_bounds(1))))THEN
       pt(1)=MAX(pt(1),gs_epsilon)
       !---Compute differential toroidal Field
       IF(self%mode==0)THEN
@@ -4618,11 +5012,14 @@ do i=1,device%fe_rep%mesh%nc
         - self%I%f_offset)/pt(1)
       END IF
       !---Update integrand
-      dflux = dflux + Btor*v*device%fe_rep%quad%wts(m)
+      dflux = dflux + Btor*v*qwts(m)
     END IF
   end do
 end do
+deallocate(cut_pts,cut_wts)
+!$omp end parallel
 dflux=dflux*self%psiscale
+CALL psi_eval%delete
 end function gs_dflux
 !------------------------------------------------------------------------------
 !> Poloidal current function \f$ F = R B_\phi \f$ at (unnormalized) \f$ \psi \f$
@@ -4707,6 +5104,9 @@ do i=1,device%fe_rep%mesh%nc
     ener = ener + DOT_PRODUCT(B,B)*v*device%fe_rep%quad%wts(m)*pt(1)
   end do
 end do
+CALL psi_eval%delete
+CALL gpsi_eval%delete
+CALL gchi_eval%delete
 end subroutine gs_helicity
 !---------------------------------------------------------------------------------
 !> Needs docs
@@ -4943,8 +5343,8 @@ do j=1,nr
     END IF
     !---LCFS length and spatial bounds
     IF(PRESENT(dl).AND.(j==1))THEN
-      !---Extrapolate to real LCFS if diverted
-      IF(gseq%diverted.AND.(psi_q(1)<0.05d0))THEN
+      !---Extrapolate to real LCFS if traced inside it (diverted or fixed-boundary `lcfs_pad`)
+      IF(gs_lcfs_proj(gseq,psi_q(1)))THEN
         DO i=1,active_tracer%nsteps
           pt(1:2)=ptout(2:3,i)
           pt_proj(1:2)=pt(1:2)-gseq%o_point
@@ -4996,6 +5396,22 @@ DEALLOCATE(field)
 !$omp end parallel
 CALL psi_int%delete()
 end subroutine gs_get_qprof
+!------------------------------------------------------------------------------
+!> Project the LCFS outputs of @ref gs_get_qprof (`dl`, `rbounds`, `zbounds`) from surface `psi_q(1)` onto the LCFS?
+!!
+!! Only when the surface was traced just inside the LCFS (\f$ 0 < \f$ `psi_q(1)` \f$ < 0.05 \f$) of a diverted plasma
+!! or of a standard fixed-boundary plasma (eg. the `lcfs_pad` of `get_stats`), whose LCFS the projection along rays
+!! from the O-point reaches. Limited free-boundary plasmas are traced at the requested surface, and full-domain,
+!! mirror and dipole equilibria are never projected (their plasma bounds or O-point do not define these rays).
+!------------------------------------------------------------------------------
+PURE FUNCTION gs_lcfs_proj(gseq,psi_lcfs) RESULT(proj)
+CLASS(gs_equil), INTENT(in) :: gseq !< G-S object
+REAL(r8), INTENT(in) :: psi_lcfs !< Normalized flux of the traced surface, `psi_q(1)` (0 at the LCFS)
+LOGICAL :: proj !< Project the traced points onto the LCFS?
+LOGICAL :: fixed_std
+fixed_std=.NOT.(gseq%device%free.OR.gseq%device%full_domain.OR.gseq%device%mirror_mode.OR.gseq%device%dipole_mode)
+proj=(gseq%diverted.OR.fixed_std).AND.(psi_lcfs>0.d0).AND.(psi_lcfs<0.05d0)
+END FUNCTION gs_lcfs_proj
 !------------------------------------------------------------------------------
 !> Get the tolerance for flux surface tracing with the selected field-line tracer
 !!
@@ -5112,6 +5528,140 @@ CALL field%delete()
 CALL psi_int%delete
 end subroutine gs_trace_surf
 !------------------------------------------------------------------------------
+!> Trace a field line in physical coordinates until it leaves the plasma region (region 1)
+!!
+!! The field line is traced in pseudo-time, with \f$ d\mathbf{x}/d\tau = \mathbf{B} \f$ (see
+!! `trace_layout` in @ref gs_b_interp), along with the length along the field line
+!! \f$ L = \int |B| d\tau \f$ (connection length), using the Runge-Kutta tracer (`trace_type=3`). It is
+!! intended for open field lines outside the LCFS, which end on the boundary of the plasma region. If the
+!! maximum number of steps is reached the trace up to that point is still returned. The trace starts from
+!! `pt`, or, if `pt(1)<0`, from the first point on the outboard midplane (\f$ Z = Z_{axis} \f$, moving
+!! outward from the O-point) where the normalized flux equals `psi_start`. On output `psi_start` and `pt`
+!! both describe the starting point used.
+!!
+!! Status on exit:
+!! - `1`: Trace left the plasma region (success)
+!! - `-1`: Maximum number of steps reached
+!! - `-2`: A step failed away from the boundary of the plasma region
+!! - `-3`: Trace stalled away from the boundary of the plasma region
+!! - `-4`: Solution is no longer finite
+!! - `-5`: Starting point is not in the plasma region
+!! - `-6`: Starting point is inside the LCFS
+!! - `-7`: `psi_start` not found on the outboard midplane within the plasma region
+!! - `-8`: Plasma bounds are not available, eg. no O-point (`psi_start` cannot be used)
+!! - `-9`: Tracer type is not the Runge-Kutta tracer (`trace_type=3`)
+!------------------------------------------------------------------------------
+SUBROUTINE gs_trace_fl(gseq,psi_start,pt,direction,maxsteps,points,npoints,status)
+CLASS(gs_equil), TARGET, INTENT(inout) :: gseq !< G-S object
+REAL(r8), INTENT(inout) :: psi_start !< Normalized flux of the starting point (1 at the O-point, 0 at
+!! the LCFS, <0 outside the LCFS; `1.E99` on output if the plasma bounds are not available)
+REAL(r8), INTENT(inout) :: pt(2) !< Starting point (`pt(1)<0` to start from `psi_start`) [2]
+INTEGER(i4), INTENT(in) :: direction !< Direction of tracing (`1`: along \f$ B \f$, `-1`: against \f$ B \f$)
+INTEGER(i4), INTENT(in) :: maxsteps !< Maximum number of steps
+REAL(r8), INTENT(inout) :: points(:,:) !< Pseudo-time, R, Z and length along the field line (negative
+!! when `direction=-1`) at each point [4,maxsteps+2]
+INTEGER(i4), INTENT(out) :: npoints !< Number of points in trace
+INTEGER(i4), INTENT(out) :: status !< Status of trace (see above)
+TYPE(gs_b_interp), TARGET :: field
+TYPE(oft_lag_brinterp) :: psi_int
+CLASS(oft_bmesh), POINTER :: smesh
+INTEGER(i4) :: i,cell,nscan
+REAL(r8) :: f(3),gop(3,3),psi_tmp(1),x1,x2,psi_surf,pt_tmp(2),pt_last(2),psi_last
+REAL(r8), PARAMETER :: tol=1.d-8
+LOGICAL :: at_bound,have_bounds
+npoints=0
+IF(gseq%device%trace_type/=3)THEN
+  status=-9
+  RETURN
+END IF
+gop=0.d0
+smesh=>gseq%device%fe_rep%mesh
+!---Bounds are equal (finite) if no O-point was found
+have_bounds=ALL(ABS(gseq%plasma_bounds)<=1.d98).AND.(gseq%plasma_bounds(2)>gseq%plasma_bounds(1))
+x1=gseq%plasma_bounds(1); x2=gseq%plasma_bounds(2)
+psi_int%u=>gseq%psi
+CALL psi_int%setup(gseq%device%fe_rep)
+!---Map the starting flux to a point on the outboard midplane
+IF(pt(1)<0.d0)THEN
+  IF(.NOT.have_bounds)THEN
+    status=-8
+    CALL psi_int%delete
+    RETURN
+  END IF
+  psi_surf=x1+(x2-x1)*psi_start
+  !---Bracket the first crossing moving outward within the plasma region (sampling at most once
+  !---per characteristic cell size in the plasma region, with the last sample on the region
+  !---boundary), then refine
+  nscan=MAX(1,FLOOR((gseq%device%rmax-gseq%o_point(1))/gseq%device%plasma_hrms))
+  status=-7
+  cell=0
+  pt_last=gseq%o_point
+  psi_last=x2
+  DO i=1,nscan
+    pt_tmp=[gseq%o_point(1)+(gseq%device%rmax-gseq%o_point(1))*i/REAL(nscan,8),gseq%o_point(2)]
+    CALL bmesh_findcell(smesh,cell,pt_tmp,f)
+    at_bound=(cell==0).OR.(MAXVAL(f)>1.d0+tol).OR.(MINVAL(f)<-tol)
+    IF(.NOT.at_bound)at_bound=(smesh%reg(cell)/=1)
+    IF(at_bound)THEN
+      pt_tmp=pt_last+tracing_region_bisect(smesh,pt_last,pt_tmp,1)*(pt_tmp-pt_last)
+      cell=0
+      CALL bmesh_findcell(smesh,cell,pt_tmp,f)
+      IF(cell==0)EXIT
+    END IF
+    CALL psi_int%interp(cell,f,gop,psi_tmp)
+    IF((psi_tmp(1)-psi_surf)*(psi_last-psi_surf)<=0.d0)THEN
+      pt=pt_last+(pt_tmp-pt_last)*(psi_last-psi_surf)/(psi_last-psi_tmp(1))
+      CALL gs_psi2r(gseq,psi_surf,pt,psi_int)
+      status=0
+      EXIT
+    END IF
+    IF(at_bound)EXIT
+    pt_last=pt_tmp
+    psi_last=psi_tmp(1)
+  END DO
+  IF(status/=0)THEN
+    CALL psi_int%delete
+    RETURN
+  END IF
+END IF
+!---Check the starting point
+cell=0
+CALL bmesh_findcell(smesh,cell,pt,f)
+IF((cell==0).OR.(MAXVAL(f)>1.d0+tol).OR.(MINVAL(f)<-tol))THEN
+  status=-5
+  CALL psi_int%delete
+  RETURN
+END IF
+CALL psi_int%interp(cell,f,gop,psi_tmp)
+CALL psi_int%delete
+IF(have_bounds)THEN
+  psi_start=(psi_tmp(1)-x1)/(x2-x1)
+ELSE
+  psi_start=1.d99
+END IF
+IF(smesh%reg(cell)/=1)THEN
+  status=-5
+  RETURN
+END IF
+!---Field lines inside the LCFS are closed
+IF(have_bounds.AND.gs_test_bounds(gseq,pt).AND.(psi_tmp(1)>x1))THEN
+  status=-6
+  RETURN
+END IF
+!---Trace
+CALL set_tracer(gseq%device%trace_type)
+field%trace_layout=.TRUE.
+CALL field%setup(gseq)
+active_tracer%neq=3
+active_tracer%B=>field
+active_tracer%maxsteps=maxsteps
+active_tracer%tol=gs_trace_tol(gseq%device,1.d-8,1.d-10)
+CALL tracing_fs(smesh,pt,1,direction,points,npoints)
+status=active_tracer%status
+CALL active_tracer%delete
+CALL field%delete()
+END SUBROUTINE gs_trace_fl
+!------------------------------------------------------------------------------
 !> Needs Docs
 !------------------------------------------------------------------------------
 subroutine gs_prof_interp_setup(self,gs)
@@ -5217,7 +5767,7 @@ integer(4), intent(in) :: cell !< Cell for interpolation
 real(8), intent(in) :: f(:) !< Position in cell in logical coord [3]
 real(8), intent(in) :: gop(3,3) !< Logical gradient vectors at f [3,3]
 real(8), intent(out) :: val(:) !< Reconstructed field at f [3]
-real(8) :: psitmp(1),gpsitmp(3),pt(3)
+REAL(r8) :: psitmp(1),gpsitmp(3),pt(3),btmp(3)
 logical :: in_plasma
 pt=self%equil%device%fe_rep%mesh%log2phys(cell,f)
 in_plasma=.TRUE.
@@ -5230,18 +5780,23 @@ END IF
 CALL self%psi_eval%interp(cell,f,gop,psitmp)
 CALL self%psi_geval%interp(cell,f,gop,gpsitmp)
 ! Evaluate B-field
-val(1)=-self%equil%psiscale*gpsitmp(2)/(pt(1)+gs_epsilon)
-val(3)=self%equil%psiscale*gpsitmp(1)/(pt(1)+gs_epsilon)
+btmp(1)=-self%equil%psiscale*gpsitmp(2)/(pt(1)+gs_epsilon)
+btmp(3)=self%equil%psiscale*gpsitmp(1)/(pt(1)+gs_epsilon)
 IF(in_plasma.AND.(psitmp(1)>self%equil%plasma_bounds(1)))THEN
   IF(self%equil%mode==0)THEN
-    val(2)=self%equil%psiscale*(self%equil%ffp_scale*self%equil%I%f(psitmp(1))+self%equil%I%f_offset)/(pt(1)+gs_epsilon)
+    btmp(2)=self%equil%psiscale*(self%equil%ffp_scale*self%equil%I%f(psitmp(1))+self%equil%I%f_offset)/(pt(1)+gs_epsilon)
   ELSE
-    val(2)=self%equil%psiscale*SIGN(1.d0,self%equil%I%f_offset)*SQRT(self%equil%ffp_scale*self%equil%I%f(psitmp(1)) + self%equil%I%f_offset**2)/(pt(1)+gs_epsilon)
+    btmp(2)=self%equil%psiscale*SIGN(1.d0,self%equil%I%f_offset)*SQRT(self%equil%ffp_scale*self%equil%I%f(psitmp(1)) + self%equil%I%f_offset**2)/(pt(1)+gs_epsilon)
   END IF
 ELSE
-  val(2)=self%equil%psiscale*self%equil%I%f_offset/(pt(1)+gs_epsilon)
+  btmp(2)=self%equil%psiscale*self%equil%I%f_offset/(pt(1)+gs_epsilon)
 END IF
-IF(self%normalized)val(1:3)=val(1:3)/(magnitude(val(1:3))+1.d-10)
+IF(self%normalized)btmp(1:3)=btmp(1:3)/(magnitude(btmp(1:3))+1.d-10)
+IF(self%trace_layout)THEN
+  val(1:3)=[btmp(1),btmp(3),magnitude(btmp)]
+ELSE
+  val(1:3)=btmp
+END IF
 end subroutine gs_b_interp_apply
 !------------------------------------------------------------------------------
 !> Needs Docs
@@ -5881,11 +6436,12 @@ IF(.NOT.ASSOCIATED(mat))THEN
     dense_flag(bc_nodes(1)%v)=1
     !---Add dense blocks
     CALL graph_add_dense_blocks(graph1,graph2,dense_flag,bc_nodes)
+    IF(nnonaxi>0)DEALLOCATE(graph1%kr,graph1%lc) ! Graph with non-continuous regions only (replaced in `graph2`)
     NULLIFY(graph1%kr,graph1%lc)
     graph1%nnz=graph2%nnz
     graph1%kr=>graph2%kr
     graph1%lc=>graph2%lc
-    DEALLOCATE(dense_flag)
+    DEALLOCATE(dense_flag,bc_nodes)
   END IF
   !---Add coil blocks
   IF((dt_in>0.d0).AND.(self%ncoils>0))THEN
@@ -5907,6 +6463,9 @@ IF(.NOT.ASSOCIATED(mat))THEN
   CALL oft_lag_vec%delete
   DEALLOCATE(oft_lag_vec)
   NULLIFY(graphs(1,1)%g)
+  !---Free graph with dense blocks, if used (otherwise `graph1` points to the graph of the FE representation)
+  NULLIFY(graph1%kr,graph1%lc)
+  IF(ASSOCIATED(graph2%kr))DEALLOCATE(graph2%kr,graph2%lc)
   IF((dt_in>0.d0).AND.(self%ncoils>0))THEN
     DEALLOCATE(graphs(2,1)%g%kr,graphs(2,1)%g%lc)
     DEALLOCATE(graphs(1,2)%g%kr,graphs(1,2)%g%lc)
@@ -6249,6 +6808,13 @@ subroutine factory_destroy(self)
 class(gs_factory), intent(inout) :: self !< G-S object
 integer(i4) :: i,j
 IF(oft_debug_print(2))WRITE(*,*)"Destroying Grad-Shafranov factory object"
+!---Equilibria are not owned by the factory and may no longer exist, so they are not passed
+IF(ASSOCIATED(self%gs_solvers))THEN
+  DO i=1,SIZE(self%gs_solvers)
+    CALL self%gs_solvers(i)%delete()
+  END DO
+  DEALLOCATE(self%gs_solvers)
+END IF
 IF(ASSOCIATED(self%gs_zerob_bc))THEN
   CALL self%gs_zerob_bc%delete()
   DEALLOCATE(self%gs_zerob_bc)

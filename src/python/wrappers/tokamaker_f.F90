@@ -31,11 +31,11 @@ USE oft_blag_operators, ONLY: oft_lag_brinterp, oft_lag_bginterp, oft_blag_proje
 USE mhd_utils, ONLY: mu0
 USE axi_green, ONLY: green
 USE oft_gs, ONLY: gs_factory, gs_equil, gs_eq_ptr, gs_save_fields, gs_setup_walls, build_dels, flux_func, &
-  gs_fixed_vflux, gs_get_qprof, gs_trace_surf, gs_b_interp, gs_j_interp, gs_prof_interp, &
+  gs_fixed_vflux, gs_get_qprof, gs_trace_surf, gs_trace_fl, gs_b_interp, gs_j_interp, gs_prof_interp, &
   gs_plasma_mutual, gs_source, gs_err_reason, gs_coil_source, gs_coil_source_distributed, gs_vacuum_solve, &
   gs_coil_mutual_pair, gs_project_b, gs_save_mug, gs_update_bounds
 USE oft_gs_util, ONLY: gs_comp_globals, gs_save_eqdsk, gs_save_ifile, gs_profile_load, gs_profile_save, &
-  gs_calc_vloop, gs_save_tokamaker, gs_load_tokamaker
+  gs_calc_vloop, gs_save_tokamaker, gs_load_tokamaker, gs_plasma_cell_fraction
 USE oft_gs_profiles, ONLY: torflux_map, torflux_setup, torflux_attach, torflux_unwrap
 USE oft_gs_fit, ONLY: fit_gs, fit_gs_error, fit_gs_setup, fit_gs_destroy, fit_constraint_ptr, fit_pm
 USE oft_gs_td, ONLY: oft_tmaker_td, eig_gs_td
@@ -51,21 +51,22 @@ IMPLICIT NONE
 !---------------------------------------------------------------------------------
 TYPE, BIND(C) :: tokamaker_settings_type
   LOGICAL(KIND=c_bool) :: pm = .FALSE. !< Print 'performance' information (eg. iteration count) during run?
-  LOGICAL(KIND=c_bool) :: free_boundary = .FALSE. !< Perform free-boundary calculation?
+  LOGICAL(KIND=c_bool) :: free_boundary = .FALSE. !< Perform free-boundary calculation? (see \ref doc_tokamaker_model_options_bc)
   LOGICAL(KIND=c_bool) :: limited_only = .FALSE. !< Do not search for X-points when determining LCFS?
-  LOGICAL(KIND=c_bool) :: dipole_mode = .FALSE. !< Use dipole mode (only toroidal current, no pressure gradient)
-  LOGICAL(KIND=c_bool) :: mirror_mode = .FALSE. !< Use mirror mode (symmetry about z=0 plane, only upper half of mesh used)
+  LOGICAL(KIND=c_bool) :: dipole_mode = .FALSE. !< Use dipole mode (see \ref doc_tokamaker_model_options_dipole)
+  LOGICAL(KIND=c_bool) :: mirror_mode = .FALSE. !< Use mirror mode (see \ref doc_tokamaker_model_options_mirror)
   INTEGER(KIND=c_int) :: maxits = 40 !< Maximum NL iteration count for G-S solver
-  INTEGER(KIND=c_int) :: mode = 1 !< Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$)
+  INTEGER(KIND=c_int) :: mode = 1 !< Parallel current source formulation used (0 -> define \f$F'\f$, 1 -> define \f$F*F'\f$; see \ref doc_tokamaker_model_options_source)
   INTEGER(KIND=c_int) :: trace_type = 3 !< Field-line tracer for flux surfaces not handled by the contour method (1 -> LSODE, 3 -> Runge-Kutta)
+  INTEGER(KIND=c_int) :: lcfs_rule = 1 !< Rule for the plasma integrals at the LCFS (0 -> point test, 1 -> cut-cell quadrature)
   REAL(KIND=c_double) :: urf = 0.3d0 !< Under-relaxation factor for NL fixed-point iteration
   REAL(KIND=c_double) :: nl_tol = 1.d-6 !< Convergence tolerance for NL solver
-  REAL(KIND=c_double) :: rmin = 0.d0 !< Minimum magnetic axis major radius, used to catch 'lost' equilibria
-  REAL(KIND=c_double) :: lim_zmax = 1.d99 !< Maximum vertical range for limiter points, can be used to exclude complex diverter regions
+  REAL(KIND=c_double) :: rmin = 0.d0 !< Minimum magnetic axis major radius, used to catch 'lost' equilibria (see \ref doc_tokamaker_model_options_lim)
+  REAL(KIND=c_double) :: lim_zmax = 1.d99 !< Maximum vertical range for limiter points, can be used to exclude complex diverter regions (see \ref doc_tokamaker_model_options_lim)
   REAL(KIND=c_double) :: ffp_target_weight = -1.d0 !< Weight for global F*F' targets when treated as soft constraints (negative for hard constraints)
   REAL(KIND=c_double) :: pp_target_weight = -1.d0 !< Weight for global P' targets when treated as soft constraints (negative for hard constraints)
   REAL(KIND=c_double) :: opoint_target_weight = -1.d0 !< Weight for global O-point targets when treated as soft constraints (negative for hard constraints)
-  TYPE(c_ptr) :: limiter_file !< File containing additional limiter points not included in mesh (default: 'none')
+  TYPE(c_ptr) :: limiter_file !< File containing additional limiter points not included in mesh (default: 'none'; see \ref doc_tokamaker_model_options_lim)
 END TYPE tokamaker_settings_type
 !---------------------------------------------------------------------------------
 !> TokaMaker reconstruction settings structure for passing settings between Python to Fortran
@@ -177,6 +178,8 @@ TYPE(gs_equil), POINTER :: new_equil
 INTEGER(i4), VALUE, INTENT(in) :: eq_idx
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_equil_ccast(new_equil_ptr,new_equil,error_str))RETURN
+!---Release any solver in use, while the equilibrium being replaced still exists
+CALL tMaker_obj%device%gs_solvers(eq_idx)%delete(tMaker_obj%gs_equils(eq_idx)%eq)
 tMaker_obj%gs_equils(eq_idx)%eq=>new_equil
 END SUBROUTINE tokamaker_equil_set
 !---------------------------------------------------------------------------------
@@ -224,12 +227,11 @@ CHARACTER(KIND=c_char), OPTIONAL, INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Er
 LOGICAL :: success
 !---Clear error flag
 IF(PRESENT(error_str))CALL copy_string('',error_str)
-IF(.NOT.ASSOCIATED(tMaker_obj%gs_equils(1)%eq))THEN
+success=ASSOCIATED(tMaker_obj%gs_equils)
+IF(success)success=ASSOCIATED(tMaker_obj%gs_equils(1)%eq)
+IF(.NOT.success)THEN
   IF(PRESENT(error_str))CALL copy_string('Equilibrium object not allocated',error_str)
-  success=.FALSE.
-  RETURN
 END IF
-success=.TRUE.
 END FUNCTION tokamaker_require_equil
 !---------------------------------------------------------------------------------
 !> Require TokaMaker wrapper object to have TokaMaker time-dependent solver object allocated
@@ -247,6 +249,42 @@ IF(.NOT.ASSOCIATED(tMaker_obj%gs_td))THEN
 END IF
 success=.TRUE.
 END FUNCTION tokamaker_require_td
+!---------------------------------------------------------------------------------
+!> Require at least one non-node limiter point when mirror mode is used
+!!
+!! Mesh-based limiters are disabled in mirror mode, so the limiting flux surface is set
+!! only by points from @ref tokamaker_set_limiter_pts or the `limiter_file` setting.
+!---------------------------------------------------------------------------------
+FUNCTION tokamaker_require_mirror_lim(device,error_str) RESULT(success)
+TYPE(gs_factory), INTENT(in) :: device !< G-S device object
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+LOGICAL :: success
+CALL copy_string('',error_str)
+success=.TRUE.
+IF(device%mirror_mode.AND.(device%nlimiter_pts==0))THEN
+  CALL copy_string('Mirror mode requires at least one limiter point, set with "set_limiter_points()" or the ' &
+    //'"limiter_file" setting',error_str)
+  success=.FALSE.
+END IF
+END FUNCTION tokamaker_require_mirror_lim
+!---------------------------------------------------------------------------------
+!> Require a free-boundary model
+!!
+!! Time-dependent operators need the free-boundary condition, which is only built when the model is
+!! set up with `free_boundary=True`.
+!---------------------------------------------------------------------------------
+FUNCTION tokamaker_require_free(device,error_str) RESULT(success)
+TYPE(gs_factory), INTENT(in) :: device !< G-S device object
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+LOGICAL :: success
+CALL copy_string('',error_str)
+success=.TRUE.
+IF(.NOT.device%free)THEN
+  CALL copy_string('Time-dependent, stability and wall-mode calculations require a free-boundary model ' &
+    //'("free_boundary=True")',error_str)
+  success=.FALSE.
+END IF
+END FUNCTION tokamaker_require_free
 !---------------------------------------------------------------------------------
 !> Evaluate Green's function for axisymmetric toroidal current loop
 !---------------------------------------------------------------------------------
@@ -348,12 +386,6 @@ LOGICAL :: file_exists
 real(r8), POINTER :: vals_tmp(:)
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
-!---Destroy GS solvers
-DO i=1, tMaker_obj%n_eq
-  IF(ASSOCIATED(tMaker_obj%device%gs_solvers))THEN
-    CALL tMaker_obj%device%gs_solvers(i)%delete(tMaker_obj%device, tMaker_obj%gs_equils(i)%eq)
-  END IF
-END DO
 !---Destroy objects
 IF(ASSOCIATED(tMaker_obj%r_plot))DEALLOCATE(tMaker_obj%r_plot)
 IF(ASSOCIATED(tMaker_obj%lc_plot))DEALLOCATE(tMaker_obj%lc_plot)
@@ -403,6 +435,7 @@ INTEGER(4) :: i,ierr,io_unit,npts,iostat
 REAL(8) :: theta
 LOGICAL :: file_exists
 real(r8), POINTER :: vals_tmp(:)
+CHARACTER(LEN=OFT_ERROR_SLEN) :: err_tmp
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 
 fe_ptr=C_NULL_PTR
@@ -414,7 +447,6 @@ IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 tMaker_obj%n_eq = n_eq
 tMaker_obj%device%n_eq = n_eq
 ALLOCATE(tMaker_obj%gs_equils(n_eq))
-ALLOCATE(tMaker_obj%device%gs_solvers(n_eq))
 DO i=1, n_eq
   ALLOCATE(tMaker_obj%gs_equils(i)%eq)
 END DO
@@ -459,6 +491,21 @@ tMaker_obj%device%save_visit=.FALSE.
 tMaker_obj%device%full_domain=full_domain
 CALL gs_setup_walls(tMaker_obj%device)
 CALL tMaker_obj%device%load_limiters
+!---Points from "limiter_file" must be in the plasma region, as for tokamaker_set_limiter_pts
+DO i=1,tMaker_obj%device%nlimiter_pts
+  SELECT CASE(tMaker_obj%device%check_limiter_pt(tMaker_obj%device%limiter_pts(:,i)))
+  CASE(1)
+    WRITE(err_tmp,'(A,ES11.3,A,ES11.3,A)')'Limiter point (R,Z) = (',tMaker_obj%device%limiter_pts(1,i),',', &
+      tMaker_obj%device%limiter_pts(2,i),') from "limiter_file" is outside the mesh'
+  CASE(2)
+    WRITE(err_tmp,'(A,ES11.3,A,ES11.3,A)')'Limiter point (R,Z) = (',tMaker_obj%device%limiter_pts(1,i),',', &
+      tMaker_obj%device%limiter_pts(2,i),') from "limiter_file" is not in the plasma region'
+  CASE DEFAULT
+    CYCLE
+  END SELECT
+  CALL copy_string(TRIM(err_tmp),error_str)
+  RETURN
+END DO
 CALL tMaker_obj%device%init()
 ! ALLOCATE(tMaker_obj%gs_equil)
 ! tMaker_obj%gs_equils(eq_idx)%eq%mode=tMaker_obj%mode
@@ -816,11 +863,14 @@ REAL(c_double), VALUE, INTENT(in) :: delta !< Triangularity
 TYPE(c_ptr), VALUE, INTENT(in) :: rhs_source !< Current source term (optional)
 INTEGER(i4), VALUE, INTENT(in) :: eq_idx
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-INTEGER(i4) :: ierr,setup_ierr
+INTEGER(i4) :: ierr
 REAL(8), POINTER, DIMENSION(:) :: rhs_tmp
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_mirror_lim(tMaker_obj%device,error_str))RETURN
+!---Release any solver in use, so that it is set up again from the new flux
+CALL tMaker_obj%device%gs_solvers(eq_idx)%delete(tMaker_obj%gs_equils(eq_idx)%eq)
 IF(c_associated(rhs_source))THEN
   CALL c_f_pointer(rhs_source, rhs_tmp, [tMaker_obj%gs_equils(eq_idx)%eq%psi%n])
   CALL tMaker_obj%device%init_psi(tMaker_obj%gs_equils(eq_idx)%eq,ierr,curr_source=rhs_tmp)
@@ -828,23 +878,21 @@ ELSE
   CALL tMaker_obj%device%init_psi(tMaker_obj%gs_equils(eq_idx)%eq,ierr,r0=[r0,z0],a=a,kappa=kappa,delta=delta)
 END IF
 IF(ierr/=0)CALL copy_string(gs_err_reason(ierr),error_str)
-CALL tMaker_obj%device%gs_solvers(eq_idx)%setup(tMaker_obj%device, tMaker_obj%gs_equils(eq_idx)%eq, setup_ierr)
-IF((ierr==0).AND.(setup_ierr/=0))CALL copy_string(gs_err_reason(setup_ierr),error_str)
 END SUBROUTINE tokamaker_init_psi
 !---------------------------------------------------------------------------------
-!> Perform nonlinear solve to find equilibrium solution for given profiles, targets, etc.
+!> Check that an equilibrium solve (@ref tokamaker_solve or @ref tokamaker_lin_solve) can start
+!!
+!! @returns `.TRUE.` if the solve can proceed, otherwise `.FALSE.` with the reason in `error_str`
 !---------------------------------------------------------------------------------
-SUBROUTINE tokamaker_solve(tMaker_ptr,vacuum,nl_its,error_str) BIND(C,NAME="tokamaker_solve")
-TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
-LOGICAL(c_bool), VALUE, INTENT(in) :: vacuum !< Perform vacuum solve?
-INTEGER(c_int), INTENT(out) :: nl_its !< Number of nonlinear iterations
-CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-INTEGER(i4) :: ntargets,ierr
-LOGICAL :: vac_save
+FUNCTION tokamaker_solve_ready(tMaker_obj,error_str) RESULT(ready)
+TYPE(tokamaker_instance), INTENT(inout) :: tMaker_obj !< TokaMaker object
+CHARACTER(KIND=c_char), INTENT(inout) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if ready)
+LOGICAL :: ready
+INTEGER(i4) :: ntargets
 CHARACTER(LEN=256) :: missing
-TYPE(tokamaker_instance), POINTER :: tMaker_obj
-IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+ready=.FALSE.
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_mirror_lim(tMaker_obj%device,error_str))RETURN
 !---Inputs the bootstrap profile needs (missing ones would abort inside the solve; a vacuum solve updates it too)
 IF(ASSOCIATED(tMaker_obj%gs_equils(1)%eq%I))THEN
   SELECT TYPE(I=>torflux_unwrap(tMaker_obj%gs_equils(1)%eq%I))
@@ -863,6 +911,21 @@ IF(ANY(tMaker_obj%device%rcoils>0.d0).AND.(tMaker_obj%device%dt>0.d0))THEN
     RETURN
   END IF
 END IF
+ready=.TRUE.
+END FUNCTION tokamaker_solve_ready
+!---------------------------------------------------------------------------------
+!> Perform nonlinear solve to find equilibrium solution for given profiles, targets, etc.
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_solve(tMaker_ptr,vacuum,nl_its,error_str) BIND(C,NAME="tokamaker_solve")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+LOGICAL(c_bool), VALUE, INTENT(in) :: vacuum !< Perform vacuum solve?
+INTEGER(c_int), INTENT(out) :: nl_its !< Number of nonlinear iterations
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+INTEGER(i4) :: ierr
+LOGICAL :: vac_save
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_solve_ready(tMaker_obj,error_str))RETURN
 IF(vacuum)THEN
   vac_save=tMaker_obj%gs_equils(1)%eq%has_plasma
   tMaker_obj%gs_equils(1)%eq%has_plasma=.FALSE.
@@ -875,30 +938,56 @@ IF(ierr/=0)CALL copy_string(gs_err_reason(ierr),error_str)
 nl_its=tMaker_obj%device%gs_solvers(1)%nl_its
 END SUBROUTINE tokamaker_solve
 
-SUBROUTINE tokamaker_multistep(tMaker_ptr, sim_converged, error_str) BIND(C,NAME="tokamaker_multistep")
+!---------------------------------------------------------------------------------
+!> Advance every equilibrium by one iteration of the nonlinear solve
+!!
+!! The solver of each equilibrium is set up from its current state on the first call after it was released,
+!! which happens on setup, @ref tokamaker_init_psi, @ref tokamaker_equil_set, @ref tokamaker_set_saddles and
+!! (for the first equilibrium) any regular solve
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_multistep(tMaker_ptr,sim_converged,error_str) BIND(C,NAME="tokamaker_multistep")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
-LOGICAL(c_bool), INTENT(out) :: sim_converged
+LOGICAL(c_bool), INTENT(out) :: sim_converged !< Have all equilibria converged?
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-INTEGER(i4) :: step_err
-INTEGER(i4) :: i
-TYPE(gs_equil) :: myeq
-LOGICAL :: step_converged = .FALSE.
+INTEGER(i4) :: i,step_err
+LOGICAL :: step_converged
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
-step_err = 0
-
+sim_converged=.FALSE.
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
-sim_converged = .TRUE.
-
-DO i=1, tMaker_obj%n_eq
-  CALL tMaker_obj%device%gs_solvers(i)%step(tMaker_obj%device, tMaker_obj%gs_equils(i)%eq, tMaker_obj%step, step_converged, step_err)
-  sim_converged = sim_converged.AND.step_converged
-  IF(step_err /= 0)THEN
-    print *, 'Error=', step_err
-    CALL copy_string('Error in GS solver step.',error_str)
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+!---Restart iteration count (used to ramp targets) if this is the start of a new set of solves
+IF(.NOT.ANY(tMaker_obj%device%gs_solvers%initialized))tMaker_obj%step=1
+sim_converged=.TRUE.
+DO i=1,tMaker_obj%n_eq
+  step_err=0
+  step_converged=.FALSE.
+  IF(.NOT.tMaker_obj%device%gs_solvers(i)%initialized)THEN
+    CALL tMaker_obj%device%gs_solvers(i)%setup(tMaker_obj%device,tMaker_obj%gs_equils(i)%eq,ierr=step_err)
   END IF
+  IF(step_err==0)CALL tMaker_obj%device%gs_solvers(i)%step(tMaker_obj%device,tMaker_obj%gs_equils(i)%eq, &
+    tMaker_obj%step,step_converged,step_err)
+  sim_converged=sim_converged.AND.step_converged
+  IF(step_err/=0)CALL copy_string('Error in GS solver step: '//TRIM(gs_err_reason(step_err)),error_str)
 END DO
-tMaker_obj%step = tMaker_obj%step + 1
+tMaker_obj%step=tMaker_obj%step+1
 END SUBROUTINE tokamaker_multistep
+!---------------------------------------------------------------------------------
+!> Take one frozen-source step of the nonlinear solve from the current equilibrium
+!!
+!! See @ref grad_shaf::gs_lin_solve. From a converged equilibrium the step returns that equilibrium, and its
+!! change under perturbed profiles, scales, targets or coil currents is the frozen-source linearization.
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_lin_solve(tMaker_ptr,error_str) BIND(C,NAME="tokamaker_lin_solve")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+INTEGER(i4) :: ierr
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_solve_ready(tMaker_obj,error_str))RETURN
+tMaker_obj%device%timing=0.d0
+CALL tMaker_obj%device%lin_solve(tMaker_obj%gs_equils(1)%eq,ierr)
+IF(ierr/=0)CALL copy_string(gs_err_reason(ierr),error_str)
+END SUBROUTINE tokamaker_lin_solve
 !---------------------------------------------------------------------------------
 !> Perform linear solve to find vacuum solution for given BCs and current sources
 !---------------------------------------------------------------------------------
@@ -956,6 +1045,10 @@ IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj))THEN
 END IF
 IF(.NOT.tokamaker_require_equil(tMaker_obj))THEN
   error_flag=-101
+  RETURN
+END IF
+IF(tMaker_obj%device%mirror_mode.AND.(tMaker_obj%device%nlimiter_pts==0))THEN
+  error_flag=-103 ! Mirror mode requires at least one limiter point (see tokamaker_require_mirror_lim)
   RETURN
 END IF
 error_flag=0
@@ -1084,6 +1177,8 @@ LOGICAL :: pm_save
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 #ifdef HAVE_ARPACK
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_free(tMaker_equil_obj%device,error_str))RETURN
+IF(.NOT.tokamaker_require_mirror_lim(tMaker_equil_obj%device,error_str))RETURN
 IF(ANY(tMaker_equil_obj%device%Rcoils>0.d0))THEN
   CALL copy_string('Eigenvalue solve not supported with Vcoils',error_str)
   RETURN
@@ -1117,6 +1212,8 @@ TYPE(tokamaker_instance), POINTER :: tMaker_obj
 #ifdef HAVE_ARPACK
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_free(tMaker_obj%device,error_str))RETURN
+IF(.NOT.tokamaker_require_mirror_lim(tMaker_obj%device,error_str))RETURN
 IF(ANY(tMaker_obj%device%Rcoils>0.d0))THEN
   CALL copy_string('Eigenvalue solve not supported with Vcoils',error_str)
   RETURN
@@ -1149,6 +1246,8 @@ LOGICAL :: has_dynamics
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_free(tMaker_obj%device,error_str))RETURN
+IF(.NOT.tokamaker_require_mirror_lim(tMaker_obj%device,error_str))RETURN
 !---Masked regions are only used by coupled workflows and would bypass the conductor check below
 IF(ANY(tMaker_obj%device%ignore_rmask))CALL oft_abort("Time-dependent solve not supported with masked regions", &
   "tokamaker_setup_td",__FILE__)
@@ -1183,6 +1282,7 @@ REAL(8), ALLOCATABLE, DIMENSION(:) :: coil_currents,coil_voltages
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_td(tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_mirror_lim(tMaker_obj%device,error_str))RETURN
 ALLOCATE(coil_currents(tMaker_obj%device%ncoils),coil_voltages(tMaker_obj%device%ncoils))
 CALL c_f_pointer(curr_ptr, vals_tmp, [tMaker_obj%device%ncoils])
 coil_currents=vals_tmp*mu0
@@ -1228,6 +1328,9 @@ reg_loc=c_loc(tMaker_obj%reg_plot)
 END SUBROUTINE tokamaker_get_mesh
 !---------------------------------------------------------------------------------
 !> Get limiter geometry information
+!!
+!! @note `r_loc` is only valid until the next call, which frees it, so callers must copy it.
+!! `loop_ptr` points to data owned by the TokaMaker object
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_get_limiter(tMaker_ptr,np,r_loc,nloops,loop_ptr,error_str) BIND(C,NAME="tokamaker_get_limiter")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
@@ -1237,9 +1340,10 @@ INTEGER(c_int), INTENT(out) :: np !< Number of limiter vertices
 INTEGER(c_int), INTENT(out) :: nloops !< Number of limiter loops
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 INTEGER(4) :: i
-REAL(8), POINTER, DIMENSION(:,:) :: r_tmp
+REAL(r8), POINTER, SAVE, DIMENSION(:,:) :: r_tmp => NULL() ! Kept so the next call can free it
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(ASSOCIATED(r_tmp))DEALLOCATE(r_tmp)
 np=tMaker_obj%device%nlim_con
 ALLOCATE(r_tmp(2,tMaker_obj%device%nlim_con))
 r_loc=C_LOC(r_tmp)
@@ -1249,6 +1353,51 @@ END DO
 nloops=tMaker_obj%device%lim_nloops
 loop_ptr=C_LOC(tMaker_obj%device%lim_ptr)
 END SUBROUTINE tokamaker_get_limiter
+!---------------------------------------------------------------------------------
+!> Set non-node limiter points, replacing any existing points (eg. from `limiter_file`)
+!!
+!! Requires a completed model setup (see @ref tokamaker_setup). All points must lie
+!! within the plasma region (region 1); if any point does not, an error is returned
+!! and the existing points are left unchanged. Passing `npts=0` removes all
+!! non-node limiter points.
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_set_limiter_pts(tMaker_ptr,npts,pts,error_str) BIND(C,NAME="tokamaker_set_limiter_pts")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< Pointer to TokaMaker object
+INTEGER(c_int), VALUE, INTENT(in) :: npts !< Number of limiter points (0 to remove all points)
+REAL(c_double), INTENT(in) :: pts(2,MAX(npts,1)) !< Limiter point locations (R,Z) [2,npts]
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+INTEGER(i4) :: i
+CHARACTER(LEN=OFT_ERROR_SLEN) :: err_tmp
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(.NOT.ASSOCIATED(tMaker_obj%device%fe_rep))THEN
+  CALL copy_string('Limiter points can only be set after model setup ("setup_model")',error_str)
+  RETURN
+END IF
+IF(npts<0)THEN
+  CALL copy_string('Number of limiter points must be >= 0',error_str)
+  RETURN
+END IF
+!---Check all points before modifying existing limiter points
+DO i=1,npts
+  SELECT CASE(tMaker_obj%device%check_limiter_pt(pts(:,i)))
+  CASE(1)
+    WRITE(err_tmp,'(A,ES11.3,A,ES11.3,A)')'Limiter point (R,Z) = (',pts(1,i),',',pts(2,i),') is outside the mesh'
+  CASE(2)
+    WRITE(err_tmp,'(A,ES11.3,A,ES11.3,A)')'Limiter point (R,Z) = (',pts(1,i),',',pts(2,i),') is not in the plasma region'
+  CASE DEFAULT
+    CYCLE
+  END SELECT
+  CALL copy_string(TRIM(err_tmp),error_str)
+  RETURN
+END DO
+IF(ASSOCIATED(tMaker_obj%device%limiter_pts))DEALLOCATE(tMaker_obj%device%limiter_pts)
+tMaker_obj%device%nlimiter_pts=npts
+IF(npts>0)THEN
+  ALLOCATE(tMaker_obj%device%limiter_pts(2,npts))
+  tMaker_obj%device%limiter_pts=pts(:,1:npts)
+END IF
+END SUBROUTINE tokamaker_set_limiter_pts
 !---------------------------------------------------------------------------------
 !> Get \f$ \psi \f$ values for equilibrium
 !---------------------------------------------------------------------------------
@@ -1646,22 +1795,61 @@ END SUBROUTINE tokamaker_get_refs
 !---------------------------------------------------------------------------------
 !> Trace a flux surface at specified \f$ \psi \f$ value and return points defining the surface
 !---------------------------------------------------------------------------------
-SUBROUTINE tokamaker_trace_surf(tMaker_equil_ptr,psi_surf,points,npoints,error_str) BIND(C,NAME="tokamaker_trace_surf")
+SUBROUTINE tokamaker_trace_surf(tMaker_equil_ptr,psi_surf,maxpoints,points,npoints,error_str) BIND(C,NAME="tokamaker_trace_surf")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< Pointer to TokaMaker equilibrium object
 REAL(c_double), VALUE, INTENT(in) :: psi_surf !< Location in normalized flux coordinates to trace surface (eg. 0 for LCFS)
-TYPE(c_ptr), INTENT(out) ::  points !< Points defining surface
-INTEGER(c_int), INTENT(out) :: npoints !< Number of points in contour
+INTEGER(c_int), VALUE, INTENT(in) :: maxpoints !< Maximum number of points that fit in `points`
+REAL(c_double), INTENT(inout) :: points(2,maxpoints) !< Points defining surface, only the first `npoints` are set [2,maxpoints]
+INTEGER(c_int), INTENT(out) :: npoints !< Number of points in contour (<=0 if the trace failed)
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-REAL(8), POINTER, DIMENSION(:,:) :: pts_tmp
+REAL(r8), POINTER, DIMENSION(:,:) :: pts_tmp
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
+npoints=0
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
 CALL gs_trace_surf(tMaker_equil_obj,psi_surf,pts_tmp,npoints)
-IF(npoints>0)THEN
-  points = c_loc(pts_tmp)
+IF(npoints<=0)RETURN ! Trace failed, "pts_tmp" is not allocated
+IF(npoints<=maxpoints)THEN
+  points(:,1:npoints)=pts_tmp(:,1:npoints)
 ELSE
-  points = C_NULL_PTR
+  npoints=0
+  CALL copy_string('Traced surface has more than "maxpoints" points',error_str)
 END IF
+DEALLOCATE(pts_tmp)
 END SUBROUTINE tokamaker_trace_surf
+!---------------------------------------------------------------------------------
+!> Trace a field line in physical coordinates from a point, or a flux surface on the outboard
+!! midplane, until it leaves the plasma region
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_trace_fl(tMaker_equil_ptr,psi_start,pt,direction,maxsteps,points,npoints,status,error_str) BIND(C,NAME="tokamaker_trace_fl")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< Pointer to TokaMaker equilibrium object
+REAL(c_double), INTENT(inout) :: psi_start !< Normalized flux of the starting point (eg. 0 for LCFS, <0 outside the LCFS; `1.E99` on output if the plasma bounds are not available)
+REAL(c_double), INTENT(inout) :: pt(2) !< Starting point (`pt(1)<0` to start from `psi_start` on the outboard midplane) [2]
+INTEGER(c_int), VALUE, INTENT(in) :: direction !< Direction of tracing (`1`: along B, `-1`: against B)
+INTEGER(c_int), VALUE, INTENT(in) :: maxsteps !< Maximum number of steps
+REAL(c_double), INTENT(inout) :: points(4,maxsteps+2) !< Pseudo-time, R, Z and length along the field line at each point [4,maxsteps+2]
+INTEGER(c_int), INTENT(out) :: npoints !< Number of points in trace
+INTEGER(c_int), INTENT(out) :: status !< Status of trace (see @ref oft_gs::gs_trace_fl "gs_trace_fl")
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+TYPE(gs_equil), POINTER :: tMaker_equil_obj
+npoints=0
+status=0
+IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(ABS(direction)/=1)THEN
+  CALL copy_string('Invalid "direction", must be 1 or -1',error_str)
+  RETURN
+END IF
+IF(maxsteps<=0)THEN
+  CALL copy_string('Invalid "maxsteps", must be positive',error_str)
+  RETURN
+END IF
+CALL gs_trace_fl(tMaker_equil_obj,psi_start,pt,direction,maxsteps,points,npoints,status)
+SELECT CASE(status)
+  CASE(-8)
+    CALL copy_string('"psi" can only be used when the plasma bounds (LCFS) are available (specify "pt" instead)',error_str)
+  CASE(-9)
+    CALL copy_string('Open field-line tracing requires the Runge-Kutta tracer ("trace_type=3")',error_str)
+END SELECT
+END SUBROUTINE tokamaker_trace_fl
 !---------------------------------------------------------------------------------
 !> Compute q profile and related quantities
 !---------------------------------------------------------------------------------
@@ -1775,6 +1963,27 @@ vol=vol*2.d0*pi
 pvol=pvol*2.d0*pi/mu0
 END SUBROUTINE tokamaker_get_globals
 !---------------------------------------------------------------------------------
+!> Fraction of each cell's area counted by the plasma integrals (for testing and diagnostics, see
+!! @ref oft_gs_util::gs_plasma_cell_fraction "gs_plasma_cell_fraction")
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_plasma_cell_fraction(tMaker_equil_ptr,nc,frac,error_str) BIND(C,NAME="tokamaker_plasma_cell_fraction")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< Pointer to TokaMaker equilibrium object
+INTEGER(c_int), VALUE, INTENT(in) :: nc !< Number of cells of the input mesh (size of `frac`)
+REAL(c_double), INTENT(out) :: frac(nc) !< Plasma fraction of each cell of the input mesh [nc]
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+TYPE(gs_equil), POINTER :: tMaker_equil_obj
+IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(nc/=tMaker_equil_obj%device%mesh%nc)THEN
+  CALL copy_string('Size of "frac" does not match the number of mesh cells',error_str)
+  RETURN
+END IF
+IF(tMaker_equil_obj%plasma_bounds(1)<=-1.d98)THEN
+  CALL copy_string('No plasma present',error_str)
+  RETURN
+END IF
+CALL gs_plasma_cell_fraction(tMaker_equil_obj,frac)
+END SUBROUTINE tokamaker_plasma_cell_fraction
+!---------------------------------------------------------------------------------
 !> Compute loop voltage required to maintain Grad-Shafranov equilibrium
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_gs_calc_vloop(tMaker_equil_ptr,vloop,error_str) BIND(C,NAME="tokamaker_gs_calc_vloop")
@@ -1824,6 +2033,8 @@ END DO
 END SUBROUTINE tokamaker_get_profs
 !---------------------------------------------------------------------------------
 !> Compute external flux needed to reproduce fixed boundary equilibrium at domain boundary
+!!
+!! @note `pts` and `fluxes` are only valid until the next call, which frees them, so callers must copy them
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_get_vfixed(tMaker_equil_ptr,npts,pts,fluxes,error_str) BIND(C,NAME="tokamaker_get_vfixed")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< Pointer to TokaMaker equilibrium object
@@ -1831,9 +2042,11 @@ INTEGER(c_int), INTENT(out) :: npts !< Number of node points on domain boundary
 TYPE(c_ptr), INTENT(out) :: pts !< Location of node points on domain boundary
 TYPE(c_ptr), INTENT(out) :: fluxes !< Required flux at node points
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
-REAL(8), POINTER :: pts_tmp(:,:),fluxes_tmp(:)
+REAL(r8), POINTER, SAVE :: pts_tmp(:,:) => NULL(),fluxes_tmp(:) => NULL() ! Kept so the next call can free them
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(ASSOCIATED(pts_tmp))DEALLOCATE(pts_tmp)
+IF(ASSOCIATED(fluxes_tmp))DEALLOCATE(fluxes_tmp)
 CALL gs_fixed_vflux(tMaker_equil_obj,pts_tmp,fluxes_tmp)
 pts=C_LOC(pts_tmp)
 fluxes=C_LOC(fluxes_tmp)
@@ -1985,6 +2198,9 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 REAL(8), POINTER, DIMENSION(:) :: vals_tmp
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(update_bounds)THEN
+  IF(.NOT.tokamaker_require_mirror_lim(tMaker_equil_obj%device,error_str))RETURN
+END IF
 CALL c_f_pointer(psi_vals, vals_tmp, [tMaker_equil_obj%psi%n])
 CALL tMaker_equil_obj%psi%restore_local(vals_tmp)
 IF(update_bounds)CALL gs_update_bounds(tMaker_equil_obj)
@@ -2004,6 +2220,9 @@ REAL(8), POINTER, DIMENSION(:) :: vals_tmp,ictmp,vtmp
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+IF(dt>0.d0)THEN
+  IF(.NOT.tokamaker_require_free(tMaker_obj%device,error_str))RETURN
+END IF
 tMaker_obj%device%dt=dt
 IF(dt>0.d0)THEN
   IF(.NOT.ASSOCIATED(tMaker_obj%device%psi_dt))CALL tMaker_obj%gs_equils(1)%eq%psi%new(tMaker_obj%device%psi_dt)
@@ -2030,12 +2249,18 @@ END IF
 END SUBROUTINE tokamaker_set_psi_dt
 !---------------------------------------------------------------------------------
 !> Update TokaMaker settings
+!!
+!! Settings used only to build the model (`free_boundary`, `lim_zmax`, `limiter_file`,
+!! `dipole_mode` and `mirror_mode`) cannot be changed once the model is set up. If any
+!! differs from its stored value after setup an error is returned and no settings are updated.
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_set_settings(tMaker_ptr,settings,error_str) BIND(C,NAME="tokamaker_set_settings")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< TokaMaker instance
 TYPE(tokamaker_settings_type), INTENT(in) :: settings !< Settings object
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 CHARACTER(KIND=c_char), POINTER, DIMENSION(:) :: limfile_c
+CHARACTER(LEN=OFT_PATH_SLEN) :: limfile_new
+CHARACTER(LEN=:), ALLOCATABLE :: changed,error_msg
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 INTEGER(i4) :: i
 
@@ -2043,6 +2268,31 @@ IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF((settings%trace_type/=1).AND.(settings%trace_type/=3))THEN
   CALL copy_string('Invalid "trace_type", must be 1 (LSODE) or 3 (Runge-Kutta)',error_str)
   RETURN
+END IF
+IF((settings%lcfs_rule/=0).AND.(settings%lcfs_rule/=1))THEN
+  CALL copy_string('Invalid "lcfs_rule", must be 0 (point test) or 1 (cut-cell quadrature)',error_str)
+  RETURN
+END IF
+IF(c_associated(settings%limiter_file))THEN
+  CALL c_f_pointer(settings%limiter_file,limfile_c,[OFT_PATH_SLEN])
+  CALL copy_string_rev(limfile_c,limfile_new)
+ELSE
+  limfile_new="none"
+END IF
+!---Settings used only to build the model cannot change once it is set up
+IF(ASSOCIATED(tMaker_obj%device%fe_rep))THEN
+  changed=''
+  IF(tMaker_obj%device%free.NEQV.LOGICAL(settings%free_boundary))changed=changed//', "free_boundary"'
+  IF(tMaker_obj%device%lim_zmax/=settings%lim_zmax)changed=changed//', "lim_zmax"'
+  IF(TRIM(tMaker_obj%device%limiter_file)/=TRIM(limfile_new))changed=changed//', "limiter_file"'
+  IF(tMaker_obj%device%dipole_mode.NEQV.LOGICAL(settings%dipole_mode))changed=changed//', "dipole_mode"'
+  IF(tMaker_obj%device%mirror_mode.NEQV.LOGICAL(settings%mirror_mode))changed=changed//', "mirror_mode"'
+  IF(LEN(changed)>0)THEN
+    error_msg='Setting(s) '//changed(3:)//' cannot be changed after setup_model(); set before setup ' &
+      //'(call reset() to rebuild the model)'
+    CALL copy_string(error_msg(1:MIN(LEN(error_msg),OFT_ERROR_SLEN-1)),error_str)
+    RETURN
+  END IF
 END IF
 oft_env%pm=settings%pm
 tMaker_obj%device%free=settings%free_boundary
@@ -2055,6 +2305,7 @@ tMaker_obj%device%urf=settings%urf
 tMaker_obj%device%maxits=settings%maxits
 tMaker_obj%device%nl_tol=settings%nl_tol
 tMaker_obj%device%trace_type=settings%trace_type
+tMaker_obj%device%lcfs_rule=settings%lcfs_rule
 tMaker_obj%mode=settings%mode
 
 IF(ASSOCIATED(tMaker_obj%gs_equils))THEN
@@ -2069,12 +2320,7 @@ IF((.NOT.tMaker_obj%device%dipole_mode).AND.settings%dipole_mode)CALL oft_warn("
 tMaker_obj%device%dipole_mode=settings%dipole_mode
 IF((.NOT.tMaker_obj%device%mirror_mode).AND.settings%mirror_mode)CALL oft_warn("TokaMaker's mirror functionality is experimental, use with caution and report bugs")
 tMaker_obj%device%mirror_mode=settings%mirror_mode
-IF(c_associated(settings%limiter_file))THEN
-  CALL c_f_pointer(settings%limiter_file,limfile_c,[OFT_PATH_SLEN])
-  CALL copy_string_rev(limfile_c,tMaker_obj%device%limiter_file)
-ELSE
-  tMaker_obj%device%limiter_file="none"
-END IF
+tMaker_obj%device%limiter_file=limfile_new
 END SUBROUTINE tokamaker_set_settings
 !---------------------------------------------------------------------------------
 !> Set parameters for dipole anisotropic pressure profile
@@ -2172,6 +2418,31 @@ tMaker_obj%gs_equils(eq_idx)%eq%ip_target=ip_target*mu0
 tMaker_obj%gs_equils(eq_idx)%eq%ip_ratio_target=ip_ratio_target
 END SUBROUTINE tokamaker_set_targets
 !---------------------------------------------------------------------------------
+!> Gets the global targets of a TokaMaker instance (`-1.E99` for each disabled target)
+!!
+!! Targets are in the units of @ref tokamaker_set_targets. Reconstructions change some of them (fitted and
+!! conflicting targets), so they are read back afterwards.
+!---------------------------------------------------------------------------------
+SUBROUTINE tokamaker_get_targets(tMaker_ptr,targets,eq_idx,error_str) BIND(C,NAME="tokamaker_get_targets")
+TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_ptr !< TokaMaker instance
+REAL(c_double), INTENT(out) :: targets(7) !< Ip, Ip_ratio, pax, estore, dflux, R0, Z0 targets
+INTEGER(i4), VALUE, INTENT(in) :: eq_idx !< Index of equilibrium object
+CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
+TYPE(tokamaker_instance), POINTER :: tMaker_obj
+targets=-1.d99
+IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+ASSOCIATE(eq=>tMaker_obj%gs_equils(eq_idx)%eq)
+IF(eq%Ip_target>0.d0)targets(1)=eq%Ip_target/mu0
+IF(eq%Ip_ratio_target>-1.d98)targets(2)=eq%Ip_ratio_target
+IF(eq%pax_target>0.d0)targets(3)=eq%pax_target/mu0
+IF(eq%estore_target>0.d0)targets(4)=eq%estore_target/mu0
+IF(eq%dflux_target>-1.d98)targets(5)=eq%dflux_target
+IF(eq%R0_target>0.d0)targets(6)=eq%R0_target
+IF(eq%Z0_target>-1.d98)targets(7)=eq%Z0_target
+END ASSOCIATE
+END SUBROUTINE tokamaker_get_targets
+!---------------------------------------------------------------------------------
 !> Sets isoflux targets for a TokaMaker instance
 !---------------------------------------------------------------------------------
 SUBROUTINE tokamaker_set_isoflux(tMaker_ptr,targets,ref_points,weights,ntargets,grad_wt_lim,eq_idx,error_str) BIND(C,NAME="tokamaker_set_isoflux")
@@ -2264,6 +2535,8 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error inform
 TYPE(tokamaker_instance), POINTER :: tMaker_obj
 IF(.NOT.tokamaker_ccast(tMaker_ptr,tMaker_obj,error_str))RETURN
 IF(.NOT.tokamaker_require_equil(tMaker_obj,error_str))RETURN
+!---Release any solver in use, as it may have added a temporary saddle target
+CALL tMaker_obj%device%gs_solvers(eq_idx)%delete(tMaker_obj%gs_equils(eq_idx)%eq)
 IF(ASSOCIATED(tMaker_obj%gs_equils(eq_idx)%eq%saddle_targets))DEALLOCATE(tMaker_obj%gs_equils(eq_idx)%eq%saddle_targets)
 tMaker_obj%gs_equils(eq_idx)%eq%saddle_ntargets=ntargets
 IF(ntargets>0)THEN
@@ -2408,7 +2681,7 @@ END SUBROUTINE tokamaker_save_eqdsk
 !> Save current equilibrium to iFile format
 !------------------------------------------------------------------------------
 SUBROUTINE tokamaker_save_ifile(tMaker_equil_ptr,filename,npsi,ntheta,psi_pad,lcfs_press,pack_lcfs,single_prec,profile_derivs, &
-  psi_bounds,axis_pack,error_str) BIND(C,NAME="tokamaker_save_ifile")
+  psi_bounds,axis_pack,theta_mode,adapt_wt,npsi_nodes,psi_nodes,error_str) BIND(C,NAME="tokamaker_save_ifile")
 TYPE(c_ptr), VALUE, INTENT(in) :: tMaker_equil_ptr !< TokaMaker equilibrium instance
 CHARACTER(KIND=c_char), INTENT(in) :: filename(OFT_PATH_SLEN) !< Filename to save equilibrium to
 INTEGER(c_int), VALUE, INTENT(in) :: npsi !< Number of radial sampling points
@@ -2420,15 +2693,27 @@ LOGICAL(c_bool), VALUE, INTENT(in) :: single_prec !< Save single precision file?
 LOGICAL(c_bool), VALUE, INTENT(in) :: profile_derivs !< Append F*F' and P' records?
 LOGICAL(c_bool), VALUE, INTENT(in) :: psi_bounds !< Append the unpadded [psi_axis, psi_LCFS] record?
 REAL(c_double), VALUE, INTENT(in) :: axis_pack !< Normalized flux of the innermost surface of a geometric axis zone (0: none)
+INTEGER(c_int), VALUE, INTENT(in) :: theta_mode !< Poloidal sampling: 0 uniform polar angle, 1 adaptive
+REAL(c_double), VALUE, INTENT(in) :: adapt_wt !< Adaptive sampling weight
+INTEGER(c_int), VALUE, INTENT(in) :: npsi_nodes !< Number of explicit flux points (0: use npsi, psi_pad, pack_lcfs, axis_pack)
+REAL(c_double), INTENT(in) :: psi_nodes(*) !< Explicit flux points in normalized flux [npsi_nodes]
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string (empty if no error)
 CHARACTER(LEN=OFT_PATH_SLEN) :: filename_tmp
 CHARACTER(LEN=OFT_ERROR_SLEN) :: error_flag
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
 CALL copy_string_rev(filename,filename_tmp)
-CALL gs_save_ifile(tMaker_equil_obj,filename_tmp,npsi,ntheta,psi_pad,lcfs_press=lcfs_press, &
-  pack_lcfs=LOGICAL(pack_lcfs),single_prec=LOGICAL(single_prec),profile_derivs=LOGICAL(profile_derivs), &
-  psi_bounds=LOGICAL(psi_bounds),error_str=error_flag,axis_pack=axis_pack)
+IF(npsi_nodes>0)THEN
+  CALL gs_save_ifile(tMaker_equil_obj,filename_tmp,npsi_nodes,ntheta,psi_pad,lcfs_press=lcfs_press, &
+    pack_lcfs=LOGICAL(pack_lcfs),single_prec=LOGICAL(single_prec),profile_derivs=LOGICAL(profile_derivs), &
+    psi_bounds=LOGICAL(psi_bounds),error_str=error_flag,axis_pack=axis_pack,theta_mode=theta_mode, &
+    psi_nodes=psi_nodes(1:npsi_nodes),adapt_wt=adapt_wt)
+ELSE
+  CALL gs_save_ifile(tMaker_equil_obj,filename_tmp,npsi,ntheta,psi_pad,lcfs_press=lcfs_press, &
+    pack_lcfs=LOGICAL(pack_lcfs),single_prec=LOGICAL(single_prec),profile_derivs=LOGICAL(profile_derivs), &
+    psi_bounds=LOGICAL(psi_bounds),error_str=error_flag,axis_pack=axis_pack,theta_mode=theta_mode, &
+    adapt_wt=adapt_wt)
+END IF
 CALL copy_string(TRIM(error_flag),error_str)
 END SUBROUTINE tokamaker_save_ifile
 !------------------------------------------------------------------------------
@@ -2470,6 +2755,7 @@ CHARACTER(LEN=OFT_PATH_SLEN) :: filename_tmp
 CHARACTER(LEN=OFT_ERROR_SLEN) :: error_flag
 TYPE(gs_equil), POINTER :: tMaker_equil_obj
 IF(.NOT.tokamaker_equil_ccast(tMaker_equil_ptr,tMaker_equil_obj,error_str))RETURN
+IF(.NOT.tokamaker_require_mirror_lim(tMaker_equil_obj%device,error_str))RETURN
 CALL copy_string_rev(filename,filename_tmp)
 CALL gs_load_tokamaker(tMaker_equil_obj,filename_tmp,error_flag)
 CALL copy_string(TRIM(error_flag),error_str)
