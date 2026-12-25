@@ -304,19 +304,22 @@ python build_libs.py --nthread=16 --build_umfpack=1 --build_superlu=1 --build_ar
 # Compiler probe
 src/utilities/gpu_probe/run_probes.sh build nvhpc <dir>
 src/utilities/gpu_probe/run_probes.sh run <dir>                     # on the GPU
-# MUG example, 32 ranks (set nsteps, rst_freq=1000000 and plot_run=F in oft.in; nlevels=2)
-OMP_NUM_THREADS=1 mpiexec -bind-to core:1 -map-by core:1 -np 32 <build>/examples/MUG/<case>/<exe> oft.in oft_in.xml
-# MUG example, 32 threads (nlevels=1, and minlev=2 where it is 3)
-OMP_NUM_THREADS=32 OMP_PROC_BIND=close OMP_PLACES=cores <build>/examples/MUG/<case>/<exe> oft.in oft_in.xml
+# MUG examples and ThinCurr, with profiling (run with no arguments for help)
+export OFT_BUILD=<build> BENCH_DIR=<output dir> MPIEXEC=<MPICH mpiexec> PYTHON=<python>
+src/utilities/gpu_bench/run_bench.sh setup
+src/utilities/gpu_bench/run_bench.sh mug Spheromak_tilt:22:32:1 Spheromak_tilt:22:1:32    # case:steps:ranks:threads
+src/utilities/gpu_bench/run_bench.sh thincurr hodlr 32 16 8                               # or direct, freq, regcoil
+src/utilities/gpu_bench/run_bench.sh report $BENCH_DIR/Spheromak_tilt_np32_omp1 2         # leave out 2 steps
 # PR 457 harness, from benchmarks/xmhd_qcache at c466aae4
 OMP_PROC_BIND=close OMP_PLACES=cores python run_bench.py --build-dir <build457> --threads 32 --tag t32
 ```
 
-- `oft_in.xml` must be given on the command line, otherwise the solver settings are ignored.
 - Steps run: 22 for Spheromak_tilt and slab_recon, 12 for Spheromak_heating, 6 for harris_sheet, 9 for rayleigh_taylor_2d.
-- ThinCurr runs use the settings of the ports and REGCOIL example notebooks through a small driver. Delete `Lmat.save` and similar
-  files first if a cache file is used.
-- The driver, sampler and analysis scripts are in the ignored `builds/bench/` directory of the working tree used here, not in git.
+- Shares were taken after skipping 2 steps for the 3D cases and 1 step for the 2D cases.
+- The scripts were tidied after the measurements. They reproduce the reported shares from the saved profiles to
+  within 0.1 percentage points, and a new run of Spheromak_tilt on 32 ranks gave the same step time.
+- Build OFT with `-g` added to the compiler flags (`CFLAGS`, `CXXFLAGS`, `FFLAGS`) so that samples can be resolved.
+- When running an example by hand, give `oft_in.xml` on the command line. Otherwise the solver settings are ignored.
 
 ## 8. Not done
 
