@@ -1,5 +1,6 @@
 set( OBJS
   mhd_utils.F90
+  neoclassical_utils.F90
   oft_scalar_inits.F90
   oft_vector_inits.F90
   diagnostic.F90
@@ -7,6 +8,8 @@ set( OBJS
   xmhd_si_ops.F90
   xmhd_schur.F90
   xmhd.F90
+  xmhd_equil.F90
+  xmhd_equil_diag.F90
   xmhd_lag.F90
   xmhd_2d.F90
   tracing.F90
