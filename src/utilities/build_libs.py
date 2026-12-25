@@ -1824,7 +1824,8 @@ class UMFPACK(package):
             error_exit('CMAKE >= 3.22 required for UMFPACK', ('Update or retry with "--build_cmake=1" to build a compatible version',))
         AMD_CMAKE_options = [
             "-DCMAKE_INSTALL_PREFIX={UMFPACK_ROOT}",
-            "-DCMAKE_INSTALL_LIBDIR=lib"
+            "-DCMAKE_INSTALL_LIBDIR=lib",
+            "-DSUITESPARSE_USE_CUDA:BOOL=OFF" # Not used by OFT, otherwise enabled if CUDA is found
         ]
         if self.shared_libs:
             AMD_CMAKE_options += [

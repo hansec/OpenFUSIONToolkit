@@ -16,7 +16,8 @@ set -u
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PROBES="p01_map_args p02_enter_exit p03_type_component p04_reduction p05_spmv p06_atomic
   p07_declare_target p08_intent_out p09_host_threads p10_source_copy p11_cublas p12_cusolver
-  i01_declare_mapper i02_device_addr i03_module_data i04_realloc_lhs i05_teams_loop"
+  i01_declare_mapper i02_device_addr i03_module_data i04_realloc_lhs i05_teams_loop
+  i06_source_deep_copy"
 
 build() {
   case $1 in
