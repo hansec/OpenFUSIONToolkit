@@ -139,7 +139,7 @@ all in `xmhd.F90`.
 | `xmhd_resid_qp` and `xmhd_jac_qp`: pointwise physics separated from the FE loops | The code to offload in Stage 5 |
 | Position map from local Jacobian entries to CSR values (about 25 KB per cell at p = 3) | Scatter without searching |
 | `test_fem_qcache`, `test_MUG_qcache` (72 cases) | Reference for GPU results |
-| `run_bench.py` and reports, removed from the head but present in its parent `c466aae4` | MUG baselines for WP 0.3 |
+| `run_bench.py` and reports, removed from the head but kept on the branch `claude/xmhd-qcache-harness` (D7) | MUG baselines for WP 0.3 |
 
 Still to do before those kernels can run on a GPU:
 
@@ -394,7 +394,7 @@ failures that remain with NVHPC:
 | C3 | ThinCurr: Q4 | `thin_wall.F90` | Waits for PR 549, which changes the same file |
 
 PRs 558, 560 and 561 merge cleanly with `main` and with each other, so their order does not matter.
-Recommended order: 557, then 558, 560 and 561, then 549 once it is updated for `main`. Then repeat
+Recommended order: 557, then 558, 560 and 561, then 549 once it is updated for `main` (D13). Then repeat
 the 0.3 baselines and use the new numbers for all GPU gates. WPs 0.1 and 0.2 touch none of these
 files and can run at the same time.
 
@@ -687,11 +687,12 @@ Settled by the maintainer:
 |---|---|
 | D1 | NVIDIA first, on a local A100, with newer and multi-GPU systems on clusters. AMD on a Ryzen AI Max+ 395 for initial implementation. Nothing older than the A100 generation, for any vendor. |
 | D5 | CPU improvements go in separately, before the GPU work, in PRs that start from `main`. Benchmarks run on Linux; macOS is checked for regressions. |
-| D7 | PR 457 merges before Stage 4. Its harness may stay out of `main` but will be available on a branch. Record the branch name here: _to be added_. |
+| D7 | PR 457 merges before Stage 4. Its harness stays available on the fork branch `claude/xmhd-qcache-harness` (`c466aae4`, the last commit before it was removed from the PR). Use that whole tree: the harness needs a driver program and timing code in `xmhd.F90` that were removed with it. To time later code, port those pieces to a new branch. |
 | D9 | Check PR 549 before working on integration loops, and test it if it is not merged by then. Timed in December 2026 (2.5). |
 | D10 | Offload is supported and tested only with vendor compilers (NVHPC, amdflang), not with GCC or upstream LLVM. If that becomes a barrier, report it and the maintainer decides (section 4). |
 | D11 | CPU changes are tested on the Linux baseline host, macOS and the AMD host (6.1). |
 | D12 | The ThinCurr direct frequency solver uses LU, not the complex symmetric factorization (Q3). |
+| D13 | PR 558 merges before PR 549, which is then updated for both `main` and 558. 549 replaces the empty `ordered` region that 558 adds. |
 
 Still open; the recommendation applies unless changed:
 
@@ -702,7 +703,6 @@ Still open; the recommendation applies unless changed:
 | D4 | May the MUG examples change smoother if WP 3.1 finds a better one? | Yes, as an option; keep ILU as the default |
 | D6 | Are the revised gate values acceptable? | Use as written (Stages 1, 2, 3 and 5 changed after the baselines), and update the CPU numbers after C1, C2 and PR 549 |
 | D8 | May WPs 4.1, 4.2 and 5.1 start beside Stage 3? | Yes, once PR 457 is merged |
-| D13 | Does PR 558 or PR 549 merge first? | 558: it is ready, and 549 has to be updated for `main` anyway. 549 then replaces the empty `ordered` region that 558 adds |
 
 ## 10. Sources
 
@@ -717,7 +717,7 @@ Vendor documentation, read December 2026. Recheck versions when starting a packa
 - [R8] STRUMPACK GPU support: https://portal.nersc.gov/project/sparse/strumpack/master/GPU_Support.html
 - [R9] SuperLU_DIST releases: https://github.com/xiaoyeli/superlu_dist/releases
 - [R10] MAGMA: https://icl.utk.edu/magma/
-- [R11] PR 457: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/457 (reports: `benchmarks/xmhd_qcache/RESULTS.md` at `c466aae4`; phase reports on the fork branches `claude/xmhd-qcache-phase0` to `phase4`)
+- [R11] PR 457: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/457 (reports: `benchmarks/xmhd_qcache/RESULTS.md` on the fork branch `claude/xmhd-qcache-harness`; phase reports on the fork branches `claude/xmhd-qcache-phase0` to `phase4`)
 - [R12] ROCm compatibility matrix: https://rocm.docs.amd.com/en/latest/compatibility/compatibility-matrix.html
 - [R13] ROCm on Strix Halo: https://rocm.docs.amd.com/en/latest/how-to/system-optimization/strixhalo.html
 - [R14] Radeon 8060S specifications (third party): https://techpowerup.com/gpu-specs/radeon-8060s.c4270
