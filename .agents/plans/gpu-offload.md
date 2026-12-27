@@ -1,8 +1,8 @@
 # GPU offload plan for OFT
 
 Status, 26 December 2026: **WPs 0.1 (groundwork), 0.2 (compiler probes, NVIDIA and AMD) and 0.3 (CPU
-baselines) are done. WP 0.1 is on a branch, without a PR yet. The first CPU improvements (C1, C2) and
-the NVHPC fixes (WP 0.5) are in open PRs, tested on three machines. No OFT kernel runs on a GPU
+baselines) are done. The first CPU improvements (C1, C2) and
+the NVHPC fixes (WP 0.5) are in open PRs, as is WP 0.1, tested on three machines. No OFT kernel runs on a GPU
 yet.** Surveyed at commit `c6cae5d5`; line numbers refer
 to that commit.
 
@@ -12,6 +12,8 @@ to that commit.
 | [558][R18] | WP 0.5: CPU tests pass with NVHPC | Open, CI passes |
 | [560][R19] | C1: ThinCurr Q2, Q3 and Q5 | Open, CI passes |
 | [561][R20] | C2: MUG Q1 and Q7 | Open, CI passes |
+| [562][R21] | WP 0.1: `oft_device` module, `none` and `shadow` backends | Open |
+| [563][R22] | CPU build fixes for amdflang, and single-precision SuperLU checks | Open |
 | [549][R16] | Threaded assembly without `ordered` regions (Q9) | Draft, conflicts with `main` |
 | [457][R11] | Quadrature cache for `xmhd.F90` (Q8) | Open, conflicts with `main` |
 
@@ -202,31 +204,67 @@ Its guarantee of identical results applies to CPU code. GPU results are compared
 
 ## 3. Architecture
 
-### 3.1 Device copy inside the native classes
+### 3.1 The native classes own and track their device copies
 
-Add one component, `dev`, to `oft_native_vector`, `oft_native_cvector`, `oft_native_matrix`,
-`oft_native_cmatrix`, `oft_native_dense_matrix`, `oft_native_dense_cmatrix` and
-`oft_native_pattern`. It holds an "enabled" flag, `host_valid` / `device_valid` flags, and the
-pointer that kernels use. When it is not enabled, behavior is exactly as today.
+Each native vector, matrix and pattern records which of its copies is current, and **each of its
+API functions keeps that record up to date**. Solvers, FE code and wrappers never call `oft_dev_*`
+and never need to know where the data is. Matrices already do this for their full local values:
+every function that changes `M` resets `full_current`.
+
+`map` clauses alone are not enough: they copy nothing for an array that is already on the device, even
+if the host values changed. Some code must know when `target update` is needed, and only the object that
+owns the data sees every change.
+
+The record is a private `oft_dev_array` component for each array that lives on the device (`v`; `M`,
+`Md` and `Mfull`; `kr` and `lc` of the pattern), in `oft_native_vector`, `oft_native_cvector`,
+`oft_native_matrix`, `oft_native_cmatrix`, the two dense matrix types and `oft_native_pattern`. When
+offload is not enabled for an object, behavior is exactly as today.
 
 Why not subclasses (`oft_gpu_vector`): native types are allocated by name in the factories and
 in ThinCurr, matched with exact `TYPE IS` in `lin_alg_utils.F90`, `mugtok_td.F90` and several
 tests, and native operations read `%v` of their arguments directly. A subclass would miss the
 first two and silently give stale data in the third.
 
-Coherence rules:
+**Vectors.** "Current" means on the side where the function runs: the host, or the device once its
+kernel is ported.
 
-| Event | Effect |
+| Function | Make current first | Then stale |
+|---|---|---|
+| `set` (whole vector, not random), `copy`, `restore_local` (whole vector, no `add`) | Arguments only; all of `v` is replaced | Other copy |
+| `set` of one block, `restore_local` of one block or with `add`, `restore_slice` | `v` | Other copy |
+| `add`, `mult`, `scale`, `maxpy` | `v` and arguments | Other copy of `v` |
+| `dot`, `mdot`, `norm`, `sum` | `v` and arguments | Nothing |
+| `get_local`, `get_slice` | `v` on the host | Nothing |
+| `stitch` | `v` on the host until WP 3.4 | Device copy, if values changed |
+| `borrow_local` READ or READWRITE, or WRITE of one block | `v` on the host | Nothing yet |
+| `borrow_local` WRITE of the whole vector | Nothing | Nothing yet |
+| `release_local` WRITE or READWRITE | - | Device copy |
+| `release_local` ACCUMULATE with `sync` | `v` on the host | Device copy |
+| `delete` | - | Remove the device copy before deallocating `v` |
+
+Arguments of native functions all pass through `native_get_rvals`, `native_get_cvals` and the
+`native_get_vals` interface, so they can be made current there. Results of `apply` and `applyt` are
+finished by `native_put_vals`, which marks the device copy stale if the host wrote them.
+
+**Matrices.** Device kernels only read matrices until WP 5.5, so the host copy is always current.
+
+| Function | Effect |
 |---|---|
-| Device kernel reads | Upload first if `device_valid` is false |
-| Device kernel writes | `host_valid` becomes false |
-| `borrow_local` READ or READWRITE | Download first if `host_valid` is false |
-| `release_local` WRITE, READWRITE or ACCUMULATE | `device_valid` becomes false |
-| Matrix `add_values`, `zero_rows`, `assemble` | `device_valid` becomes false |
-| Native host operation on an enabled object | Sync to host first |
+| `apply`, `applyt` on the device | Upload the values if stale, and the pattern once |
+| `set_values`, `add_values`, `atomic_add_values`, `zero`, `zero_rows`, `zero_cols`, and `update_slice` of a submatrix | Device values are stale |
+| Rebuilding `Md` or `Mfull` | Their device copies are stale |
+| `delete` | Remove the device copy first |
 
-Files that touch `%v` or `%M` directly must call `sync_host` or be converted before offload is
-enabled for objects they handle. Offload is opt-in per object.
+- `add_values` and `atomic_add_values` are called by many threads at once. `oft_dev_host_changed` must
+  therefore become thread-safe and return at once if the device copy is already stale. Otherwise
+  `shadow` would overwrite the whole array on every call.
+- A pattern never changes, so it is uploaded once, by the pattern itself.
+
+**Code that uses `%v`, `%M`, `%Md` or `%Mfull` directly** bypasses this. Outside `native_la.F90` that is
+mainly `native_solvers.F90`, `lin_alg_utils.F90`, `oft_lu.F90`, `solver_utils.F90`, `native_overlap.F90`,
+`oft_arpack.F90`, `thin_wall_solvers.F90`, `taylor.F90` and the multigrid operators in `fem/`. For
+vectors, change it to `borrow_local`. Matrices have no equivalent, so WP 1.1a adds one for their
+values. Offload stays opt-in per object, and is only enabled for an object once all code that uses it has been converted.
 
 ### 3.2 Kernels
 
@@ -234,11 +272,15 @@ enabled for objects they handle. Offload is opt-in per object.
   `!$omp target teams distribute parallel do` with `map` clauses on those arguments. If the
   array is already on the device, the map moves nothing; if not, it is copied for that call.
   The same kernel therefore serves Stage 1 (host vectors) and Stage 3 (device vectors).
-- Persistent data uses `target enter data` / `target exit data` on plain contiguous arrays.
+- Persistent data uses `target enter data`, `target update` and `target exit data` on plain contiguous
+  arrays, all issued in `oft_device.F90` for the type that owns the array.
+- Temporary arrays, and kernels whose vectors stay on the host, need only `map` clauses.
 
 ### 3.3 Backends
 
-New module `src/base/oft_device.F90` plus one C bridge per vendor.
+Module `src/base/oft_device.F90`, plus one C bridge per vendor for libraries only. Device memory is
+managed with the same OpenMP directives for both vendors. The C memory functions in
+`oft_device_bridge.h` exist only for `shadow`, which has no OpenMP offload.
 
 | Backend | Use |
 |---|---|
@@ -260,7 +302,9 @@ WP 0.1 provides `none` and `shadow`. Limits of the module that later packages mu
 - Bring shared arrays up to date before a parallel region starts.
 - The object that holds a device array must keep its address. A copy made with `source=` is
   recognized by its new address and starts without device data.
-- With OpenMP offload backends, `dev_kernel_ptr` must return the host address.
+- With OpenMP offload backends, `dev_kernel_ptr` must return the host address, which `map` translates.
+  Only `shadow` needs a separate device address.
+- Calls for one array must not overlap between threads, except as required in 3.1.
 - The Python `OFT_env` cannot turn offload on yet.
 
 ### 3.4 OpenMP versus library, by area
@@ -322,7 +366,8 @@ That means a defect with no small workaround, a missing feature that would chang
 section 3, or a workaround that slows down or complicates the CPU code. Include a small program
 that reproduces it, the compiler versions tried, and the options.
 
-NVHPC also has defects in ordinary CPU code. Avoid these patterns in new code; [PR 558][R18] works
+NVHPC also has defects in ordinary CPU code. They remain in 26.11, except that one form of the first
+is fixed. Avoid these patterns in new code; [PR 558][R18] works
 around the ones that affected OFT:
 
 - Polymorphic `ALLOCATE(..., source=)` marks unallocated nested components as allocated in the copy
@@ -332,7 +377,9 @@ around the ones that affected OFT:
 - A method call on an element of a polymorphic array can use the wrong address.
 - A loop hangs if an iteration does not reach its `ordered` region.
 - `MOVE_ALLOC` sets a wrong size if its target is also used in a contained procedure.
-- With `-gopt`, optimized code crashes if a polymorphic pointer is `firstprivate`.
+- A `private` or `firstprivate` polymorphic pointer in a parallel region runs methods of its declared
+  type and overwrites memory. This happens at every optimization level, not only with `-gopt`. Make
+  such pointers `shared`.
 - Assigning a `CMPLX` or `CONJG` array expression to an unallocated array gives wrong results at
   `-O2` [R15]. Allocate the array first. A simple text search of the physics, linear algebra and FE
   code found none.
@@ -351,8 +398,8 @@ Defects found with amdflang 24.0.0git:
   run on the GPU are not affected. `shadow` is: `test_device_coherence[2]` crashes. With
   `KMP_HOT_TEAMS_MAX_LEVEL=0` it passes.
 
-OFT needs these build changes for amdflang, which are not in a PR yet: link `libatomic`; link the
-math library in the CMake check for single-precision SuperLU_DIST, which otherwise turns it off;
+[PR 563][R22] has the build changes that OFT needs for amdflang: link `libatomic`; link the
+math library in the CMake checks for single-precision SuperLU and SuperLU_DIST, which otherwise turn it off;
 and give ScaLAPACK the C flags for LLVM that `build_libs.py` already sets for GCC. Build the libraries
 with the compiler name `flang`, not `amdflang`, and with `--hdf5_cmake_build`.
 
@@ -408,7 +455,7 @@ each stage, fixing whatever fails on the APU. Gates apply to the A100 only.
 for at least one NVIDIA compiler; baselines show the share of time in SpMV, LU factor, LU
 solve, residual, Jacobian and vector operations; and the NVHPC build passes the CPU tests.
 
-**Progress:** 0.1 is done, on the fork branch `claude/gpu-device-module`. With GCC on all three
+**Progress:** 0.1 is done, in PR 562. With GCC on all three
 machines, and with NVHPC on the Linux baseline host, no existing test changed and the new device tests
 pass with `none` and `shadow`. No CI job builds `shadow` yet. The `gpu` marker from 0.4 is included; the
 skill is not started. 0.2 is done for NVHPC and amdflang. 0.3 is done, except
@@ -420,7 +467,7 @@ own.
 failures that remain with NVHPC:
 
 - `test_gmres_schwarz_cell[additive]` takes 105 iterations, and 96-104 are accepted. The count depends
-  on rounding: GCC gives 107, 103 and 106 with 1, 2 and 4 threads, and amdflang 107, 94 and 94.
+  on rounding: GCC gives 107, 103 and 106 with 1, 2 and 4 threads, and amdflang 107, 94 and 94. PR 563 accepts 91-109.
 - `test_ILU_mpi4[1]` and `test_ILU_mpi4_nlocal2[1]` take 60 and 65 iterations instead of 57 and 58
   with every compiler and host tried. The references were measured with a different METIS build,
   which partitions the mesh differently. PR 557 corrects them.
@@ -444,8 +491,9 @@ This is the "matvec and LU on the GPU, GMRES on the CPU" step.
 
 | WP | Task | Files | HW | Size | Needs |
 |---|---|---|---|---|---|
-| 1.1 | `dev` component and coherence rules; CSR SpMV for real and complex | `native_la.F90`, `native_kernels*`, `lin_alg_utils.F90` | H, then N/A | L | 0.1 |
-| 1.2 | Dense matvec, single and multi-RHS | `native_la.F90` dense types, bridge | H, then N/A | S | 1.1 |
+| 1.1a | State tracking in every API function of the native types (3.1), conversion of direct uses, and access to matrix values. No device kernels; tested with `shadow` | `native_la.F90`, `oft_device.F90`, files listed in 3.1 | H | L | 0.1 |
+| 1.1b | OpenMP memory directives in `oft_device`; CSR SpMV for real and complex | `oft_device.F90`, `native_la.F90`, `native_kernels*` | H, then N/A | M | 1.1a |
+| 1.2 | Dense matvec, single and multi-RHS | `native_la.F90` dense types, bridge | H, then N/A | S | 1.1b |
 | 1.3 | Dense Cholesky, LU and inverse; use in ThinCurr direct time-dependent and frequency solvers | `oft_lu.F90`, `thin_wall_solvers.F90` | H, then N/A | M | 1.2 |
 | 1.4 | `oft_lusolver` package `cudss`: analysis once per pattern, refactorization on `refactor`, FP32 with refinement, multi-RHS | `oft_lu.F90`, `cudss_bridge.c`, `cmake/FindCUDSS.cmake` | N | M | 0.1 |
 | 1.5 | AMD sparse LU: allow GPU builds of STRUMPACK, compare with SuperLU_DIST | `FindOFT_STRUMPACK.cmake`, `build_libs.py`, bridges | A | M | 3.1; only if it picks LU |
@@ -507,7 +555,7 @@ but its full benefit needs the residual on the GPU as well (WP 5.1).
 | WP | Task | Files | HW | Size | Needs |
 |---|---|---|---|---|---|
 | 3.1 | Study: a replacement for ILU(0) in the MUG smoother. Convergence can be tested on the CPU now. | results file, then a PR | H, then N | M | 0.3 |
-| 3.2 | Vector operations on the device, including `mdot` and `maxpy` on contiguous blocks | `native_la.F90`, `native_kernels*` | H, then N/A | M | 1.1 |
+| 3.2 | Vector operations on the device, including `mdot` and `maxpy` on contiguous blocks | `native_la.F90`, `native_kernels*` | H, then N/A | M | 1.1b |
 | 3.3 | Resident preconditioner: inner GMRES and block-Jacobi with device gather/scatter and the smoother from 3.1 | `native_solvers.F90`, `oft_lu.F90` | N, A | L | 3.1, 3.2 |
 | 3.4 | Device pack/unpack in stitching; optional GPU-aware MPI | `oft_scatter.F90`, `oft_stitching.F90` | N, 2+ GPUs (cluster) | L | 3.2 |
 | 3.5 | Multigrid transfer operators | `native_solvers.F90`, `fem/` | N, A | M | 3.2 |
@@ -587,7 +635,7 @@ multi-GPU ThinCurr.
 557, 558, C1, C2 -> 549 -> repeat 0.3   CPU work, before Stage 1 gates are judged
                       \---> C3       ThinCurr Q4
 0.5 (558)                           before any GPU test of OFT with NVHPC
-0.1 -> 1.1 -> 1.2 -> 1.3            ThinCurr direct (after C1)
+0.1 -> 1.1a -> 1.1b -> 1.2 -> 1.3   ThinCurr direct (after C1)
   |     \---> 3.2 -> 3.3            MUG solver (3.3 also needs 3.1)
   |            \---> 3.4, 3.5
   |--> 1.4 (NVIDIA)                 sparse LU; used by 3.3 if 3.1 picks LU
@@ -727,6 +775,7 @@ Settled by the maintainer:
 | # | Decision |
 |---|---|
 | D1 | NVIDIA first, on a local A100, with newer and multi-GPU systems on clusters. AMD on a Ryzen AI Max+ 395 for initial implementation. Nothing older than the A100 generation, for any vendor. |
+| D2 | Device copies live inside the native classes, which track their state in each API function. OpenMP directives manage device memory; C memory functions are only for `shadow` (3.1, 3.3). |
 | D5 | CPU improvements go in separately, before the GPU work, in PRs that start from `main`. Benchmarks run on Linux; macOS is checked for regressions. |
 | D7 | PR 457 merges before Stage 4. Its harness stays available on the fork branch `claude/xmhd-qcache-harness` (`c466aae4`, the last commit before it was removed from the PR). Use that whole tree: the harness needs a driver program and timing code in `xmhd.F90` that were removed with it. To time later code, port those pieces to a new branch. |
 | D9 | Check PR 549 before working on integration loops, and test it if it is not merged by then. Timed in December 2026 (2.5). |
@@ -739,7 +788,6 @@ Still open; the recommendation applies unless changed:
 
 | # | Question | Recommendation |
 |---|---|---|
-| D2 | Device copy inside the native classes, or subclasses? | Inside the native classes |
 | D3 | Does ThinCurr or MUG lead? | ThinCurr direct (1.1-1.3) and `cudss` (1.4) in parallel |
 | D4 | May the MUG examples change smoother if WP 3.1 finds a better one? | Yes, as an option; keep ILU as the default |
 | D6 | Are the revised gate values acceptable? | Use as written (Stages 1, 2, 3 and 5 changed after the baselines), and update the CPU numbers after C1, C2 and PR 549 |
@@ -768,6 +816,8 @@ Vendor documentation, read December 2026. Recheck versions when starting a packa
 - [R18] PR 558: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/558
 - [R19] PR 560: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/560
 - [R20] PR 561: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/561
+- [R21] PR 562: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/562
+- [R22] PR 563: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/563
 
 [R11]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/457
 [R15]: https://github.com/hansec/OpenFUSIONToolkit/blob/claude/gpu-stage0-543baf/.agents/plans/gpu-stage0-results.md
@@ -776,3 +826,5 @@ Vendor documentation, read December 2026. Recheck versions when starting a packa
 [R18]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/558
 [R19]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/560
 [R20]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/561
+[R21]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/562
+[R22]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/563
