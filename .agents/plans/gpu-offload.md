@@ -4,7 +4,8 @@ Status, 27 December 2026: **WPs 0.1 (groundwork), 0.2 (compiler probes, NVIDIA a
 baselines) are done. The first CPU improvements (C1, C2) and
 the NVHPC fixes (WP 0.5) are in open PRs, as is WP 0.1, tested on three machines. On the A100, the sparse and dense
 products, the dense factorizations and `cudss` work and pass their tests (WPs 1.1b, 1.2, 1.4 and the library part of
-1.3), on branches that are not reviewed or combined yet. Results are at the end of Stage 1.** Surveyed at commit `c6cae5d5`; line numbers refer
+1.3). They are reviewed and combined, with C1, on the branch `claude/gpu-stage1`, which has no PR yet. Results are at
+the end of Stage 1. Work on ThinCurr's direct solvers (the rest of WP 1.3) has started.** Surveyed at commit `c6cae5d5`; line numbers refer
 to that commit.
 
 | PR | Content | State |
@@ -652,8 +653,8 @@ NVIDIA part is done; see the results below):
 
 If either misses, profile and report before starting dependent work.
 
-**Results on the A100, 27 December 2026.** From the reports of the two work sessions; the code is not reviewed
-yet. NVHPC 26.9, GCC 13.3, OpenBLAS 0.3.33, cuDSS 1.0.0. Another user's 30-core job ran during the CPU timings.
+**Results on the A100, 27 December 2026.** From the reports of the two work sessions, measured before their branches
+were combined. NVHPC 26.9, GCC 13.3, OpenBLAS 0.3.33, cuDSS 1.0.0. Another user's 30-core job ran during the CPU timings.
 
 *Kernels.* Times in ms, best CPU time at 1 to 32 threads:
 
