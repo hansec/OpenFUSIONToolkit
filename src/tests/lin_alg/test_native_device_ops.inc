@@ -5,38 +5,8 @@ PRIVATE
 INTEGER(i4), PARAMETER :: nvec_ops = 36 ! Number of vector operations
 INTEGER(i4), PARAMETER :: nmat_ops = 14 ! Number of CRS matrix operations
 INTEGER(i4), PARAMETER :: ndense_ops = 13 ! Number of dense matrix operations
-PUBLIC put, compare, test_vectors, test_vector_transfers, test_matrices, test_dense, k_copy, k_scale
+PUBLIC put, compare, test_vectors, test_vector_transfers, test_matrices, test_dense
 CONTAINS
-! x = a*x (device kernel)
-SUBROUTINE k_scale(n,a,x)
-INTEGER(i4), INTENT(in) :: n
-REAL(r8), INTENT(in) :: a
-VT, INTENT(inout) :: x(n)
-INTEGER(i4) :: i
-#ifdef OFT_GPU_OFFLOAD
-!$omp target teams distribute parallel do map(tofrom: x)
-#else
-!$omp parallel do
-#endif
-DO i=1,n
-  x(i)=a*x(i)
-END DO
-END SUBROUTINE k_scale
-! y = x (device kernel)
-SUBROUTINE k_copy(n,x,y)
-INTEGER(i4), INTENT(in) :: n
-VT, INTENT(in) :: x(n)
-VT, INTENT(out) :: y(n)
-INTEGER(i4) :: i
-#ifdef OFT_GPU_OFFLOAD
-!$omp target teams distribute parallel do map(to: x) map(from: y)
-#else
-!$omp parallel do
-#endif
-DO i=1,n
-  y(i)=x(i)
-END DO
-END SUBROUTINE k_copy
 ! Value from a real number
 ELEMENTAL FUNCTION val(x) RESULT(v)
 REAL(r8), INTENT(in) :: x
@@ -345,7 +315,11 @@ CALL oft_dev_reset_stats
 SELECT TYPE(this=>x)
 CLASS IS(VNAT)
   CALL this%borrow_device(vd,OFT_ACCESS_WRITE)
+#ifdef OFT_GPU_OFFLOAD
+  CALL check(ASSOCIATED(vd,this%v),PREFIX//'host address for map clauses')
+#else
   CALL check(.NOT.ASSOCIATED(vd,this%v),PREFIX//'separate device memory')
+#endif
   CALL k_scale(x%n,0.d0,vd)
   CALL this%release_device(vd,OFT_ACCESS_WRITE)
   CALL check(.NOT.ASSOCIATED(vd),PREFIX//'released pointer')

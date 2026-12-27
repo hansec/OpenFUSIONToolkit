@@ -9,8 +9,8 @@
 !!
 !! Every operation of the native types is applied to objects whose host or device copy is
 !! stale, and the values of both copies are compared with those of objects that were never
-!! used on the device. With the `shadow` backend stale copies hold NaN, so an operation that
-!! uses one, or does not record a change, fails. Without GPU offload the same operations are
+!! used on the device. If stale copies are filled with NaN (always with the `shadow` backend, or
+!! with `OFT_GPU_FILL_STALE`), an operation that uses one, or does not record a change, fails. Without GPU offload the same operations are
 !! checked on the host only. Results are checked in test_native_device.py.
 !!
 !! The tests are in test_native_device_ops.inc, which is used for real and complex values.
@@ -18,6 +18,98 @@
 !! @date December 2026
 !! @ingroup testing
 !--------------------------------------------------------------------------------
+! Device kernels. They are in their own module, as target regions must not see oft_base (see
+! oft_device_kernels)
+MODULE test_native_device_kernels
+USE oft_local
+IMPLICIT NONE
+CONTAINS
+! x = a*x (device kernel)
+SUBROUTINE k_scale_r(n,a,x)
+INTEGER(i4), INTENT(in) :: n
+REAL(r8), INTENT(in) :: a
+REAL(r8), INTENT(inout) :: x(n)
+INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(tofrom: x)
+#else
+!$omp parallel do
+#endif
+DO i=1,n
+  x(i)=a*x(i)
+END DO
+END SUBROUTINE k_scale_r
+! y = x (device kernel)
+SUBROUTINE k_copy_r(n,x,y)
+INTEGER(i4), INTENT(in) :: n
+REAL(r8), INTENT(in) :: x(n)
+REAL(r8), INTENT(out) :: y(n)
+INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(to: x) map(from: y)
+#else
+!$omp parallel do
+#endif
+DO i=1,n
+  y(i)=x(i)
+END DO
+END SUBROUTINE k_copy_r
+! x = a*x (device kernel)
+SUBROUTINE k_scale_c(n,a,x)
+INTEGER(i4), INTENT(in) :: n
+REAL(r8), INTENT(in) :: a
+COMPLEX(c8), INTENT(inout) :: x(n)
+INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(tofrom: x)
+#else
+!$omp parallel do
+#endif
+DO i=1,n
+  x(i)=a*x(i)
+END DO
+END SUBROUTINE k_scale_c
+! y = x (device kernel)
+SUBROUTINE k_copy_c(n,x,y)
+INTEGER(i4), INTENT(in) :: n
+COMPLEX(c8), INTENT(in) :: x(n)
+COMPLEX(c8), INTENT(out) :: y(n)
+INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(to: x) map(from: y)
+#else
+!$omp parallel do
+#endif
+DO i=1,n
+  y(i)=x(i)
+END DO
+END SUBROUTINE k_copy_c
+! Compare a pattern on the device with its host arrays
+FUNCTION pattern_matches(nr,nnz,kr,lc,kr_ref,lc_ref) RESULT(passed)
+INTEGER(i4), INTENT(in) :: nr,nnz
+INTEGER(i4), INTENT(in) :: kr(nr+1),lc(nnz),kr_ref(nr+1),lc_ref(nnz)
+LOGICAL :: passed
+INTEGER(i4) :: i,ndiff
+ndiff=0
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(to: kr,kr_ref) map(tofrom: ndiff) reduction(+:ndiff)
+#else
+!$omp parallel do reduction(+:ndiff)
+#endif
+DO i=1,nr+1
+  IF(kr(i)/=kr_ref(i))ndiff=ndiff+1
+END DO
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(to: lc,lc_ref) map(tofrom: ndiff) reduction(+:ndiff)
+#else
+!$omp parallel do reduction(+:ndiff)
+#endif
+DO i=1,nnz
+  IF(lc(i)/=lc_ref(i))ndiff=ndiff+1
+END DO
+passed=(ndiff==0)
+END FUNCTION pattern_matches
+END MODULE test_native_device_kernels
 MODULE test_native_device_checks
 USE oft_base
 USE oft_device
@@ -64,6 +156,7 @@ USE oft_la_base
 USE oft_native_la
 USE oft_stitching, ONLY: oft_seam
 USE test_native_device_checks
+USE test_native_device_kernels, ONLY: k_scale => k_scale_r, k_copy => k_copy_r
 #define VT REAL(r8)
 #define VCLS oft_vector
 #define VNAT oft_native_vector
@@ -90,6 +183,7 @@ USE oft_la_base
 USE oft_native_la
 USE oft_stitching, ONLY: oft_seam
 USE test_native_device_checks
+USE test_native_device_kernels, ONLY: k_scale => k_scale_c, k_copy => k_copy_c
 #define TEST_COMPLEX
 #define VT COMPLEX(c8)
 #define VCLS oft_cvector
@@ -117,9 +211,10 @@ USE fem_composite, ONLY: oft_ml_fem_comp_type
 USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_lag_operators, ONLY: oft_lag_getlop
 USE test_native_device_checks
+USE test_native_device_kernels, ONLY: k_scale_r, k_copy_r, pattern_matches
 USE test_native_device_real, ONLY: put_r => put, compare_r => compare, test_vectors_r => test_vectors, &
   test_transfers_r => test_vector_transfers, test_matrices_r => test_matrices, &
-  test_dense_r => test_dense, k_copy_r => k_copy, k_scale_r => k_scale
+  test_dense_r => test_dense
 USE test_native_device_complex, ONLY: put_c => put, compare_c => compare, test_vectors_c => test_vectors, &
   test_transfers_c => test_vector_transfers, test_matrices_c => test_matrices, test_dense_c => test_dense
 IMPLICIT NONE
@@ -591,31 +686,6 @@ CALL a%delete
 DEALLOCATE(a)
 CALL check(oft_dev_stats%bytes_alloc==4*INT(source%nr+1+source%nnz,i8),'memory of a shared pattern')
 END SUBROUTINE test_pattern
-! Compare a pattern on the device with its host arrays
-FUNCTION pattern_matches(nr,nnz,kr,lc,kr_ref,lc_ref) RESULT(passed)
-INTEGER(i4), INTENT(in) :: nr,nnz
-INTEGER(i4), INTENT(in) :: kr(nr+1),lc(nnz),kr_ref(nr+1),lc_ref(nnz)
-LOGICAL :: passed
-INTEGER(i4) :: i,ndiff
-ndiff=0
-#ifdef OFT_GPU_OFFLOAD
-!$omp target teams distribute parallel do map(to: kr,kr_ref) map(tofrom: ndiff) reduction(+:ndiff)
-#else
-!$omp parallel do reduction(+:ndiff)
-#endif
-DO i=1,nr+1
-  IF(kr(i)/=kr_ref(i))ndiff=ndiff+1
-END DO
-#ifdef OFT_GPU_OFFLOAD
-!$omp target teams distribute parallel do map(to: lc,lc_ref) map(tofrom: ndiff) reduction(+:ndiff)
-#else
-!$omp parallel do reduction(+:ndiff)
-#endif
-DO i=1,nnz
-  IF(lc(i)/=lc_ref(i))ndiff=ndiff+1
-END DO
-passed=(ndiff==0)
-END FUNCTION pattern_matches
 ! Misuse that must stop the run
 SUBROUTINE test_misuse(source,test_id)
 CLASS(oft_native_matrix), INTENT(inout) :: source
