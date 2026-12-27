@@ -13,7 +13,7 @@
 !!
 !! | Backend | Libraries |
 !! |---------|-----------|
-!! | `nvidia` | cuSPARSE and cuBLAS, through `gpu_nvidia_bridge.c` |
+!! | `nvidia` | cuSPARSE, cuBLAS and cuSOLVER, through `gpu_nvidia_bridge.c` |
 !! | `shadow` | The same operations on the CPU |
 !!
 !! Functions return an error flag, which @ref gpu_lib_error converts to a message.
@@ -25,12 +25,12 @@
 !! @ingroup doxy_oft_lin_alg
 !---------------------------------------------------------------------------------
 MODULE oft_gpu_lib
-USE, INTRINSIC :: iso_c_binding, ONLY: c_int, c_ptr, c_null_ptr, c_associated, c_loc
+USE, INTRINSIC :: iso_c_binding, ONLY: c_int, c_int64_t, c_ptr, c_null_ptr, c_associated, c_loc
 #ifdef OFT_GPU_OFFLOAD
 USE omp_lib, ONLY: omp_get_default_device
 #endif
-USE oft_local, ONLY: i4, r8, c8
-USE oft_native_kernels_dev, ONLY: nkd_csr_matvec
+USE oft_local, ONLY: i4, i8, r8, c8
+USE oft_native_kernels_dev, ONLY: nkd_csr_matvec, nkd_dense_mirror, nkd_dense_identity
 IMPLICIT NONE
 PRIVATE
 !---------------------------------------------------------------------------------
@@ -65,6 +65,50 @@ INTERFACE gpu_dense_mult
   MODULE PROCEDURE dense_mult_cr
   MODULE PROCEDURE dense_mult_cc
 END INTERFACE gpu_dense_mult
+!---------------------------------------------------------------------------------
+!> Cholesky factorization \f$ A = U^H U \f$ of a dense symmetric or Hermitian matrix in place
+!---------------------------------------------------------------------------------
+INTERFACE gpu_chol_factor
+  MODULE PROCEDURE chol_factor_r
+  MODULE PROCEDURE chol_factor_c
+END INTERFACE gpu_chol_factor
+!---------------------------------------------------------------------------------
+!> Solve \f$ A X = B \f$ with a factor from @ref gpu_chol_factor
+!---------------------------------------------------------------------------------
+INTERFACE gpu_chol_solve
+  MODULE PROCEDURE chol_solve_r
+  MODULE PROCEDURE chol_solve_c
+END INTERFACE gpu_chol_solve
+!---------------------------------------------------------------------------------
+!> Replace a factor from @ref gpu_chol_factor by the full inverse (both triangles)
+!---------------------------------------------------------------------------------
+INTERFACE gpu_chol_inverse
+  MODULE PROCEDURE chol_inverse_r
+  MODULE PROCEDURE chol_inverse_c
+END INTERFACE gpu_chol_inverse
+!---------------------------------------------------------------------------------
+!> LU factorization of a dense matrix in place, with row pivoting
+!---------------------------------------------------------------------------------
+INTERFACE gpu_lu_factor
+  MODULE PROCEDURE lu_factor_r
+  MODULE PROCEDURE lu_factor_c
+END INTERFACE gpu_lu_factor
+!---------------------------------------------------------------------------------
+!> Solve \f$ A X = B \f$ with factors from @ref gpu_lu_factor
+!---------------------------------------------------------------------------------
+INTERFACE gpu_lu_solve
+  MODULE PROCEDURE lu_solve_r
+  MODULE PROCEDURE lu_solve_c
+END INTERFACE gpu_lu_solve
+!---------------------------------------------------------------------------------
+!> Compute the inverse with factors from @ref gpu_lu_factor
+!!
+!! There is no library function to do this in place, so it needs memory for a second matrix.
+!---------------------------------------------------------------------------------
+INTERFACE gpu_lu_inverse
+  MODULE PROCEDURE lu_inverse_r
+  MODULE PROCEDURE lu_inverse_c
+END INTERFACE gpu_lu_inverse
 #ifdef OFT_GPU_NVIDIA
 !---Interfaces to "gpu_nvidia_bridge.c" (all arrays are device addresses)
 INTERFACE
@@ -120,9 +164,54 @@ INTERFACE
     TYPE(c_ptr), VALUE, INTENT(in) :: y !< Results
     INTEGER(c_int) :: ierr !< Error flag
   END FUNCTION oft_gpu_dense_mult_c
+!------------------------------------------------------------------------------
+!> Factor a dense matrix in place
+!------------------------------------------------------------------------------
+  FUNCTION oft_gpu_factor_c(device,cmplx,n,a,ipiv) RESULT(ierr) BIND(C)
+    IMPORT c_ptr, c_int
+    INTEGER(c_int), VALUE, INTENT(in) :: device !< Device number
+    INTEGER(c_int), VALUE, INTENT(in) :: cmplx !< Complex values (1/0)
+    INTEGER(c_int), VALUE, INTENT(in) :: n !< Size of matrix
+    TYPE(c_ptr), VALUE, INTENT(in) :: a !< Matrix
+    TYPE(c_ptr), VALUE, INTENT(in) :: ipiv !< Pivots of LU factorization (null for Cholesky)
+    INTEGER(c_int) :: ierr !< Error flag
+  END FUNCTION oft_gpu_factor_c
+!------------------------------------------------------------------------------
+!> Solve with a factored dense matrix
+!------------------------------------------------------------------------------
+  FUNCTION oft_gpu_solve_c(device,cmplx,n,nrhs,a,ipiv,b) RESULT(ierr) BIND(C)
+    IMPORT c_ptr, c_int
+    INTEGER(c_int), VALUE, INTENT(in) :: device !< Device number
+    INTEGER(c_int), VALUE, INTENT(in) :: cmplx !< Complex values (1/0)
+    INTEGER(c_int), VALUE, INTENT(in) :: n !< Size of matrix
+    INTEGER(c_int), VALUE, INTENT(in) :: nrhs !< Number of right hand sides
+    TYPE(c_ptr), VALUE, INTENT(in) :: a !< Factors
+    TYPE(c_ptr), VALUE, INTENT(in) :: ipiv !< Pivots of LU factorization (null for Cholesky)
+    TYPE(c_ptr), VALUE, INTENT(in) :: b !< Right hand sides and solutions
+    INTEGER(c_int) :: ierr !< Error flag
+  END FUNCTION oft_gpu_solve_c
+!------------------------------------------------------------------------------
+!> Upper triangle of the inverse from a Cholesky factor
+!------------------------------------------------------------------------------
+  FUNCTION oft_gpu_chol_inverse_c(device,cmplx,n,a) RESULT(ierr) BIND(C)
+    IMPORT c_ptr, c_int
+    INTEGER(c_int), VALUE, INTENT(in) :: device !< Device number
+    INTEGER(c_int), VALUE, INTENT(in) :: cmplx !< Complex values (1/0)
+    INTEGER(c_int), VALUE, INTENT(in) :: n !< Size of matrix
+    TYPE(c_ptr), VALUE, INTENT(in) :: a !< Factor and inverse
+    INTEGER(c_int) :: ierr !< Error flag
+  END FUNCTION oft_gpu_chol_inverse_c
+!------------------------------------------------------------------------------
+!> Largest device work space used by factorizations
+!------------------------------------------------------------------------------
+  FUNCTION oft_gpu_max_work_c() RESULT(nbytes) BIND(C)
+    IMPORT c_int64_t
+    INTEGER(c_int64_t) :: nbytes !< Size in bytes
+  END FUNCTION oft_gpu_max_work_c
 END INTERFACE
 #endif
 PUBLIC gpu_lib_error, gpu_csr_matvec, gpu_csr_free, gpu_dense_mult
+PUBLIC gpu_chol_factor, gpu_chol_solve, gpu_chol_inverse, gpu_lu_factor, gpu_lu_solve, gpu_lu_inverse, gpu_max_work
 CONTAINS
 !---------------------------------------------------------------------------------
 !> Get the message for an error flag of this module
@@ -379,4 +468,291 @@ END IF
 ierr=0
 #endif
 END SUBROUTINE dense_mult_cc
+!---------------------------------------------------------------------------------
+!> Largest device work space used by factorizations so far, in addition to the matrix
+!---------------------------------------------------------------------------------
+FUNCTION gpu_max_work() RESULT(nbytes)
+INTEGER(i8) :: nbytes !< Size in bytes
+#ifdef OFT_GPU_NVIDIA
+nbytes=oft_gpu_max_work_c()
+#else
+nbytes=0
+#endif
+END FUNCTION gpu_max_work
+#ifndef OFT_GPU_NVIDIA
+!---------------------------------------------------------------------------------
+!> Convert the return value of a LAPACK function to an error flag of this module
+!---------------------------------------------------------------------------------
+FUNCTION lapack_error(info) RESULT(ierr)
+INTEGER(i4), INTENT(in) :: info !< Return value of LAPACK
+INTEGER(i4) :: ierr !< Error flag
+ierr=0
+IF(info>0)ierr=3
+IF(info<0)ierr=4
+END FUNCTION lapack_error
+#endif
+!---------------------------------------------------------------------------------
+!> Cholesky factorization of a real matrix
+!---------------------------------------------------------------------------------
+SUBROUTINE chol_factor_r(n,a,ierr)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+REAL(r8), TARGET, INTENT(inout) :: a(n,n) !< Matrix, replaced by its factor (only the upper triangle is used) [n,n]
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifdef OFT_GPU_NVIDIA
+!$omp target data map(tofrom: a)
+!$omp target data use_device_addr(a)
+!$omp critical (oft_gpu_lib_call)
+ierr=oft_gpu_factor_c(omp_get_default_device(),0,n,C_LOC(a),c_null_ptr)
+!$omp end critical (oft_gpu_lib_call)
+!$omp end target data
+!$omp end target data
+#else
+CALL dpotrf('U',n,a,n,ierr)
+ierr=lapack_error(ierr)
+#endif
+END SUBROUTINE chol_factor_r
+!---------------------------------------------------------------------------------
+!> Solve with the Cholesky factor of a real matrix
+!---------------------------------------------------------------------------------
+SUBROUTINE chol_solve_r(n,nrhs,a,b,ierr)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+INTEGER(i4), INTENT(in) :: nrhs !< Number of right hand sides
+REAL(r8), TARGET, INTENT(in) :: a(n,n) !< Factor from @ref gpu_chol_factor [n,n]
+REAL(r8), TARGET, INTENT(inout) :: b(n,nrhs) !< Right hand sides, replaced by the solutions [n,nrhs]
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifdef OFT_GPU_NVIDIA
+!$omp target data map(to: a) map(tofrom: b)
+!$omp target data use_device_addr(a,b)
+!$omp critical (oft_gpu_lib_call)
+ierr=oft_gpu_solve_c(omp_get_default_device(),0,n,nrhs,C_LOC(a),c_null_ptr,C_LOC(b))
+!$omp end critical (oft_gpu_lib_call)
+!$omp end target data
+!$omp end target data
+#else
+CALL dpotrs('U',n,nrhs,a,n,b,n,ierr)
+ierr=lapack_error(ierr)
+#endif
+END SUBROUTINE chol_solve_r
+!---------------------------------------------------------------------------------
+!> Inverse from the Cholesky factor of a real matrix
+!---------------------------------------------------------------------------------
+SUBROUTINE chol_inverse_r(n,a,ierr)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+REAL(r8), TARGET, INTENT(inout) :: a(n,n) !< Factor from @ref gpu_chol_factor, replaced by the full inverse [n,n]
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifdef OFT_GPU_NVIDIA
+!$omp target data map(tofrom: a)
+!$omp target data use_device_addr(a)
+!$omp critical (oft_gpu_lib_call)
+ierr=oft_gpu_chol_inverse_c(omp_get_default_device(),0,n,C_LOC(a))
+!$omp end critical (oft_gpu_lib_call)
+!$omp end target data
+IF(ierr==0)CALL nkd_dense_mirror(n,a)
+!$omp end target data
+#else
+CALL dpotri('U',n,a,n,ierr)
+ierr=lapack_error(ierr)
+IF(ierr==0)CALL nkd_dense_mirror(n,a)
+#endif
+END SUBROUTINE chol_inverse_r
+!---------------------------------------------------------------------------------
+!> LU factorization of a real matrix
+!---------------------------------------------------------------------------------
+SUBROUTINE lu_factor_r(n,a,ipiv,ierr)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+REAL(r8), TARGET, INTENT(inout) :: a(n,n) !< Matrix, replaced by its factors [n,n]
+INTEGER(i8), TARGET, INTENT(inout) :: ipiv(n) !< Pivots (8-byte integers, as used by the libraries) [n]
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifndef OFT_GPU_NVIDIA
+INTEGER(i4), ALLOCATABLE :: piv(:)
+#endif
+#ifdef OFT_GPU_NVIDIA
+!$omp target data map(tofrom: a) map(from: ipiv)
+!$omp target data use_device_addr(a,ipiv)
+!$omp critical (oft_gpu_lib_call)
+ierr=oft_gpu_factor_c(omp_get_default_device(),0,n,C_LOC(a),C_LOC(ipiv))
+!$omp end critical (oft_gpu_lib_call)
+!$omp end target data
+!$omp end target data
+#else
+ALLOCATE(piv(n))
+CALL dgetrf(n,n,a,n,piv,ierr)
+ipiv=piv
+DEALLOCATE(piv)
+ierr=lapack_error(ierr)
+#endif
+END SUBROUTINE lu_factor_r
+!---------------------------------------------------------------------------------
+!> Solve with the LU factors of a real matrix
+!---------------------------------------------------------------------------------
+SUBROUTINE lu_solve_r(n,nrhs,a,ipiv,b,ierr)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+INTEGER(i4), INTENT(in) :: nrhs !< Number of right hand sides
+REAL(r8), TARGET, INTENT(in) :: a(n,n) !< Factors from @ref gpu_lu_factor [n,n]
+INTEGER(i8), TARGET, INTENT(in) :: ipiv(n) !< Pivots from @ref gpu_lu_factor [n]
+REAL(r8), TARGET, INTENT(inout) :: b(n,nrhs) !< Right hand sides, replaced by the solutions [n,nrhs]
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifdef OFT_GPU_NVIDIA
+!$omp target data map(to: a,ipiv) map(tofrom: b)
+!$omp target data use_device_addr(a,ipiv,b)
+!$omp critical (oft_gpu_lib_call)
+ierr=oft_gpu_solve_c(omp_get_default_device(),0,n,nrhs,C_LOC(a),C_LOC(ipiv),C_LOC(b))
+!$omp end critical (oft_gpu_lib_call)
+!$omp end target data
+!$omp end target data
+#else
+CALL dgetrs('N',n,nrhs,a,n,INT(ipiv,i4),b,n,ierr)
+ierr=lapack_error(ierr)
+#endif
+END SUBROUTINE lu_solve_r
+!---------------------------------------------------------------------------------
+!> Inverse from the LU factors of a real matrix
+!---------------------------------------------------------------------------------
+SUBROUTINE lu_inverse_r(n,a,ipiv,ainv,ierr)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+REAL(r8), INTENT(in) :: a(n,n) !< Factors from @ref gpu_lu_factor [n,n]
+INTEGER(i8), INTENT(in) :: ipiv(n) !< Pivots from @ref gpu_lu_factor [n]
+REAL(r8), INTENT(inout) :: ainv(n,n) !< Inverse [n,n]
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifdef OFT_GPU_OFFLOAD
+!$omp target data map(to: a,ipiv) map(from: ainv)
+#endif
+CALL nkd_dense_identity(n,ainv)
+CALL gpu_lu_solve(n,n,a,ipiv,ainv,ierr)
+#ifdef OFT_GPU_OFFLOAD
+!$omp end target data
+#endif
+END SUBROUTINE lu_inverse_r
+!---------------------------------------------------------------------------------
+!> Cholesky factorization of a complex matrix
+!---------------------------------------------------------------------------------
+SUBROUTINE chol_factor_c(n,a,ierr)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+COMPLEX(c8), TARGET, INTENT(inout) :: a(n,n) !< Matrix, replaced by its factor (only the upper triangle is used) [n,n]
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifdef OFT_GPU_NVIDIA
+!$omp target data map(tofrom: a)
+!$omp target data use_device_addr(a)
+!$omp critical (oft_gpu_lib_call)
+ierr=oft_gpu_factor_c(omp_get_default_device(),1,n,C_LOC(a),c_null_ptr)
+!$omp end critical (oft_gpu_lib_call)
+!$omp end target data
+!$omp end target data
+#else
+CALL zpotrf('U',n,a,n,ierr)
+ierr=lapack_error(ierr)
+#endif
+END SUBROUTINE chol_factor_c
+!---------------------------------------------------------------------------------
+!> Solve with the Cholesky factor of a complex matrix
+!---------------------------------------------------------------------------------
+SUBROUTINE chol_solve_c(n,nrhs,a,b,ierr)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+INTEGER(i4), INTENT(in) :: nrhs !< Number of right hand sides
+COMPLEX(c8), TARGET, INTENT(in) :: a(n,n) !< Factor from @ref gpu_chol_factor [n,n]
+COMPLEX(c8), TARGET, INTENT(inout) :: b(n,nrhs) !< Right hand sides, replaced by the solutions [n,nrhs]
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifdef OFT_GPU_NVIDIA
+!$omp target data map(to: a) map(tofrom: b)
+!$omp target data use_device_addr(a,b)
+!$omp critical (oft_gpu_lib_call)
+ierr=oft_gpu_solve_c(omp_get_default_device(),1,n,nrhs,C_LOC(a),c_null_ptr,C_LOC(b))
+!$omp end critical (oft_gpu_lib_call)
+!$omp end target data
+!$omp end target data
+#else
+CALL zpotrs('U',n,nrhs,a,n,b,n,ierr)
+ierr=lapack_error(ierr)
+#endif
+END SUBROUTINE chol_solve_c
+!---------------------------------------------------------------------------------
+!> Inverse from the Cholesky factor of a complex matrix
+!---------------------------------------------------------------------------------
+SUBROUTINE chol_inverse_c(n,a,ierr)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+COMPLEX(c8), TARGET, INTENT(inout) :: a(n,n) !< Factor from @ref gpu_chol_factor, replaced by the full inverse [n,n]
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifdef OFT_GPU_NVIDIA
+!$omp target data map(tofrom: a)
+!$omp target data use_device_addr(a)
+!$omp critical (oft_gpu_lib_call)
+ierr=oft_gpu_chol_inverse_c(omp_get_default_device(),1,n,C_LOC(a))
+!$omp end critical (oft_gpu_lib_call)
+!$omp end target data
+IF(ierr==0)CALL nkd_dense_mirror(n,a)
+!$omp end target data
+#else
+CALL zpotri('U',n,a,n,ierr)
+ierr=lapack_error(ierr)
+IF(ierr==0)CALL nkd_dense_mirror(n,a)
+#endif
+END SUBROUTINE chol_inverse_c
+!---------------------------------------------------------------------------------
+!> LU factorization of a complex matrix
+!---------------------------------------------------------------------------------
+SUBROUTINE lu_factor_c(n,a,ipiv,ierr)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+COMPLEX(c8), TARGET, INTENT(inout) :: a(n,n) !< Matrix, replaced by its factors [n,n]
+INTEGER(i8), TARGET, INTENT(inout) :: ipiv(n) !< Pivots (8-byte integers, as used by the libraries) [n]
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifndef OFT_GPU_NVIDIA
+INTEGER(i4), ALLOCATABLE :: piv(:)
+#endif
+#ifdef OFT_GPU_NVIDIA
+!$omp target data map(tofrom: a) map(from: ipiv)
+!$omp target data use_device_addr(a,ipiv)
+!$omp critical (oft_gpu_lib_call)
+ierr=oft_gpu_factor_c(omp_get_default_device(),1,n,C_LOC(a),C_LOC(ipiv))
+!$omp end critical (oft_gpu_lib_call)
+!$omp end target data
+!$omp end target data
+#else
+ALLOCATE(piv(n))
+CALL zgetrf(n,n,a,n,piv,ierr)
+ipiv=piv
+DEALLOCATE(piv)
+ierr=lapack_error(ierr)
+#endif
+END SUBROUTINE lu_factor_c
+!---------------------------------------------------------------------------------
+!> Solve with the LU factors of a complex matrix
+!---------------------------------------------------------------------------------
+SUBROUTINE lu_solve_c(n,nrhs,a,ipiv,b,ierr)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+INTEGER(i4), INTENT(in) :: nrhs !< Number of right hand sides
+COMPLEX(c8), TARGET, INTENT(in) :: a(n,n) !< Factors from @ref gpu_lu_factor [n,n]
+INTEGER(i8), TARGET, INTENT(in) :: ipiv(n) !< Pivots from @ref gpu_lu_factor [n]
+COMPLEX(c8), TARGET, INTENT(inout) :: b(n,nrhs) !< Right hand sides, replaced by the solutions [n,nrhs]
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifdef OFT_GPU_NVIDIA
+!$omp target data map(to: a,ipiv) map(tofrom: b)
+!$omp target data use_device_addr(a,ipiv,b)
+!$omp critical (oft_gpu_lib_call)
+ierr=oft_gpu_solve_c(omp_get_default_device(),1,n,nrhs,C_LOC(a),C_LOC(ipiv),C_LOC(b))
+!$omp end critical (oft_gpu_lib_call)
+!$omp end target data
+!$omp end target data
+#else
+CALL zgetrs('N',n,nrhs,a,n,INT(ipiv,i4),b,n,ierr)
+ierr=lapack_error(ierr)
+#endif
+END SUBROUTINE lu_solve_c
+!---------------------------------------------------------------------------------
+!> Inverse from the LU factors of a complex matrix
+!---------------------------------------------------------------------------------
+SUBROUTINE lu_inverse_c(n,a,ipiv,ainv,ierr)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+COMPLEX(c8), INTENT(in) :: a(n,n) !< Factors from @ref gpu_lu_factor [n,n]
+INTEGER(i8), INTENT(in) :: ipiv(n) !< Pivots from @ref gpu_lu_factor [n]
+COMPLEX(c8), INTENT(inout) :: ainv(n,n) !< Inverse [n,n]
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifdef OFT_GPU_OFFLOAD
+!$omp target data map(to: a,ipiv) map(from: ainv)
+#endif
+CALL nkd_dense_identity(n,ainv)
+CALL gpu_lu_solve(n,n,a,ipiv,ainv,ierr)
+#ifdef OFT_GPU_OFFLOAD
+!$omp end target data
+#endif
+END SUBROUTINE lu_inverse_c
 END MODULE oft_gpu_lib

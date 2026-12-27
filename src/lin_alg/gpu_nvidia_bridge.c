@@ -3,8 +3,8 @@
 *
 * SPDX-License-Identifier: LGPL-3.0-only
 *------------------------------------------------------------------------------
-* NVIDIA library interface for GPU offload: sparse products (cuSPARSE) and dense products
-* (cuBLAS). Fortran interfaces are in gpu_lib.F90, which is the only caller.
+* NVIDIA library interface for GPU offload: sparse products (cuSPARSE), dense products
+* (cuBLAS) and dense factorizations (cuSOLVER). Fortran interfaces are in gpu_lib.F90, which is the only caller.
 *
 * All arrays are device addresses, unless noted. Every function waits for completion before
 * returning. Calls are serialized by the caller, as they share one set of library handles.
@@ -16,10 +16,12 @@
 #include <cuda_runtime.h>
 #include <cusparse.h>
 #include <cublas_v2.h>
+#include <cusolverDn.h>
 
 /* Return values, translated to messages by `gpu_lib_error` in gpu_lib.F90 */
 #define INFO_OK 0
 #define INFO_NO_MEMORY 2
+#define INFO_SINGULAR 3
 #define INFO_FAILED 4
 
 #define TRY(call) do { const int ierr_ = (call); if ( ierr_ != INFO_OK ) return ierr_; } while (0)
@@ -27,6 +29,8 @@
 static int lib_device = -1; /* Device of the handles below */
 static cusparseHandle_t h_sparse = NULL;
 static cublasHandle_t h_blas = NULL;
+static cusolverDnHandle_t h_dn = NULL;
+static cusolverDnParams_t h_dn_params = NULL;
 
 static int cuda_error(cudaError_t err, const char *what) {
     size_t avail = 0, total = 0;
@@ -50,6 +54,12 @@ static int blas_error(cublasStatus_t err, const char *what) {
     if ( err == CUBLAS_STATUS_SUCCESS ) return INFO_OK;
     fprintf(stderr, "cuBLAS: %s failed: %s\n", what, cublasGetStatusString(err));
     return err == CUBLAS_STATUS_ALLOC_FAILED ? INFO_NO_MEMORY : INFO_FAILED;
+}
+
+static int solver_error(cusolverStatus_t err, const char *what) {
+    if ( err == CUSOLVER_STATUS_SUCCESS ) return INFO_OK;
+    fprintf(stderr, "cuSOLVER: %s failed (status %d)\n", what, (int)err);
+    return err == CUSOLVER_STATUS_ALLOC_FAILED ? INFO_NO_MEMORY : INFO_FAILED;
 }
 
 /* Wait for all library calls, which use the default stream of the device */
@@ -211,5 +221,121 @@ int oft_gpu_dense_mult_c(int device, int cmat, int cvec, int trans, int nr, int 
     }
     if ( !ierr ) ierr = finish("dense product");
     return ierr;
+}
+
+/*-----------------------------------------------------------------------------
+* Dense factorizations (upper triangle for Cholesky)
+*----------------------------------------------------------------------------*/
+
+static size_t max_work = 0; /* Largest device work space used so far in bytes */
+
+static int setup_solver(int device) {
+    TRY( setup(device) );
+    if ( !h_dn ) TRY( solver_error(cusolverDnCreate(&h_dn), "setup") );
+    if ( !h_dn_params ) TRY( solver_error(cusolverDnCreateParams(&h_dn_params), "setup") );
+    return INFO_OK;
+}
+
+/* Allocate device work space with room for the return value of the library at its start */
+static int alloc_work(size_t nbytes, void **block, int **info, void **work) {
+    const size_t offset = 256;
+    *block = NULL;
+    TRY( cuda_error(cudaMalloc(block, nbytes + offset), "work space allocation") );
+    *info = (int *)*block;
+    *work = (char *)*block + offset;
+    if ( nbytes + offset > max_work ) max_work = nbytes + offset;
+    return INFO_OK;
+}
+
+/* Wait for completion, check the return value of the library and free the work space */
+static int finish_work(int ierr, void *block, const char *what) {
+    int info = 0;
+    if ( !ierr ) ierr = finish(what);
+    if ( !ierr ) ierr = cuda_error(cudaMemcpy(&info, block, sizeof(int), cudaMemcpyDeviceToHost), what);
+    if ( block ) cudaFree(block);
+    if ( ierr ) return ierr;
+    if ( info > 0 ) return INFO_SINGULAR;
+    if ( info < 0 ) {
+        fprintf(stderr, "cuSOLVER: %s failed, argument %d is invalid\n", what, -info);
+        return INFO_FAILED;
+    }
+    return INFO_OK;
+}
+
+/* Factor an n by n matrix in place, with LU if there are pivots, otherwise with Cholesky */
+int oft_gpu_factor_c(int device, int cmplx, int n, void *a, int64_t *ipiv) {
+    const cudaDataType type = cmplx ? CUDA_C_64F : CUDA_R_64F;
+    const char *what = ipiv ? "LU factorization" : "Cholesky factorization";
+    size_t ndev = 0, nhost = 0;
+    void *block = NULL, *work = NULL, *hwork = NULL;
+    int *info = NULL, ierr;
+    TRY( setup_solver(device) );
+    if ( ipiv ) {
+        ierr = solver_error(cusolverDnXgetrf_bufferSize(h_dn, h_dn_params, n, n, type, a, n, type, &ndev, &nhost), what);
+    } else {
+        ierr = solver_error(cusolverDnXpotrf_bufferSize(h_dn, h_dn_params, CUBLAS_FILL_MODE_UPPER, n, type, a, n, type,
+            &ndev, &nhost), what);
+    }
+    if ( !ierr && nhost > 0 ) {
+        hwork = malloc(nhost);
+        if ( !hwork ) ierr = INFO_FAILED;
+    }
+    if ( !ierr ) ierr = alloc_work(ndev, &block, &info, &work);
+    if ( !ierr ) {
+        if ( ipiv ) {
+            ierr = solver_error(cusolverDnXgetrf(h_dn, h_dn_params, n, n, type, a, n, ipiv, type, work, ndev,
+                hwork, nhost, info), what);
+        } else {
+            ierr = solver_error(cusolverDnXpotrf(h_dn, h_dn_params, CUBLAS_FILL_MODE_UPPER, n, type, a, n, type,
+                work, ndev, hwork, nhost, info), what);
+        }
+    }
+    ierr = finish_work(ierr, block, what);
+    free(hwork);
+    return ierr;
+}
+
+/* Solve A*X = B in place with factors from oft_gpu_factor_c */
+int oft_gpu_solve_c(int device, int cmplx, int n, int nrhs, const void *a, const int64_t *ipiv, void *b) {
+    const cudaDataType type = cmplx ? CUDA_C_64F : CUDA_R_64F;
+    void *block = NULL, *work = NULL;
+    int *info = NULL, ierr;
+    TRY( setup_solver(device) );
+    TRY( alloc_work(0, &block, &info, &work) );
+    if ( ipiv ) {
+        ierr = solver_error(cusolverDnXgetrs(h_dn, h_dn_params, CUBLAS_OP_N, n, nrhs, type, a, n, ipiv, type, b, n,
+            info), "LU solve");
+    } else {
+        ierr = solver_error(cusolverDnXpotrs(h_dn, h_dn_params, CUBLAS_FILL_MODE_UPPER, n, nrhs, type, a, n, type,
+            b, n, info), "Cholesky solve");
+    }
+    return finish_work(ierr, block, "solve");
+}
+
+/* Replace a Cholesky factor by the upper triangle of the inverse */
+int oft_gpu_chol_inverse_c(int device, int cmplx, int n, void *a) {
+    const char *what = "inverse from Cholesky factor";
+    void *block = NULL, *work = NULL;
+    int *info = NULL, lwork = 0, ierr;
+    TRY( setup_solver(device) );
+    if ( cmplx ) {
+        ierr = solver_error(cusolverDnZpotri_bufferSize(h_dn, CUBLAS_FILL_MODE_UPPER, n, a, n, &lwork), what);
+    } else {
+        ierr = solver_error(cusolverDnDpotri_bufferSize(h_dn, CUBLAS_FILL_MODE_UPPER, n, a, n, &lwork), what);
+    }
+    if ( !ierr ) ierr = alloc_work((size_t)lwork*(cmplx ? 16 : 8), &block, &info, &work);
+    if ( !ierr ) {
+        if ( cmplx ) {
+            ierr = solver_error(cusolverDnZpotri(h_dn, CUBLAS_FILL_MODE_UPPER, n, a, n, work, lwork, info), what);
+        } else {
+            ierr = solver_error(cusolverDnDpotri(h_dn, CUBLAS_FILL_MODE_UPPER, n, a, n, work, lwork, info), what);
+        }
+    }
+    return finish_work(ierr, block, what);
+}
+
+/* Largest device work space used by the functions above in bytes */
+int64_t oft_gpu_max_work_c(void) {
+    return (int64_t)max_work;
 }
 #endif

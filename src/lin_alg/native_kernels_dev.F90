@@ -71,6 +71,112 @@ MODULE oft_native_kernels_dev_cc
 #undef KRZERO
 END MODULE oft_native_kernels_dev_cc
 !---------------------------------------------------------------------------------
+!> Device kernels for real dense matrices
+!---------------------------------------------------------------------------------
+MODULE oft_native_kernels_dev_dense_r8
+USE oft_local, ONLY: i4, r8
+IMPLICIT NONE
+PRIVATE
+PUBLIC :: nkd_dense_mirror, nkd_dense_identity
+INTERFACE nkd_dense_mirror
+  MODULE PROCEDURE k_dense_mirror
+END INTERFACE nkd_dense_mirror
+INTERFACE nkd_dense_identity
+  MODULE PROCEDURE k_dense_identity
+END INTERFACE nkd_dense_identity
+CONTAINS
+!---------------------------------------------------------------------------------
+!> Set the lower triangle of a symmetric matrix from its upper triangle
+!---------------------------------------------------------------------------------
+SUBROUTINE k_dense_mirror(n,a)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+REAL(r8), INTENT(inout) :: a(n,n) !< Matrix [n,n]
+INTEGER(i4) :: i,j
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do collapse(2) map(tofrom: a)
+#else
+!$omp parallel do private(i)
+#endif
+DO j=1,n
+  DO i=1,n
+    IF(i>j)a(i,j)=a(j,i)
+  END DO
+END DO
+END SUBROUTINE k_dense_mirror
+!---------------------------------------------------------------------------------
+!> Set a real matrix to the identity matrix
+!---------------------------------------------------------------------------------
+SUBROUTINE k_dense_identity(n,a)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+REAL(r8), INTENT(out) :: a(n,n) !< Matrix [n,n]
+INTEGER(i4) :: i,j
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do collapse(2) map(from: a)
+#else
+!$omp parallel do private(i)
+#endif
+DO j=1,n
+  DO i=1,n
+    a(i,j)=0.d0
+    IF(i==j)a(i,j)=1.d0
+  END DO
+END DO
+END SUBROUTINE k_dense_identity
+END MODULE oft_native_kernels_dev_dense_r8
+!---------------------------------------------------------------------------------
+!> Device kernels for complex dense matrices
+!---------------------------------------------------------------------------------
+MODULE oft_native_kernels_dev_dense_c8
+USE oft_local, ONLY: i4, c8
+IMPLICIT NONE
+PRIVATE
+PUBLIC :: nkd_dense_mirror, nkd_dense_identity
+INTERFACE nkd_dense_mirror
+  MODULE PROCEDURE k_dense_mirror
+END INTERFACE nkd_dense_mirror
+INTERFACE nkd_dense_identity
+  MODULE PROCEDURE k_dense_identity
+END INTERFACE nkd_dense_identity
+CONTAINS
+!---------------------------------------------------------------------------------
+!> Set the lower triangle of a Hermitian matrix from its upper triangle
+!---------------------------------------------------------------------------------
+SUBROUTINE k_dense_mirror(n,a)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+COMPLEX(c8), INTENT(inout) :: a(n,n) !< Matrix [n,n]
+INTEGER(i4) :: i,j
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do collapse(2) map(tofrom: a)
+#else
+!$omp parallel do private(i)
+#endif
+DO j=1,n
+  DO i=1,n
+    IF(i>j)a(i,j)=CONJG(a(j,i))
+  END DO
+END DO
+END SUBROUTINE k_dense_mirror
+!---------------------------------------------------------------------------------
+!> Set a complex matrix to the identity matrix
+!---------------------------------------------------------------------------------
+SUBROUTINE k_dense_identity(n,a)
+INTEGER(i4), INTENT(in) :: n !< Size of matrix
+COMPLEX(c8), INTENT(out) :: a(n,n) !< Matrix [n,n]
+INTEGER(i4) :: i,j
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do collapse(2) map(from: a)
+#else
+!$omp parallel do private(i)
+#endif
+DO j=1,n
+  DO i=1,n
+    a(i,j)=0.d0
+    IF(i==j)a(i,j)=1.d0
+  END DO
+END DO
+END SUBROUTINE k_dense_identity
+END MODULE oft_native_kernels_dev_dense_c8
+!---------------------------------------------------------------------------------
 !> Device kernels of the native linear algebra backend, for all value types
 !---------------------------------------------------------------------------------
 MODULE oft_native_kernels_dev
@@ -78,6 +184,8 @@ USE oft_native_kernels_dev_rr
 USE oft_native_kernels_dev_rc
 USE oft_native_kernels_dev_cr
 USE oft_native_kernels_dev_cc
+USE oft_native_kernels_dev_dense_r8
+USE oft_native_kernels_dev_dense_c8
 IMPLICIT NONE
 PUBLIC
 END MODULE oft_native_kernels_dev
