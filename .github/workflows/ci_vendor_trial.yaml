@@ -1,0 +1,215 @@
+name: CI trial (NVHPC, ROCm)
+
+on:
+  push:
+    branches:
+      - claude/ci-vendor-trial
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ contains(github.ref, 'pull/')}}
+
+jobs:
+  build:
+    name: ${{ format('{0} ({1})', matrix.config.name, matrix.parallel) }}
+    runs-on: ${{ matrix.config.os }}
+    env:
+      CC: ${{ matrix.config.cc }}
+      CXX: ${{ matrix.config.cxx }}
+      FC: ${{ matrix.config.fc }}
+      OMP_NUM_THREADS: 2
+      OMPI_MCA_pmix_tool_remote_connections: 0 # Fix occasional OpenMPI error
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # GPU vendor compilers, CPU builds only as the runners have no GPU
+          - parallel: mpich
+            config: {
+              name: "Ubuntu 24.04 NVHPC 26.9",
+              os: ubuntu-24.04,
+              cc: "nvc", cxx: "nvc++", fc: "nvfortran",
+              python: "python3",
+              mpi_build_flags: "--nthread=4 --build_umfpack=1 --build_superlu_dist=1 --oft_use_lto=0",
+              nvhpc_ver: "26.9"
+            }
+          - parallel: mpich
+            config: {
+              name: "Ubuntu 24.04 ROCm 10.2",
+              os: ubuntu-24.04,
+              cc: "clang", cxx: "clang++", fc: "flang",
+              python: "python3",
+              mpi_build_flags: "--nthread=4 --oblas_dynamic_arch --hdf5_cmake_build --build_umfpack=1 --build_superlu_dist=1 --oft_use_lto=0",
+              rocm_ver: "10.2"
+            }
+
+    steps:
+    - name: Checkout repo
+      uses: actions/checkout@v7
+
+    - name: Get OS version (Linux)
+      if: startsWith(matrix.config.os, 'ubuntu')
+      run: lsb_release -d
+
+    - name: Get OS version (macOS)
+      if: startsWith(matrix.config.os, 'macos')
+      run: |
+        sw_vers -productVersion
+        pkgutil --pkg-info=com.apple.pkg.CLTools_Executables
+        sudo xcode-select -s ${{ matrix.config.xcode_path }}
+        xcode-select -p
+
+    - name: Install prerequisites (Linux)
+      if: startsWith(matrix.config.os, 'ubuntu')
+      run: |
+        ${{ matrix.config.python }} -m venv ${{ github.workspace }}/oft_venv
+        echo "source ${{ github.workspace }}/oft_venv/bin/activate" > ${{ github.workspace }}/setup_env.sh
+        source ${{ github.workspace }}/setup_env.sh
+        python -m pip install pytest numpy scipy h5py netcdf4 matplotlib jupyter nbconvert pyvista
+
+    - name: Install prerequisites (macOS)
+      if: startsWith(matrix.config.os, 'macos')
+      run: |
+        ${{ matrix.config.python }} -m venv ${{ github.workspace }}/oft_venv
+        echo "source ${{ github.workspace }}/oft_venv/bin/activate" > ${{ github.workspace }}/setup_env.sh
+        source ${{ github.workspace }}/setup_env.sh
+        python -m pip install pytest numpy scipy h5py netcdf4 matplotlib jupyter nbconvert
+
+    - name: Install Intel oneAPI
+      if: ${{ matrix.config.cc == 'icx' }}
+      run: |
+        sudo apt-get install -y gpg-agent wget
+        wget -O- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg > /dev/null
+        echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" | sudo tee /etc/apt/sources.list.d/oneAPI.list
+        sudo apt-get update -o Dir::Etc::sourcelist="sources.list.d/oneAPI.list" -o APT::Get::List-Cleanup="0"
+        sudo apt-get install -y intel-oneapi-compiler-dpcpp-cpp${{ matrix.config.oneapi_ver }} intel-oneapi-compiler-fortran${{ matrix.config.oneapi_ver }} intel-oneapi-mkl-devel${{ matrix.config.oneapi_ver }}
+        echo "source /opt/intel/oneapi/compiler/latest/env/vars.sh" >> ${{ github.workspace }}/setup_env.sh
+        echo "source /opt/intel/oneapi/mkl/latest/env/vars.sh" >> ${{ github.workspace }}/setup_env.sh
+        echo "ulimit -s unlimited" >> ${{ github.workspace }}/setup_env.sh
+
+    - name: Install NVIDIA HPC SDK
+      if: ${{ matrix.config.nvhpc_ver }}
+      timeout-minutes: 30
+      env:
+        NVHPC_VER: ${{ matrix.config.nvhpc_ver }}
+      run: |
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet # The SDK needs about 20 GB during installation
+        wget -qO- https://developer.download.nvidia.com/hpc-sdk/ubuntu/DEB-GPG-KEY-NVIDIA-HPC-SDK | sudo gpg --dearmor -o /usr/share/keyrings/nvidia-hpcsdk-archive-keyring.gpg
+        echo "deb [signed-by=/usr/share/keyrings/nvidia-hpcsdk-archive-keyring.gpg] https://developer.download.nvidia.com/hpc-sdk/ubuntu/amd64 /" | sudo tee /etc/apt/sources.list.d/nvhpc.list
+        sudo apt-get update -o Dir::Etc::sourcelist="sources.list.d/nvhpc.list" -o APT::Get::List-Cleanup="0"
+        sudo apt-get install -y --no-install-recommends nvhpc-${NVHPC_VER/./-}
+        sudo apt-get clean
+        df -h /
+        echo "export PATH=/opt/nvidia/hpc_sdk/Linux_x86_64/${NVHPC_VER}/compilers/bin:\$PATH" >> ${{ github.workspace }}/setup_env.sh
+
+    # Uses the names clang/flang, as the build tools of some libraries do not recognize amdclang/amdflang
+    - name: Install ROCm compilers
+      if: ${{ matrix.config.rocm_ver }}
+      timeout-minutes: 15
+      env:
+        ROCM_VER: ${{ matrix.config.rocm_ver }}
+      run: |
+        wget -qO- https://stable.repo.amd.com/rocm/gpg/packages.gpg | sudo gpg --dearmor -o /usr/share/keyrings/amdrocm.gpg
+        echo "deb [arch=amd64 signed-by=/usr/share/keyrings/amdrocm.gpg] https://stable.repo.amd.com/rocm/core/packages/ubuntu2404/ stable main" | sudo tee /etc/apt/sources.list.d/amdrocm.list
+        sudo apt-get update -o Dir::Etc::sourcelist="sources.list.d/amdrocm.list" -o APT::Get::List-Cleanup="0"
+        sudo apt-get install -y --no-install-recommends amdrocm-llvm${ROCM_VER}
+        echo "export PATH=/opt/rocm/core-${ROCM_VER}/lib/llvm/bin:\$PATH" >> ${{ github.workspace }}/setup_env.sh
+
+    # NVHPC prints an empty line first, and its default target CPU, which the cached libraries depend on
+    - name: Check compilers
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        $CC --version | grep -m1 . > compiler_id.txt
+        $CXX --version | grep -m1 . >> compiler_id.txt
+        $FC --version | grep -m1 . >> compiler_id.txt
+        cat compiler_id.txt
+
+    - name: Setup PyVista
+      if: ${{ !startsWith(matrix.config.os, 'macos') }}
+      timeout-minutes: 5
+      uses: pyvista/setup-headless-display-action@v5
+
+    - name: Cache external libraries
+      id: cache-ext-libs
+      uses: actions/cache@v6
+      with:
+        path: builds
+        key: ${{ matrix.config.os }}-${{ matrix.config.cc }}-${{ matrix.parallel }}-${{ hashFiles('src/utilities/build_libs.py', '.github/workflows/ci_build.yaml', 'compiler_id.txt') }}
+
+    - name: Create build dir
+      if: ${{ steps.cache-ext-libs.outputs.cache-hit != 'true' }}
+      run: mkdir builds
+
+    - name: Build external (OpenMP)
+      if: ${{ matrix.parallel == 'openmp' }}
+      shell: bash
+      timeout-minutes: 45
+      working-directory: builds
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        python ../src/utilities/build_libs.py ${{ matrix.config.build_flags }} --no_dl_progress --build_arpack=1 --oft_build_tests=1
+
+    - name: Build external (MPICH+OpenMP)
+      if: startsWith(matrix.parallel, 'mpich')
+      shell: bash
+      timeout-minutes: 90
+      working-directory: builds
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        python ../src/utilities/build_libs.py ${{ matrix.config.mpi_build_flags }} --no_dl_progress --build_arpack=1 --oft_build_tests=1 --build_mpich=1
+
+    - name: Build external (OpenMPI+OpenMP)
+      if: startsWith(matrix.parallel, 'openmpi')
+      shell: bash
+      timeout-minutes: 60
+      working-directory: builds
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        python ../src/utilities/build_libs.py ${{ matrix.config.mpi_build_flags }} --no_dl_progress --build_arpack=1 --oft_build_tests=1 --build_openmpi=1
+
+    - name: Upload library failure log
+      uses: actions/upload-artifact@v7
+      if: failure()
+      with:
+        name: Library_failure_log-${{ matrix.config.os }}_${{ matrix.config.cc }}_${{ matrix.parallel }}
+        path: builds/build/build_error.log
+
+    - name: Configure OFT
+      shell: bash
+      working-directory: builds
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        bash config_cmake.sh
+
+    - name: Build+Install OFT
+      shell: bash
+      working-directory: builds/build_release
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        make install
+
+    - name: Test OFT
+      shell: bash
+      timeout-minutes: 90
+      working-directory: builds/build_release
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        make test
+        mv tests/OFT.junit.xml OFT.junit.xml
+
+    - name: Test OFT examples
+      if: ${{ matrix.config.os != 'macos-15-intel' }}
+      shell: bash
+      timeout-minutes: 30
+      working-directory: builds/build_release
+      run: |
+        source ${{ github.workspace }}/setup_env.sh
+        make test_examples
+
+    - name: Fixup cache
+      shell: bash
+      working-directory: builds
+      run: |
+        rm -rf build
+        rm -rf petsc*
