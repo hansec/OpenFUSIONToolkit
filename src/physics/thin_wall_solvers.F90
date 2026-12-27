@@ -442,12 +442,18 @@ LOGICAL :: pm_save
 !---Build forward matrix (overwritten with inverse)
 CALL Minv%borrow_vals(vals,OFT_ACCESS_WRITE)
 CALL self%Rmat%borrow_vals(rvals,OFT_ACCESS_READ)
-vals=self%Lmat
+!$omp parallel private(j)
+!$omp do
+DO i=1,self%nelems
+  vals(:,i)=self%Lmat(:,i)
+END DO
+!$omp do
 DO i=1,self%Rmat%nr
   DO j=self%Rmat%kr(i),self%Rmat%kr(i+1)-1
     vals(i,self%Rmat%lc(j))=vals(i,self%Rmat%lc(j)) + dt_op*rvals(j)
   END DO
 END DO
+!$omp end parallel
 CALL self%Rmat%release_vals(rvals,OFT_ACCESS_READ)
 CALL Minv%release_vals(vals,OFT_ACCESS_WRITE)
 WRITE(*,'(2A)')oft_indent,'Starting factorization'
