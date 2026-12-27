@@ -3,7 +3,8 @@
 IMPLICIT NONE
 PRIVATE
 INTEGER(i4), PARAMETER :: nvec_ops = 36 ! Number of vector operations
-INTEGER(i4), PARAMETER :: nmat_ops = 14 ! Number of CRS matrix operations
+INTEGER(i4), PARAMETER :: nmat_ops = 14 ! Number of CRS matrix operations without offload
+INTEGER(i4), PARAMETER :: nmat_dev = 3 ! Number of CRS matrix operations with offload
 INTEGER(i4), PARAMETER :: ndense_ops = 13 ! Number of dense matrix operations
 PUBLIC put, compare, test_vectors, test_vector_transfers, test_matrices, test_dense
 CONTAINS
@@ -24,6 +25,18 @@ LOGICAL :: eq
 eq=(SIZE(x)==SIZE(y))
 IF(eq)eq=ALL(TRANSFER(x,[0_i8])==TRANSFER(y,[0_i8]))
 END FUNCTION same
+! Do two arrays agree to rounding, relative to the largest value? Products on the device are summed in another order
+FUNCTION near(x,y) RESULT(eq)
+VT, INTENT(in) :: x(:),y(:)
+LOGICAL :: eq
+INTEGER(i4) :: i
+eq=(SIZE(x)==SIZE(y))
+IF(.NOT.eq)RETURN
+DO i=1,SIZE(x)
+  eq=eq.AND.is_number(ABS(x(i)))
+END DO
+IF(eq.AND.(SIZE(x)>0))eq=(MAXVAL(ABS(x-y))<=1.d-13*MAXVAL(ABS(y)))
+END FUNCTION near
 ! Fill with reproducible values that agree between processes
 SUBROUTINE fill(r,seed)
 CLASS(VCLS), INTENT(inout) :: r
@@ -66,11 +79,15 @@ REAL(r8), INTENT(in) :: x
 VT :: v
 v=x
 END FUNCTION val1
-! Compare the device values, then the host values, of `x` with those of `r`
-SUBROUTINE compare(x,r,msg)
+! Compare the device values, then the host values, of `x` with those of `r` (exactly, unless `rounding`)
+SUBROUTINE compare(x,r,msg,rounding)
 CLASS(VCLS), POINTER, INTENT(inout) :: x,r
 CHARACTER(LEN=*), INTENT(in) :: msg
+LOGICAL, OPTIONAL, INTENT(in) :: rounding
+LOGICAL :: exact
 VT, POINTER, CONTIGUOUS :: vd(:),vals(:),rvals(:)
+exact=.TRUE.
+IF(PRESENT(rounding))exact=.NOT.rounding
 ALLOCATE(vals(x%n))
 CALL r%borrow_local(rvals,OFT_ACCESS_READ)
 IF(oft_env%use_gpu)THEN
@@ -80,11 +97,11 @@ IF(oft_env%use_gpu)THEN
     CALL k_copy(x%n,vd,vals)
     CALL x%release_device(vd,OFT_ACCESS_READ)
   END SELECT
-  CALL check(same(vals,rvals),msg//' (device values)')
+  CALL check(MERGE(same(vals,rvals),near(vals,rvals),exact),msg//' (device values)')
 END IF
 DEALLOCATE(vals)
 CALL x%borrow_local(vals,OFT_ACCESS_READ)
-CALL check(same(vals,rvals),msg//' (host values)')
+CALL check(MERGE(same(vals,rvals),near(vals,rvals),exact),msg//' (host values)')
 CALL x%release_local(vals,OFT_ACCESS_READ,.FALSE.)
 CALL r%release_local(rvals,OFT_ACCESS_READ,.FALSE.)
 END SUBROUTINE compare
@@ -480,6 +497,21 @@ CASE(13)
 CASE(14)
   name='apply after assembly'
   CALL a%apply(x,y)
+CASE(15)
+  name='offloaded apply'
+  CALL a%apply(x,y)
+CASE(16)
+  name='offloaded apply with OpenMP kernel'
+  native_dev_use_lib=.FALSE.
+  CALL a%apply(x,y)
+  native_dev_use_lib=.TRUE.
+CASE(17)
+  name='offloaded apply before and after a change of values'
+  CALL a%apply(x,y)
+  CALL a%borrow_vals(vals,OFT_ACCESS_READWRITE)
+  vals=-3.d0*vals
+  CALL a%release_vals(vals,OFT_ACCESS_READWRITE)
+  CALL a%apply(x,y)
 END SELECT
 END SELECT
 END SUBROUTINE mat_op
@@ -487,40 +519,58 @@ END SUBROUTINE mat_op
 SUBROUTINE test_matrices(template,source)
 CLASS(oft_vector), INTENT(in) :: template
 CLASS(oft_native_matrix), INTENT(inout) :: source
-INTEGER(i4) :: iop,im,iv,smax
+INTEGER(i4) :: iop,im,iv,smax,nops,nup
+INTEGER(i4), POINTER, CONTIGUOUS :: kr(:),lc(:)
+INTEGER(i8) :: nbytes
 CHARACTER(LEN=80) :: name
 CHARACTER(LEN=20) :: states
 CLASS(MCLS), POINTER :: a,r
 CLASS(VCLS), POINTER :: x,y,xr,yr
 smax=MERGE(3,0,oft_env%use_gpu)
-CALL template%new(x); CALL template%new(xr)
-DO iop=1,nmat_ops
+nops=nmat_ops
+IF(oft_env%use_gpu)THEN
+  nops=nmat_ops+nmat_dev
+  CALL native_pattern_borrow_device(source%pattern,kr,lc) ! Stays on the device
+END IF
+nbytes=oft_dev_stats%bytes_alloc
+DO iop=1,nops
   DO im=0,smax
     DO iv=0,smax
       CALL native_matrix_share(source,a); CALL native_matrix_share(source,r)
+      CALL template%new(x); CALL template%new(xr)
       CALL template%new(y); CALL template%new(yr)
       CALL put(x,xr,1,iv); CALL put(y,yr,2,iv)
       CALL put_mat(a,r,im)
       IF(oft_env%use_gpu)CALL oft_dev_reset_stats
+      SELECT TYPE(a)
+      CLASS IS(MNAT)
+        a%offload=(iop>nmat_ops)
+        IF(oft_env%nprocs==1)a%force_local=.TRUE. ! Stitching has no effect, but moves the result to the host
+      END SELECT
       CALL mat_op(iop,a,x,y,name)
       !---Assembly from several threads moves the values once
       IF((iop==5).AND.(im>0))CALL check_transfers(0,MERGE(1,0,im==1),PREFIX//TRIM(name)//' (transfers)')
       !---Old values of the result are not needed
-      IF((iop<=2).AND.(im/=1).AND.source%force_local)CALL check_transfers(0,MERGE(1,0,iv==1), &
+      IF((iop<=2).AND.(im/=1).AND.(oft_env%nprocs==1))CALL check_transfers(0,MERGE(1,0,iv==1), &
         PREFIX//TRIM(name)//' (transfers)')
+      !---Stale device values are updated once, vectors without a device copy are not tracked
+      IF((iop==15.OR.iop==16).AND.(oft_env%nprocs==1))THEN
+        nup=MERGE(1,0,im==0.OR.im==3)+MERGE(1,0,iv==3)
+        CALL check_transfers(nup,0,PREFIX//TRIM(name)//' (transfers)')
+        CALL mat_op(iop,a,x,y,name)
+        CALL check_transfers(0,0,PREFIX//TRIM(name)//' (repeated transfers)')
+      END IF
       CALL mat_op(iop,r,xr,yr,name)
       WRITE(states,'(A,2I2)')', states',im,iv
       CALL compare_mat(a,r,PREFIX//TRIM(name)//TRIM(states)//' (matrix)')
-      CALL compare(y,yr,PREFIX//TRIM(name)//TRIM(states)//' (vector)')
+      CALL compare(y,yr,PREFIX//TRIM(name)//TRIM(states)//' (vector)',rounding=(iop>nmat_ops))
       CALL a%delete; CALL r%delete
-      CALL y%delete; CALL yr%delete
-      DEALLOCATE(a,r,y,yr)
+      CALL x%delete; CALL xr%delete; CALL y%delete; CALL yr%delete
+      DEALLOCATE(a,r,x,xr,y,yr)
     END DO
   END DO
 END DO
-CALL x%delete; CALL xr%delete
-DEALLOCATE(x,xr)
-CALL check(oft_dev_stats%bytes_alloc==0,PREFIX//'device memory of deleted matrices')
+CALL check(oft_dev_stats%bytes_alloc==nbytes,PREFIX//'device memory of deleted matrices')
 END SUBROUTINE test_matrices
 ! Values of a dense matrix, see `put_mat`
 SUBROUTINE put_dense(a,r,state)

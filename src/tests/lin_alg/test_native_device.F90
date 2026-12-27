@@ -257,12 +257,15 @@ CLASS IS(oft_native_matrix)
       CALL test_transfers_c(u)
     END IF
   CASE(2) ! Matrices
+    IF(oft_env%use_gpu)THEN
+      CALL test_pattern(lop)
+      CALL test_min_size(lop)
+    END IF
     CALL test_matrices_r(u,lop)
     CALL test_matrices_c(u,lop)
     CALL test_mixed_matrices(lop)
     CALL test_full(lop)
     IF(oft_env%nprocs==1)CALL test_save(lop)
-    IF(oft_env%use_gpu)CALL test_pattern(lop)
   CASE(3) ! Dense matrices
     CALL test_dense_r
     CALL test_dense_c
@@ -340,7 +343,7 @@ END SUBROUTINE test_mixed_vectors
 ! Products of real matrices with complex vectors, and complex matrices with real vectors
 SUBROUTINE test_mixed_matrices(source)
 CLASS(oft_native_matrix), INTENT(inout) :: source
-INTEGER(i4) :: iop,iv,k,smax
+INTEGER(i4) :: iop,iv,k,smax,idev
 CHARACTER(LEN=40) :: msg
 CLASS(oft_matrix), POINTER :: a
 CLASS(oft_cmatrix), POINTER :: b
@@ -349,6 +352,8 @@ CLASS(oft_cvector), POINTER :: cx,cxr,y,yr
 REAL(r8), POINTER, CONTIGUOUS :: va(:),vs(:)
 COMPLEX(c8), POINTER, CONTIGUOUS :: vb(:)
 smax=MERGE(3,0,oft_env%use_gpu)
+DO idev=0,MERGE(2,0,oft_env%use_gpu) ! Products on the host, and on the device with library and OpenMP kernel
+native_dev_use_lib=(idev<2)
 DO iop=1,4
   DO iv=0,smax
     CALL u%new(x); CALL u%new(xr); CALL u%new(cx); CALL u%new(cxr); CALL u%new(y); CALL u%new(yr)
@@ -363,6 +368,7 @@ DO iop=1,4
       CLASS IS(oft_native_matrix)
         CALL a%borrow_vals(va,OFT_ACCESS_WRITE)
         va=vs
+        a%offload=(idev>0).AND.(k==1)
         CALL a%release_vals(va,OFT_ACCESS_WRITE)
         IF((k==1).AND.oft_env%use_gpu)THEN
           CALL a%borrow_device(va,OFT_ACCESS_READWRITE)
@@ -373,6 +379,7 @@ DO iop=1,4
       CLASS IS(oft_native_cmatrix)
         CALL b%borrow_vals(vb,OFT_ACCESS_WRITE)
         vb=CMPLX(vs,1.d0,c8)
+        b%offload=(idev>0).AND.(k==1)
         CALL b%release_vals(vb,OFT_ACCESS_WRITE)
         IF((k==1).AND.oft_env%use_gpu)THEN
           CALL b%borrow_device(vb,OFT_ACCESS_READWRITE)
@@ -399,13 +406,15 @@ DO iop=1,4
       END SELECT
     END DO
     CALL source%release_vals(vs,OFT_ACCESS_READ)
-    WRITE(msg,'(A,2I2)')'mixed matrix product',iop,iv
-    CALL compare_c(y,yr,TRIM(msg))
+    WRITE(msg,'(A,3I2)')'mixed matrix product',idev,iop,iv
+    CALL compare_c(y,yr,TRIM(msg),rounding=(idev>0))
     CALL a%delete; CALL b%delete
     CALL x%delete; CALL xr%delete; CALL cx%delete; CALL cxr%delete; CALL y%delete; CALL yr%delete
     DEALLOCATE(a,b,x,xr,cx,cxr,y,yr)
   END DO
 END DO
+END DO
+native_dev_use_lib=.TRUE.
 END SUBROUTINE test_mixed_matrices
 ! Products of dense matrices with vectors of the other type
 SUBROUTINE test_mixed_dense
@@ -529,10 +538,12 @@ END SUBROUTINE test_local_vectors
 SUBROUTINE test_full(source)
 CLASS(oft_native_matrix), INTENT(inout) :: source
 INTEGER(i4) :: i,k,smax
+INTEGER(i8) :: nbytes
 CLASS(oft_matrix), POINTER :: a,r
 TYPE(oft_native_submatrix), TARGET :: sub,subr
 REAL(r8), POINTER, CONTIGUOUS :: va(:),vr(:),vd(:),vs(:)
 smax=MERGE(3,1,oft_env%use_gpu)
+nbytes=oft_dev_stats%bytes_alloc
 CALL native_matrix_share(source,a)
 CALL native_matrix_share(source,r)
 CALL source%borrow_vals(vs,OFT_ACCESS_READ)
@@ -616,7 +627,7 @@ CALL source%release_vals(vs,OFT_ACCESS_READ)
 CALL sub%delete; CALL subr%delete
 CALL a%delete; CALL r%delete
 DEALLOCATE(a,r)
-CALL check(oft_dev_stats%bytes_alloc==0,'device memory after submatrix and full values')
+CALL check(oft_dev_stats%bytes_alloc==nbytes,'device memory after submatrix and full values')
 END SUBROUTINE test_full
 ! Matrix saved to a file
 SUBROUTINE test_save(source)
@@ -686,6 +697,27 @@ CALL a%delete
 DEALLOCATE(a)
 CALL check(oft_dev_stats%bytes_alloc==4*INT(source%nr+1+source%nnz,i8),'memory of a shared pattern')
 END SUBROUTINE test_pattern
+! Products with fewer rows than the limit stay on the host
+SUBROUTINE test_min_size(source)
+CLASS(oft_native_matrix), INTENT(inout) :: source
+INTEGER(i4) :: i,limit
+INTEGER(i8) :: nbytes
+CLASS(oft_vector), POINTER :: x,y
+CALL u%new(x); CALL u%new(y)
+CALL x%set(1.d0)
+limit=oft_env%gpu_min_size
+nbytes=oft_dev_stats%bytes_alloc
+source%offload=.TRUE.
+DO i=1,0,-1
+  oft_env%gpu_min_size=source%nr+i
+  CALL source%apply(x,y)
+  CALL check((oft_dev_stats%bytes_alloc==nbytes).EQV.(i==1),'offload by number of rows')
+END DO
+source%offload=.FALSE.
+oft_env%gpu_min_size=limit
+CALL x%delete; CALL y%delete
+DEALLOCATE(x,y)
+END SUBROUTINE test_min_size
 ! Misuse that must stop the run
 SUBROUTINE test_misuse(source,test_id)
 CLASS(oft_native_matrix), INTENT(inout) :: source

@@ -45,7 +45,7 @@ USE, INTRINSIC :: iso_c_binding, ONLY: c_int, c_int8_t
 USE oft_local
 USE oft_base
 USE oft_device, ONLY: oft_dev_array, oft_dev_create, oft_dev_delete, oft_dev_get, oft_dev_to_device, &
-  oft_dev_to_host, oft_dev_device_changed, oft_dev_host_changed
+  oft_dev_to_host, oft_dev_device_changed, oft_dev_host_changed, oft_dev_use
 USE oft_sort, ONLY: search_array, sort_array
 USE oft_stitching, ONLY: oft_seam, oft_global_stitch, oft_stitch_check, seam_free_plan, &
   seam_build_own
@@ -54,6 +54,8 @@ USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, oft_cvector, oft_cvector_ptr,
   oft_matrix, oft_cmatrix, oft_map, oft_matrix_map, oft_graph, OFT_ACCESS_READ, OFT_ACCESS_WRITE, &
   OFT_ACCESS_READWRITE, OFT_ACCESS_ACCUMULATE
 USE oft_native_kernels
+USE oft_native_kernels_dev
+USE oft_gpu_lib, ONLY: gpu_csr_plan, gpu_csr_matvec, gpu_csr_free, gpu_lib_error
 USE oft_scatter, ONLY: oft_scatter_plan, scatter_plan_setup_local, scatter_plan_delete, scatter_local, &
   OFT_SCATTER_INSERT, OFT_SCATTER_ADD
 IMPLICIT NONE
@@ -273,6 +275,7 @@ END TYPE native_extraction
 !> Native CRS matrix class
 !---------------------------------------------------------------------------------
 type, public, extends(oft_matrix) :: oft_native_matrix
+  LOGICAL :: offload = .FALSE. !< Run `apply` on the GPU, if enabled and `nr` is large enough (see @ref oft_device::oft_dev_use "oft_dev_use")?
   logical :: full_current = .FALSE. !< Is full matrix current?
   INTEGER(i4) :: nnz = 0 !< Number of non-zero entries (alias of `pattern%nnz`)
   INTEGER(i4) :: nred = 0 !< Number of redundant rows (alias of `pattern%nred`)
@@ -287,6 +290,7 @@ type, public, extends(oft_matrix) :: oft_native_matrix
   TYPE(oft_seam), POINTER :: linkage => NULL() !< Seam for full local matrix (alias of `pattern%linkage`)
   TYPE(oft_dev_array), PRIVATE :: dev_M !< Device copy of `M`
   TYPE(oft_dev_array), PRIVATE :: dev_Mfull !< Device copy of `Mfull`
+  TYPE(gpu_csr_plan), PRIVATE :: dev_plan !< GPU library data for `M`
 contains
   procedure :: apply_real => mat_apply_vec
   procedure :: apply_complex => mat_apply_cvec
@@ -329,6 +333,7 @@ end type oft_native_matrix
 !> Native CRS complex matrix class
 !---------------------------------------------------------------------------------
 type, public, extends(oft_cmatrix) :: oft_native_cmatrix
+  LOGICAL :: offload = .FALSE. !< Run `apply` on the GPU, if enabled and `nr` is large enough (see @ref oft_device::oft_dev_use "oft_dev_use")?
   logical :: full_current = .FALSE. !< Is full matrix current?
   INTEGER(i4) :: nnz = 0 !< Number of non-zero entries (alias of `pattern%nnz`)
   INTEGER(i4) :: nred = 0 !< Number of redundant rows (alias of `pattern%nred`)
@@ -343,6 +348,7 @@ type, public, extends(oft_cmatrix) :: oft_native_cmatrix
   TYPE(oft_matrix_map), POINTER, DIMENSION(:,:) :: map => NULL() !< Block maps (alias of `pattern%map`)
   TYPE(oft_seam), POINTER :: linkage => NULL() !< Seam for full local matrix (alias of `pattern%linkage`)
   TYPE(oft_dev_array), PRIVATE :: dev_M !< Device copy of `M`
+  TYPE(gpu_csr_plan), PRIVATE :: dev_plan !< GPU library data for `M`
 contains
   procedure :: apply_real => cmat_apply_vec
   procedure :: apply_complex => cmat_apply_cvec
@@ -503,6 +509,17 @@ INTERFACE native_put_vals
   MODULE PROCEDURE native_put_rvals
   MODULE PROCEDURE native_put_cvals
 END INTERFACE native_put_vals
+!---------------------------------------------------------------------------------
+!> Compute product of a CSR matrix with a vector on the device
+!---------------------------------------------------------------------------------
+INTERFACE mat_apply_dev
+  MODULE PROCEDURE mat_apply_dev_rvec
+  MODULE PROCEDURE mat_apply_dev_cvec
+  MODULE PROCEDURE cmat_apply_dev_rvec
+  MODULE PROCEDURE cmat_apply_dev_cvec
+END INTERFACE mat_apply_dev
+!> Use the GPU vendor's library for sparse products (otherwise @ref oft_native_kernels_dev, eg. to check results)?
+LOGICAL, PUBLIC :: native_dev_use_lib = .TRUE.
 !> Number of native CRS patterns currently allocated (for diagnostics and testing)
 INTEGER(i4), PUBLIC, PROTECTED :: native_pattern_live = 0
 !> Number of native CRS patterns created so far (source of @ref oft_native_pattern::id)
@@ -587,18 +604,26 @@ END FUNCTION native_seam_owned
 !!
 !! Native vectors are accessed in place, other vectors are copied with `get_local`.
 !---------------------------------------------------------------------------------
-FUNCTION native_get_rvals(a,vals,overwrite) RESULT(copied)
+FUNCTION native_get_rvals(a,vals,overwrite,device) RESULT(copied)
 CLASS(oft_vector), TARGET, INTENT(inout) :: a !< Vector
 REAL(r8), POINTER, CONTIGUOUS, INTENT(out) :: vals(:) !< Local values
 LOGICAL, OPTIONAL, INTENT(in) :: overwrite !< All values will be set, so current values are not needed (optional)
+LOGICAL, OPTIONAL, INTENT(in) :: device !< Get values for device kernels? Arrays without a device copy have to be mapped (optional)
 LOGICAL :: copied !< Values were copied (deallocate when done)?
-LOGICAL :: sync
+LOGICAL :: sync,use_dev
 SELECT TYPE(a)
 CLASS IS(oft_native_vector)
   sync=.TRUE.
   IF(PRESENT(overwrite))sync=(.NOT.overwrite)
-  IF(sync)CALL oft_dev_to_host(a%dev_v)
-  vals=>a%v
+  use_dev=.FALSE.
+  IF(PRESENT(device))use_dev=device.AND.a%dev_v%enabled
+  IF(use_dev)THEN
+    IF(sync)CALL oft_dev_to_device(a%dev_v)
+    CALL oft_dev_get(a%dev_v,vals)
+  ELSE
+    IF(sync)CALL oft_dev_to_host(a%dev_v)
+    vals=>a%v
+  END IF
   copied=.FALSE.
 CLASS DEFAULT
   NULLIFY(vals)
@@ -611,18 +636,26 @@ END FUNCTION native_get_rvals
 !!
 !! Native vectors are accessed in place, other vectors are copied with `get_local`.
 !---------------------------------------------------------------------------------
-FUNCTION native_get_cvals(a,vals,overwrite) RESULT(copied)
+FUNCTION native_get_cvals(a,vals,overwrite,device) RESULT(copied)
 CLASS(oft_cvector), TARGET, INTENT(inout) :: a !< Vector
 COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(out) :: vals(:) !< Local values
 LOGICAL, OPTIONAL, INTENT(in) :: overwrite !< All values will be set, so current values are not needed (optional)
+LOGICAL, OPTIONAL, INTENT(in) :: device !< Get values for device kernels? Arrays without a device copy have to be mapped (optional)
 LOGICAL :: copied !< Values were copied (deallocate when done)?
-LOGICAL :: sync
+LOGICAL :: sync,use_dev
 SELECT TYPE(a)
 CLASS IS(oft_native_cvector)
   sync=.TRUE.
   IF(PRESENT(overwrite))sync=(.NOT.overwrite)
-  IF(sync)CALL oft_dev_to_host(a%dev_v)
-  vals=>a%v
+  use_dev=.FALSE.
+  IF(PRESENT(device))use_dev=device.AND.a%dev_v%enabled
+  IF(use_dev)THEN
+    IF(sync)CALL oft_dev_to_device(a%dev_v)
+    CALL oft_dev_get(a%dev_v,vals)
+  ELSE
+    IF(sync)CALL oft_dev_to_host(a%dev_v)
+    vals=>a%v
+  END IF
   copied=.FALSE.
 CLASS DEFAULT
   NULLIFY(vals)
@@ -634,19 +667,27 @@ END FUNCTION native_get_cvals
 !> Finish writing values obtained with @ref native_get_rvals
 !!
 !! Copied values are restored (without synchronization) and deallocated. For native vectors
-!! the device copy becomes stale.
+!! the other copy (device, or host with `device=.TRUE.`) becomes stale.
 !---------------------------------------------------------------------------------
-SUBROUTINE native_put_rvals(a,vals,copied)
+SUBROUTINE native_put_rvals(a,vals,copied,device)
 CLASS(oft_vector), INTENT(inout) :: a !< Vector
 REAL(r8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:) !< Local values
 LOGICAL, INTENT(in) :: copied !< Values were copied?
+LOGICAL, OPTIONAL, INTENT(in) :: device !< Values were obtained for, and written by, device kernels? (optional)
+LOGICAL :: use_dev
+use_dev=.FALSE.
+IF(PRESENT(device))use_dev=device
 IF(copied)THEN
   CALL a%restore_local(vals,wait=.TRUE.)
   DEALLOCATE(vals)
 ELSE
   SELECT TYPE(a)
   CLASS IS(oft_native_vector)
-    CALL oft_dev_host_changed(a%dev_v)
+    IF(use_dev)THEN
+      CALL oft_dev_device_changed(a%dev_v)
+    ELSE
+      CALL oft_dev_host_changed(a%dev_v)
+    END IF
   END SELECT
 END IF
 END SUBROUTINE native_put_rvals
@@ -654,19 +695,27 @@ END SUBROUTINE native_put_rvals
 !> Finish writing values obtained with @ref native_get_cvals
 !!
 !! Copied values are restored (without synchronization) and deallocated. For native vectors
-!! the device copy becomes stale.
+!! the other copy (device, or host with `device=.TRUE.`) becomes stale.
 !---------------------------------------------------------------------------------
-SUBROUTINE native_put_cvals(a,vals,copied)
+SUBROUTINE native_put_cvals(a,vals,copied,device)
 CLASS(oft_cvector), INTENT(inout) :: a !< Vector
 COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:) !< Local values
 LOGICAL, INTENT(in) :: copied !< Values were copied?
+LOGICAL, OPTIONAL, INTENT(in) :: device !< Values were obtained for, and written by, device kernels? (optional)
+LOGICAL :: use_dev
+use_dev=.FALSE.
+IF(PRESENT(device))use_dev=device
 IF(copied)THEN
   CALL a%restore_local(vals,wait=.TRUE.)
   DEALLOCATE(vals)
 ELSE
   SELECT TYPE(a)
   CLASS IS(oft_native_cvector)
-    CALL oft_dev_host_changed(a%dev_v)
+    IF(use_dev)THEN
+      CALL oft_dev_device_changed(a%dev_v)
+    ELSE
+      CALL oft_dev_host_changed(a%dev_v)
+    END IF
   END SELECT
 END IF
 END SUBROUTINE native_put_cvals
@@ -3038,6 +3087,46 @@ TYPE(native_diag_index), INTENT(inout) :: dind !< Diagonal index
 IF(ASSOCIATED(dind%loc))DEALLOCATE(dind%loc)
 END SUBROUTINE native_diag_delete
 !---------------------------------------------------------------------------------
+!> Compute product of a real CSR matrix with a real vector on the device
+!---------------------------------------------------------------------------------
+SUBROUTINE mat_apply_dev_rvec(self,x,y)
+CLASS(oft_native_matrix), TARGET, INTENT(inout) :: self !< Matrix object
+REAL(r8), CONTIGUOUS, INTENT(in) :: x(:) !< Source values, for device kernels
+REAL(r8), CONTIGUOUS, INTENT(inout) :: y(:) !< Result, for device kernels
+INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: kr,lc
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+INTEGER(i4) :: ierr
+CALL native_pattern_borrow_device(self%pattern,kr,lc)
+CALL self%borrow_device(vals,OFT_ACCESS_READ)
+IF(native_dev_use_lib)THEN
+  CALL gpu_csr_matvec(self%dev_plan,self%nr,self%nc,self%nnz,kr,lc,vals,x,y,ierr)
+  IF(ierr/=0)CALL oft_abort(TRIM(gpu_lib_error(ierr)),'mat_apply_dev_rvec',__FILE__)
+ELSE
+  CALL nkd_csr_matvec(self%nr,self%nc,self%nnz,kr,lc,vals,x,y)
+END IF
+CALL self%release_device(vals,OFT_ACCESS_READ)
+END SUBROUTINE mat_apply_dev_rvec
+!---------------------------------------------------------------------------------
+!> Compute product of a real CSR matrix with a complex vector on the device
+!---------------------------------------------------------------------------------
+SUBROUTINE mat_apply_dev_cvec(self,x,y)
+CLASS(oft_native_matrix), TARGET, INTENT(inout) :: self !< Matrix object
+COMPLEX(c8), CONTIGUOUS, INTENT(in) :: x(:) !< Source values, for device kernels
+COMPLEX(c8), CONTIGUOUS, INTENT(inout) :: y(:) !< Result, for device kernels
+INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: kr,lc
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+INTEGER(i4) :: ierr
+CALL native_pattern_borrow_device(self%pattern,kr,lc)
+CALL self%borrow_device(vals,OFT_ACCESS_READ)
+IF(native_dev_use_lib)THEN
+  CALL gpu_csr_matvec(self%dev_plan,self%nr,self%nc,self%nnz,kr,lc,vals,x,y,ierr)
+  IF(ierr/=0)CALL oft_abort(TRIM(gpu_lib_error(ierr)),'mat_apply_dev_cvec',__FILE__)
+ELSE
+  CALL nkd_csr_matvec(self%nr,self%nc,self%nnz,kr,lc,vals,x,y)
+END IF
+CALL self%release_device(vals,OFT_ACCESS_READ)
+END SUBROUTINE mat_apply_dev_cvec
+!---------------------------------------------------------------------------------
 !> Compute matrix-vector product
 !!
 !! b = self * a
@@ -3046,22 +3135,27 @@ subroutine mat_apply_vec(self,a,b)
 class(oft_native_matrix), intent(inout) :: self !< Matrix object
 class(oft_vector), target, intent(inout) :: a !< Source vector
 class(oft_vector), intent(inout) :: b !< Result of matrix product
-LOGICAL :: copied(2)
+LOGICAL :: copied(2),use_dev
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp,btmp
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_M)
 if(b%n/=self%nr)call oft_abort('Row mismatch','mat_apply_vec',__FILE__)
 if(a%n/=self%nc)call oft_abort('Col mismatch','mat_apply_vec',__FILE__)
-copied(1)=native_get_vals(a,atmp)
-copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.)
 IF(.NOT.ASSOCIATED(self%pattern))CALL native_matrix_adopt_pattern(self)
-IF(ASSOCIATED(self%pattern%lc_small))THEN
-  CALL nk_csr_matvec(self%nr,self%kr,self%pattern%lc_small,self%M,atmp,btmp)
+use_dev=self%offload.AND.(self%nnz>0).AND.oft_dev_use(self%nr)
+copied(1)=native_get_vals(a,atmp,device=use_dev)
+copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.,device=use_dev)
+IF(use_dev)THEN
+  CALL mat_apply_dev(self,atmp,btmp)
 ELSE
-  CALL nk_csr_matvec(self%nr,self%kr,self%lc,self%M,atmp,btmp)
+  CALL oft_dev_to_host(self%dev_M)
+  IF(ASSOCIATED(self%pattern%lc_small))THEN
+    CALL nk_csr_matvec(self%nr,self%kr,self%pattern%lc_small,self%M,atmp,btmp)
+  ELSE
+    CALL nk_csr_matvec(self%nr,self%kr,self%lc,self%M,atmp,btmp)
+  END IF
 END IF
 IF(copied(1))DEALLOCATE(atmp)
-CALL native_put_vals(b,btmp,copied(2))
+CALL native_put_vals(b,btmp,copied(2),device=use_dev)
 IF(.NOT.self%force_local)call b%stitch(1)
 DEBUG_STACK_POP
 end subroutine mat_apply_vec
@@ -3074,22 +3168,27 @@ SUBROUTINE mat_apply_cvec(self,a,b)
 CLASS(oft_native_matrix), INTENT(inout) :: self !< Matrix object
 CLASS(oft_cvector), TARGET, INTENT(inout) :: a !< Source vector
 CLASS(oft_cvector), INTENT(inout) :: b !< Result of matrix product
-LOGICAL :: copied(2)
+LOGICAL :: copied(2),use_dev
 COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp,btmp
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_M)
 IF(b%n/=self%nr)CALL oft_abort('Row mismatch','mat_apply_cvec',__FILE__)
 IF(a%n/=self%nc)CALL oft_abort('Col mismatch','mat_apply_cvec',__FILE__)
-copied(1)=native_get_vals(a,atmp)
-copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.)
 IF(.NOT.ASSOCIATED(self%pattern))CALL native_matrix_adopt_pattern(self)
-IF(ASSOCIATED(self%pattern%lc_small))THEN
-  CALL nk_csr_matvec(self%nr,self%kr,self%pattern%lc_small,self%M,atmp,btmp)
+use_dev=self%offload.AND.(self%nnz>0).AND.oft_dev_use(self%nr)
+copied(1)=native_get_vals(a,atmp,device=use_dev)
+copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.,device=use_dev)
+IF(use_dev)THEN
+  CALL mat_apply_dev(self,atmp,btmp)
 ELSE
-  CALL nk_csr_matvec(self%nr,self%kr,self%lc,self%M,atmp,btmp)
+  CALL oft_dev_to_host(self%dev_M)
+  IF(ASSOCIATED(self%pattern%lc_small))THEN
+    CALL nk_csr_matvec(self%nr,self%kr,self%pattern%lc_small,self%M,atmp,btmp)
+  ELSE
+    CALL nk_csr_matvec(self%nr,self%kr,self%lc,self%M,atmp,btmp)
+  END IF
 END IF
 IF(copied(1))DEALLOCATE(atmp)
-CALL native_put_vals(b,btmp,copied(2))
+CALL native_put_vals(b,btmp,copied(2),device=use_dev)
 IF(.NOT.self%force_local)CALL b%stitch(1)
 DEBUG_STACK_POP
 END SUBROUTINE mat_apply_cvec
@@ -3442,6 +3541,7 @@ END SUBROUTINE mat_host_changed
 subroutine mat_delete(self)
 CLASS(oft_native_matrix), INTENT(inout) :: self !< Matrix object
 DEBUG_STACK_PUSH
+CALL gpu_csr_free(self%dev_plan)
 CALL oft_dev_delete(self%dev_M)
 CALL oft_dev_delete(self%dev_Mfull)
 self%full_current=.FALSE.
@@ -4250,6 +4350,40 @@ end select
 DEBUG_STACK_POP
 end FUNCTION native_cmatrix_cast
 !---------------------------------------------------------------------------------
+!> Compute product of a complex CSR matrix with a real vector on the device, for which there is no library function
+!---------------------------------------------------------------------------------
+SUBROUTINE cmat_apply_dev_rvec(self,x,y)
+CLASS(oft_native_cmatrix), TARGET, INTENT(inout) :: self !< Matrix object
+REAL(r8), CONTIGUOUS, INTENT(in) :: x(:) !< Source values, for device kernels
+COMPLEX(c8), CONTIGUOUS, INTENT(inout) :: y(:) !< Result, for device kernels
+INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: kr,lc
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+CALL native_pattern_borrow_device(self%pattern,kr,lc)
+CALL self%borrow_device(vals,OFT_ACCESS_READ)
+CALL nkd_csr_matvec(self%nr,self%nc,self%nnz,kr,lc,vals,x,y)
+CALL self%release_device(vals,OFT_ACCESS_READ)
+END SUBROUTINE cmat_apply_dev_rvec
+!---------------------------------------------------------------------------------
+!> Compute product of a complex CSR matrix with a complex vector on the device
+!---------------------------------------------------------------------------------
+SUBROUTINE cmat_apply_dev_cvec(self,x,y)
+CLASS(oft_native_cmatrix), TARGET, INTENT(inout) :: self !< Matrix object
+COMPLEX(c8), CONTIGUOUS, INTENT(in) :: x(:) !< Source values, for device kernels
+COMPLEX(c8), CONTIGUOUS, INTENT(inout) :: y(:) !< Result, for device kernels
+INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: kr,lc
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+INTEGER(i4) :: ierr
+CALL native_pattern_borrow_device(self%pattern,kr,lc)
+CALL self%borrow_device(vals,OFT_ACCESS_READ)
+IF(native_dev_use_lib)THEN
+  CALL gpu_csr_matvec(self%dev_plan,self%nr,self%nc,self%nnz,kr,lc,vals,x,y,ierr)
+  IF(ierr/=0)CALL oft_abort(TRIM(gpu_lib_error(ierr)),'cmat_apply_dev_cvec',__FILE__)
+ELSE
+  CALL nkd_csr_matvec(self%nr,self%nc,self%nnz,kr,lc,vals,x,y)
+END IF
+CALL self%release_device(vals,OFT_ACCESS_READ)
+END SUBROUTINE cmat_apply_dev_cvec
+!---------------------------------------------------------------------------------
 !> Compute matrix-vector product with a real vector
 !!
 !! b = self * a
@@ -4258,23 +4392,28 @@ SUBROUTINE cmat_apply_vec(self,a,b)
 CLASS(oft_native_cmatrix), INTENT(inout) :: self !< Matrix object
 CLASS(oft_vector), TARGET, INTENT(inout) :: a !< Source vector
 CLASS(oft_cvector), INTENT(inout) :: b !< Result of matrix product
-LOGICAL :: copied(2)
+LOGICAL :: copied(2),use_dev
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
 COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: btmp
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_M)
 IF(b%n/=self%nr)CALL oft_abort('Row mismatch','cmat_apply_vec',__FILE__)
 IF(a%n/=self%nc)CALL oft_abort('Col mismatch','cmat_apply_vec',__FILE__)
-copied(1)=native_get_vals(a,atmp)
-copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.)
 IF(.NOT.ASSOCIATED(self%pattern))CALL native_matrix_adopt_pattern(self)
-IF(ASSOCIATED(self%pattern%lc_small))THEN
-  CALL nk_csr_matvec(self%nr,self%kr,self%pattern%lc_small,self%M,atmp,btmp)
+use_dev=self%offload.AND.(self%nnz>0).AND.oft_dev_use(self%nr)
+copied(1)=native_get_vals(a,atmp,device=use_dev)
+copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.,device=use_dev)
+IF(use_dev)THEN
+  CALL mat_apply_dev(self,atmp,btmp)
 ELSE
-  CALL nk_csr_matvec(self%nr,self%kr,self%lc,self%M,atmp,btmp)
+  CALL oft_dev_to_host(self%dev_M)
+  IF(ASSOCIATED(self%pattern%lc_small))THEN
+    CALL nk_csr_matvec(self%nr,self%kr,self%pattern%lc_small,self%M,atmp,btmp)
+  ELSE
+    CALL nk_csr_matvec(self%nr,self%kr,self%lc,self%M,atmp,btmp)
+  END IF
 END IF
 IF(copied(1))DEALLOCATE(atmp)
-CALL native_put_vals(b,btmp,copied(2))
+CALL native_put_vals(b,btmp,copied(2),device=use_dev)
 IF(.NOT.self%force_local)CALL b%stitch(1)
 DEBUG_STACK_POP
 END SUBROUTINE cmat_apply_vec
@@ -4287,22 +4426,27 @@ SUBROUTINE cmat_apply_cvec(self,a,b)
 CLASS(oft_native_cmatrix), INTENT(inout) :: self !< Matrix object
 CLASS(oft_cvector), TARGET, INTENT(inout) :: a !< Source vector
 CLASS(oft_cvector), INTENT(inout) :: b !< Result of matrix product
-LOGICAL :: copied(2)
+LOGICAL :: copied(2),use_dev
 COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp,btmp
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_M)
 IF(b%n/=self%nr)CALL oft_abort('Row mismatch','cmat_apply_cvec',__FILE__)
 IF(a%n/=self%nc)CALL oft_abort('Col mismatch','cmat_apply_cvec',__FILE__)
-copied(1)=native_get_vals(a,atmp)
-copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.)
 IF(.NOT.ASSOCIATED(self%pattern))CALL native_matrix_adopt_pattern(self)
-IF(ASSOCIATED(self%pattern%lc_small))THEN
-  CALL nk_csr_matvec(self%nr,self%kr,self%pattern%lc_small,self%M,atmp,btmp)
+use_dev=self%offload.AND.(self%nnz>0).AND.oft_dev_use(self%nr)
+copied(1)=native_get_vals(a,atmp,device=use_dev)
+copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.,device=use_dev)
+IF(use_dev)THEN
+  CALL mat_apply_dev(self,atmp,btmp)
 ELSE
-  CALL nk_csr_matvec(self%nr,self%kr,self%lc,self%M,atmp,btmp)
+  CALL oft_dev_to_host(self%dev_M)
+  IF(ASSOCIATED(self%pattern%lc_small))THEN
+    CALL nk_csr_matvec(self%nr,self%kr,self%pattern%lc_small,self%M,atmp,btmp)
+  ELSE
+    CALL nk_csr_matvec(self%nr,self%kr,self%lc,self%M,atmp,btmp)
+  END IF
 END IF
 IF(copied(1))DEALLOCATE(atmp)
-CALL native_put_vals(b,btmp,copied(2))
+CALL native_put_vals(b,btmp,copied(2),device=use_dev)
 IF(.NOT.self%force_local)CALL b%stitch(1)
 DEBUG_STACK_POP
 END SUBROUTINE cmat_apply_cvec
@@ -4620,6 +4764,7 @@ END SUBROUTINE cmat_host_changed
 subroutine cmat_delete(self)
 CLASS(oft_native_cmatrix), INTENT(inout) :: self !< Matrix object
 DEBUG_STACK_PUSH
+CALL gpu_csr_free(self%dev_plan)
 CALL oft_dev_delete(self%dev_M)
 self%full_current=.FALSE.
 if(ASSOCIATED(self%M))deallocate(self%M)
