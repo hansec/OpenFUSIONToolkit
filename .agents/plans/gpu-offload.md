@@ -329,7 +329,7 @@ now. Tested with ROCm 10.2.0 (LLVM 24.0.0git, `-fopenmp-targets=x86_64-unknown-l
 | Dense matvec, multi-RHS | Vendor BLAS | Mature and simple to call |
 | Dense Cholesky, LU, inverse | Vendor LAPACK | Not worth writing |
 | Sparse LU, NVIDIA | cuDSS | Refactorization, FP32/FP64, real and complex |
-| Sparse LU, other vendors and comparison with cuDSS | STRUMPACK or SuperLU_DIST 9.4 on one GPU, chosen by the comparison in 1.5 (D16) | Both support NVIDIA and AMD. Only SuperLU_DIST also solves on the GPU. rocSOLVER refactorization needs factors computed elsewhere first |
+| Sparse LU, other vendors and comparison with cuDSS | STRUMPACK or SuperLU_DIST 9.4 on one GPU, chosen by the comparison in 1.5 (D16) | Both support NVIDIA and AMD. SuperLU_DIST can also solve on the GPU; STRUMPACK can only with MAGMA. rocSOLVER refactorization needs factors computed elsewhere first, eg. by UMFPACK |
 | ILU(0) | Stays on the CPU; GPU blocks use full LU (D14) | Sequential dependencies |
 | HODLR matvec and preconditioner | OpenMP over packed blocks; MAGMA batched only if clearly faster | Avoids a new dependency |
 | ACA+ compression | Stay on CPU | Sequential pivoting per block |
@@ -595,9 +595,11 @@ inverse is 16N^2 bytes, or 40 GB at N = 50,000.
   `STRUMPACK_USE_HIP` needs a HIP compiler, hipBLAS, hipSPARSE, rocBLAS, rocSOLVER and rocPRIM, all part
   of ROCm. Check that they are installed. MAGMA, KBLAS and SLATE are optional and stay off. SLATE is only
   for distributed factorization on several GPUs.
-- For general LU, the factorization runs on the GPU, but the factors are copied back and the solves run
-  on the CPU. That limits the gain where one factorization serves many solves, as in MUG. Time factor and
-  solve separately, for the number of solves MUG really does.
+- For general LU, where the solve runs depends on MAGMA. Without it (`FrontGPU`), the factorization runs on
+  the GPU, but the factors are copied back and the solves run on the CPU. With MAGMA (`FrontMAGMA`), the
+  solves run on the GPU too if the factors fit there. This matters where one factorization serves many
+  solves, as in MUG. Time factor and solve separately, for the number of solves MUG really does.
+- MAGMA would be a new library, for NVIDIA or AMD. It needs the maintainer's permission (D16).
 - Matrices and vectors are passed in host memory. If a factorization does not fit on the GPU, STRUMPACK
   splits it into parts, so larger problems than with a plain GPU solver may work.
 - The GPU is on by default in GPU builds. OFT must turn it off when offload is off, and block-Jacobi must
@@ -619,6 +621,15 @@ has been run yet):
 - Report analysis, factorization, refactorization with the same pattern, and one solve, each on its own, with
   accuracy and GPU memory. Also give the total for one factorization plus the number of solves MUG does.
   For SuperLU_DIST, time the CPU and the GPU solve, and both drivers.
+- On AMD, also try rocSOLVER's refactorization (`csrrf_analysis`, `csrrf_refactlu`, `csrrf_solve`) with first
+  factors from UMFPACK, which OFT already links and which returns L, U and both permutations through
+  `umfpack_di_get_numeric`. STRUMPACK has no public function for its factors. Refactorization and solve then
+  run fully on the GPU. Limits: real FP32 and FP64 only; the pivot order stays that of the first matrix;
+  each new pattern needs a CPU factorization. UMFPACK leaves entries that are zero out of L and U, but
+  refactorization needs the full fill pattern, or new nonzeros there are lost. Its row scaling must be
+  applied to later matrices, and OFT passes it the transpose. rocSOLVER uses general sparse kernels
+  (rocSPARSE ILU(0) and triangular solves on the filled pattern), not dense blocks, so speed is an open
+  question. Check the residual after each refactorization and factor again on the CPU if it is too large.
 - Result: a recommendation for each vendor. If SuperLU_DIST is better, report what the upgrade to 9.x and
   the change of driver would take, and let the maintainer decide.
 
@@ -880,7 +891,7 @@ Problems found on `main` along the way, not fixed yet:
 | PRs 457 and 549 conflict in `xmhd.F90` | Settle their merge order before WP 4.1 |
 | GPU memory limits | Check free memory before allocating; clear error or CPU fallback |
 | Several MPI ranks sharing one GPU | Document one rank per GPU as the starting configuration |
-| AMD has no counterpart to cuDSS; STRUMPACK solves on the CPU, and the speed of SuperLU_DIST's GPU solve is unknown | 1.5 is separate and does not block NVIDIA work |
+| AMD has no counterpart to cuDSS; STRUMPACK solves on the CPU unless built with MAGMA, and the speed of SuperLU_DIST's and rocSOLVER's GPU solves is unknown | 1.5 is separate and does not block NVIDIA work |
 | AMD performance cannot be judged on the APU | Claim correctness only; seek Instinct access before tuning |
 
 ## 9. Decisions
