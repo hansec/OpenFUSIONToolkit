@@ -260,11 +260,10 @@ finished by `native_put_vals`, which marks the device copy stale if the host wro
   `shadow` would overwrite the whole array on every call.
 - A pattern never changes, so it is uploaded once, by the pattern itself.
 
-**Code that uses `%v`, `%M`, `%Md` or `%Mfull` directly** bypasses this. Outside `native_la.F90` that is
-mainly `native_solvers.F90`, `lin_alg_utils.F90`, `oft_lu.F90`, `solver_utils.F90`, `native_overlap.F90`,
-`oft_arpack.F90`, `thin_wall_solvers.F90`, `taylor.F90` and the multigrid operators in `fem/`. For
-vectors, change it to `borrow_local`. Matrices have no equivalent, so WP 1.1a adds one for their
-values. Offload stays opt-in per object, and is only enabled for an object once all code that uses it has been converted.
+**Code that uses `%v`, `%M`, `%Md` or `%Mfull` directly** bypasses this. Every such use is listed in
+3.6, with the ones that move to an API and the ones that stay and update the record themselves.
+Offload stays opt-in per object, and is only enabled for an object once all code that uses it has
+been converted.
 
 ### 3.2 Kernels
 
@@ -346,6 +345,72 @@ WP 0.1 provides `none` and `shadow`. Limits of the module that later packages mu
    before the kernel is reached. AMD's OpenMP runtime can crash there (section 4).
 9. Follow `AGENTS.md` (uppercase keywords, explicit KIND, Doxygen, ASCII). Never edit
    `src/ext_libs/`.
+
+### 3.6 Direct access to native storage
+
+Complete list for `main` at `7e5c11db`, outside `native_la.F90`. It was checked with the compiler: with
+`v`, `M`, `Md` and `Mfull` made `PRIVATE` in a scratch copy, gfortran reports every use. Repeat that
+check at the end of WP 1.1a. There are no direct uses in `fem/`, `taylor.F90`, `xmhd*.F90`,
+`grad_shaf*.F90`, `oft_arpack.F90` or `solver_utils.F90`; `%M` there is a pointer to a matrix object.
+
+**New functions** (WP 1.1a; names are proposals):
+
+| Function | On | Purpose |
+|---|---|---|
+| `borrow_vals(vals,mode[,full])`, `release_vals(vals,mode)` | CSR and dense matrices, real and complex | Same contract as `borrow_local`: a pointer, no copy. Borrowing makes the host current; releasing after a write resets `full_current` and marks device values stale. `full=.TRUE.` gives `Mfull`, updated if needed, read only |
+| `sync_host()`, `host_changed()` | Vectors and matrices | For the direct uses that stay. `host_changed` also resets `full_current` |
+| `sync_device()`, `device_changed()` | Vectors and matrices | The same for code that runs device kernels |
+| `native_vector_setup_local(vec,n,seam)` | `oft_native_vector` | Creates or resizes a stand-alone local vector and removes an old device copy first |
+
+**Moves to an API:**
+
+| Where | What it does now | Change |
+|---|---|---|
+| `oft_lu.F90`: `lu_get_values` | Points at `M` or `Mfull` to factor | `borrow_vals` READ, with `full` for `Mfull` |
+| `oft_lu.F90`: `lu_dist_update`, MKL ILU solve | Reads `M` | `borrow_vals` READ. `A` must become `INTENT(inout)` in `lu_dist_update` |
+| `native_solvers.F90`: `dense_cbjprecond_setup` | Reads a dense complex `M` | `borrow_vals` READ |
+| `lin_alg_utils.F90`: `combine_native` (real and complex) | Fills `M` from the sub-matrices | READ for sources, WRITE for the result. It does not reset `full_current` today; harmless only because every caller combines into a new matrix |
+| `mugtok_td.F90`: five copies of one loop | Reads rows of `M` and adds them to another matrix | One helper that copies a block, with `borrow_vals` READ |
+| `thin_wall_solvers.F90`: `Rmat%M` in the direct eigenvalue, frequency and time-dependent solvers, and the hash for `pre_neigs` | Reads `M` | `borrow_vals` READ |
+| `thin_wall_solvers.F90`: `Minv%M`, `dense_Fmat%M` | Fills, factors and applies local dense matrices | `borrow_vals` WRITE to fill; factor and solve through WP 1.3. PR 560 changes these lines, so convert after it merges |
+| `thin_wall_hodlr.F90`: `Rmat%M` in both preconditioners and the coarse space (5 places) | Reads `M` | `borrow_vals` READ |
+| `thin_wall.F90`: `tw_junction_reduce_sparse` | Reads `Rexp%M` | `borrow_vals` READ |
+| `thin_wall.F90`: `tw_rst_save` | Reads the last entries of `v` | `borrow_local` READ |
+| `thin_wall.F90` (`Uloc`, `Uloc_pts`), `thincurr_f.F90` (`Uloc`), `native_solvers.F90` (`bjprecond_local_vec`) | Allocate `v` and set up a vector by hand | `native_vector_setup_local` |
+| `thin_wall_solvers.F90` (`fmat`, `Lmat_dense`), `thincurr_f.F90` (`Lmat_dense`) | Three temporary dense matrices that point at `Lmat` | One dense matrix kept by `tw_type`. Otherwise each call would upload L again |
+| `thincurr_f.F90`: `thincurr_Rmat` | Gives the address of `Rmat%M` to Python, which copies it | `borrow_vals` READ before taking the address |
+
+**Stays direct and updates the record:**
+
+| Where | Why | Record |
+|---|---|---|
+| `native_overlap_update` (additive Schwarz sub-matrix) | Gathers `amat%M` from the parent's `Mfull` through MPI and scatter plans; becomes a device gather in WP 3.3 | Get the parent's values with `borrow_vals` READ and `full`. After writing: `amat%host_changed()`, in place of the `full_current` reset there now |
+| `submatrix_update_slice` (block-Jacobi sub-matrix; in `native_la.F90`) | Same, from one process | Same |
+| `bjprecond_apply`, `schwarz_apply` and the block-Jacobi mode with cell overlap: `ulocs`, `glocs`, `usub`, `gsub`, `usol` | Gather and scatter plans work on plain arrays, by several threads at once; become device kernels in WP 3.3 | After a gather: `host_changed()` on that vector. Before a scatter back: `sync_host()`. `ulocs(i)` and `glocs(i)` belong to one thread; `usub`, `gsub` and `usol` are shared, so do it outside the parallel loop |
+| `jblock_precond_apply` (Jacobi smoother) | Each kernel updates several vectors in one pass | `sync_host()` on `D`, `g`, `u`, `p` and `q` before each kernel that reads them, `host_changed()` on `u`, `g` and `p` after each one that writes them. It must be done per kernel, because `apply` and the boundary conditions in between may run on the device |
+| `xmhd_jac_add_native` (PR 457) | Adds to `Jac%M` from many threads at precomputed positions; an API call per cell would undo its speedup | `Jac%sync_host()` and `Jac%host_changed()` once, outside the parallel region |
+| Construction: `create_vector`, `create_matrix`, `native_overlap_setup`, `tw_compute_Rmat`, `tw_junction_reduce_sparse` | The object has no device copy yet | None. The first upload sends everything |
+| HODLR blocks in `thin_wall_hodlr.F90` (about 180 lines) | Dense matrices used only as containers, never given to a solver | None: never enable offload for them. WP 2.3 replaces them with flat arrays that the operator owns and tracks |
+
+**Rules for direct uses:**
+
+1. Before reading, or changing only some values: `sync_host()`. After changing any: `host_changed()`.
+2. Both calls go outside parallel regions, unless each thread has its own object.
+3. No API call on the same object between the two that could run on the device.
+4. Do not keep the pointer after the routine ends. Exception: `Lmat`, which Python holds as an array.
+   Its host copy must therefore always stay valid, and changes made from Python are not seen. WP 1.2
+   should return it read-only.
+5. Before deallocating, reallocating or repointing the array, remove its device copy.
+6. `kr` and `lc` may be read freely, because a pattern never changes.
+7. A new direct use needs an entry in this list.
+
+`lu_slice_setup` and `lu_slice_update` recompute `Mfull` every time because "matrix values may have been
+modified directly (without resetting `full_current`)". This can be removed once the rules hold.
+
+**Tests** also write `M` directly, without resetting `full_current`, in `test_native_la`,
+`test_native_ilu`, `test_native_bjacobi`, `test_solver_xml` and `test_strumpack`. `test_native_schwarz`,
+`test_cell_schwarz` and `test_cell_schwarz_fields` write it too, and reset the flag at least in part.
+Convert them before running them with offload enabled, or they will fail for the wrong reason.
 
 ## 4. Compilers
 
@@ -491,7 +556,7 @@ This is the "matvec and LU on the GPU, GMRES on the CPU" step.
 
 | WP | Task | Files | HW | Size | Needs |
 |---|---|---|---|---|---|
-| 1.1a | State tracking in every API function of the native types (3.1), conversion of direct uses, and access to matrix values. No device kernels; tested with `shadow` | `native_la.F90`, `oft_device.F90`, files listed in 3.1 | H | L | 0.1 |
+| 1.1a | State tracking in every API function of the native types (3.1), conversion of direct uses and the new functions for them (3.6). No device kernels; tested with `shadow` | `native_la.F90`, `oft_device.F90`, files listed in 3.6 | H | L | 0.1 |
 | 1.1b | OpenMP memory directives in `oft_device`; CSR SpMV for real and complex | `oft_device.F90`, `native_la.F90`, `native_kernels*` | H, then N/A | M | 1.1a |
 | 1.2 | Dense matvec, single and multi-RHS | `native_la.F90` dense types, bridge | H, then N/A | S | 1.1b |
 | 1.3 | Dense Cholesky, LU and inverse; use in ThinCurr direct time-dependent and frequency solvers | `oft_lu.F90`, `thin_wall_solvers.F90` | H, then N/A | M | 1.2 |
@@ -651,8 +716,9 @@ PR 457 -> 4.1 -> 4.2 -> 4.3 -> 4.4  start beside Stage 3 (4.2 also needs 0.1)
 
 After 0.1, up to four agents can work without touching the same files: 1.1a (`native_la`), 1.4
 (`oft_lu`), 2.1 (`thin_wall`) and 4.1 (`xmhd`, FE layer, once PR 457 is merged). 3.1 needs no
-source changes at first and can start after 0.3. 1.1a also has a few lines to convert
-in `oft_lu.F90`; do those before 1.4 starts or after it merges. 1.3 follows 1.4 because both edit that file;
+source changes at first and can start after 0.3. 1.1a also converts lines in
+`oft_lu.F90`, `mugtok_td.F90` and the ThinCurr files (3.6); do `oft_lu.F90` before 1.4 starts or after it
+merges, and the ThinCurr files before 2.1 and 2.3 start. 1.3 follows 1.4 because both edit that file;
 2.3 can run beside 2.1.
 
 ## 6. Testing
@@ -759,7 +825,7 @@ Problems found on `main` along the way, not fixed yet:
 | OFT itself fails with NVHPC, in CPU code | Fixed for the CPU tests by PR 558. New code can hit the same defects (section 4), and there is no NVHPC CI, so rerun these tests for each stage. NVHPC is the only supported route to NVIDIA GPUs, so report barriers early (section 4) |
 | Offload fails from `liboftpy` | Works with NVHPC and amdflang in a small test library; recheck with OFT |
 | A compiler gives wrong GPU results without an error | Happened with amdflang array reductions. Compare every new kernel with the CPU at realistic sizes, not only at test-mesh sizes |
-| Stale data bugs | `shadow` backend, mixed-access tests, opt-in per object |
+| Stale data bugs | `shadow` backend, mixed-access tests, opt-in per object, and the compiler check for direct uses (3.6) |
 | No good GPU replacement for ILU in MUG | Study early and on the CPU (3.1); if none works, reconsider Stage 3 before building it |
 | PR 457 changes in review or lands late | Stages 0-3 do not depend on it, but the 2x whole-step gate on Spheromak_tilt does |
 | PR 549 is delayed or changes | C1 and C2 do not depend on it. The 2D baselines, C3 and WP 4.2 do; ask whether to wait or build on its branch (2.5) |
