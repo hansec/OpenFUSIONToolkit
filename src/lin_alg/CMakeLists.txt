@@ -1,6 +1,8 @@
 set( LA_OBJS
   lin_alg_base.F90
   native_kernels.F90
+  native_kernels_dev.F90
+  gpu_lib.F90
   native_la.F90
   native_overlap.F90
   petsc_la.F90
@@ -25,6 +27,11 @@ set( MGMT_OBJS
   lin_alg_utils.F90
   solver_utils.F90
 )
+
+# GPU backend (library interface)
+if( OFT_GPU_BACKEND STREQUAL "nvidia" )
+  list( APPEND SOLVER_OBJS gpu_nvidia_bridge.c )
+endif()
 
 add_library( oftla
   ${LA_OBJS}

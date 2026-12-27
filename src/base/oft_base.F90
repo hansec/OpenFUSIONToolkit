@@ -156,6 +156,7 @@ TYPE :: oft_env_type
   LOGICAL :: test_run = .FALSE. !< Test run
   LOGICAL :: use_gpu = .FALSE. !< Offload supported work to a GPU?
   INTEGER(i4) :: gpu_min_size = 0 !< Smallest problem size to offload (eg. number of rows)
+  INTEGER(i4) :: gpu_device = -1 !< GPU used by this process (-1 if none, set by @ref oft_init)
   CHARACTER(LEN=4) :: crank = '' !< Processor rank in character form
   CHARACTER(LEN=OFT_PATH_SLEN) :: ifile = 'none' !< Name of input file
   CHARACTER(LEN=OFT_PATH_SLEN) :: xml_file = 'none' !< Name of XML input file
@@ -364,6 +365,9 @@ ELSE
   oft_env%node_rank=0
 END IF
 #endif
+#ifdef OFT_GPU_OFFLOAD
+IF(oft_env%use_gpu)CALL oft_gpu_select
+#endif
 !---Print runtime information
 print_header=(oft_env%rank==0)
 IF(PRESENT(quiet))print_header=print_header.AND.(.NOT.quiet)
@@ -405,12 +409,45 @@ IF(use_petsc)THEN
 ELSE
   WRITE(*,'(A)')    'Linear Algebra backend: native'
 END IF
-IF(oft_env%use_gpu)WRITE(*,'(A)') 'GPU offload backend:    '//OFT_GPU_BACKEND
+IF(oft_env%use_gpu)THEN
+  WRITE(*,'(A)')    'GPU offload backend:    '//OFT_GPU_BACKEND
+#ifdef OFT_GPU_OFFLOAD
+  WRITE(*,'(A,I4)') '  # of GPUs per node  = ',omp_get_num_devices()
+#endif
+END IF
   WRITE(*,*)
   WRITE(*,'(A)')    '#----------------------------------------------'
   WRITE(*,*)
 END IF
 END SUBROUTINE oft_init
+#ifdef OFT_GPU_OFFLOAD
+!------------------------------------------------------------------------------
+!> Select the GPU used by this process
+!!
+!! Processes on the same node take its GPUs in turn. `ppn` does not have to be set for this.
+!------------------------------------------------------------------------------
+SUBROUTINE oft_gpu_select()
+INTEGER(i4) :: ndevices,local_rank
+#ifdef HAVE_MPI
+INTEGER(i4) :: ierr
+#ifdef OFT_MPI_F08
+TYPE(mpi_comm) :: local_comm
+#else
+INTEGER(i4) :: local_comm
+#endif
+#endif
+ndevices=omp_get_num_devices()
+IF(ndevices<=0)CALL oft_abort('GPU offload requested, but no GPU was found','oft_init',__FILE__)
+local_rank=0
+#ifdef HAVE_MPI
+CALL MPI_Comm_split_type(oft_env%comm,MPI_COMM_TYPE_SHARED,oft_env%rank,MPI_INFO_NULL,local_comm,ierr)
+CALL MPI_Comm_rank(local_comm,local_rank,ierr)
+CALL MPI_Comm_free(local_comm,ierr)
+#endif
+oft_env%gpu_device=MOD(local_rank,ndevices)
+CALL omp_set_default_device(oft_env%gpu_device)
+END SUBROUTINE oft_gpu_select
+#endif
 !------------------------------------------------------------------------------
 !> Finalize Open FUSION Toolkit environment
 !!

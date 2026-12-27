@@ -16,9 +16,64 @@
 !! @date December 2026
 !! @ingroup testing
 !--------------------------------------------------------------------------------
+! Kernels are in their own module, as target regions must not see oft_base (see oft_device_kernels)
+MODULE test_device_kernels
+USE oft_local
+IMPLICIT NONE
+CONTAINS
+! x = a*x
+SUBROUTINE k_scale(n,a,x)
+INTEGER(i4), INTENT(in) :: n
+REAL(r8), INTENT(in) :: a
+REAL(r8), INTENT(inout) :: x(n)
+INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(tofrom: x)
+#else
+!$omp parallel do
+#endif
+DO i=1,n
+  x(i)=a*x(i)
+END DO
+END SUBROUTINE k_scale
+! y = a*x
+SUBROUTINE k_copy(n,a,x,y)
+INTEGER(i4), INTENT(in) :: n
+REAL(r8), INTENT(in) :: a
+REAL(r8), INTENT(in) :: x(n)
+REAL(r8), INTENT(out) :: y(n)
+INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(to: x) map(from: y)
+#else
+!$omp parallel do
+#endif
+DO i=1,n
+  y(i)=a*x(i)
+END DO
+END SUBROUTINE k_copy
+! z(ind) = a*z(ind) (complex scalars must be mapped, see oft_device_kernels)
+SUBROUTINE k_scale_ind(n,a,ind,z)
+INTEGER(i4), INTENT(in) :: n
+COMPLEX(c8), INTENT(in) :: a
+INTEGER(i4), INTENT(in) :: ind(n)
+COMPLEX(c8), INTENT(inout) :: z(n)
+INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(to: a,ind) map(tofrom: z)
+#else
+!$omp parallel do
+#endif
+DO i=1,n
+  z(ind(i))=a*z(ind(i))
+END DO
+END SUBROUTINE k_scale_ind
+END MODULE test_device_kernels
+
 MODULE test_device_helpers
 USE oft_base
 USE oft_device
+USE test_device_kernels
 IMPLICIT NONE
 #include "local.h"
 INTEGER(i4) :: nfail = 0 ! Number of failed checks
@@ -51,53 +106,6 @@ REAL(r8), INTENT(in) :: x(:)
 LOGICAL :: stale
 stale=ALL(TRANSFER(x,[0_i8])==-1_i8)
 END FUNCTION is_stale
-! x = a*x
-SUBROUTINE k_scale(n,a,x)
-INTEGER(i4), INTENT(in) :: n
-REAL(r8), INTENT(in) :: a
-REAL(r8), INTENT(inout) :: x(n)
-INTEGER(i4) :: i
-#ifdef OFT_GPU_OFFLOAD
-!$omp target teams distribute parallel do map(tofrom: x)
-#else
-!$omp parallel do
-#endif
-DO i=1,n
-  x(i)=a*x(i)
-END DO
-END SUBROUTINE k_scale
-! y = a*x
-SUBROUTINE k_copy(n,a,x,y)
-INTEGER(i4), INTENT(in) :: n
-REAL(r8), INTENT(in) :: a
-REAL(r8), INTENT(in) :: x(n)
-REAL(r8), INTENT(out) :: y(n)
-INTEGER(i4) :: i
-#ifdef OFT_GPU_OFFLOAD
-!$omp target teams distribute parallel do map(to: x) map(from: y)
-#else
-!$omp parallel do
-#endif
-DO i=1,n
-  y(i)=a*x(i)
-END DO
-END SUBROUTINE k_copy
-! z(ind) = a*z(ind)
-SUBROUTINE k_scale_ind(n,a,ind,z)
-INTEGER(i4), INTENT(in) :: n
-COMPLEX(c8), INTENT(in) :: a
-INTEGER(i4), INTENT(in) :: ind(n)
-COMPLEX(c8), INTENT(inout) :: z(n)
-INTEGER(i4) :: i
-#ifdef OFT_GPU_OFFLOAD
-!$omp target teams distribute parallel do map(to: ind) map(tofrom: z)
-#else
-!$omp parallel do
-#endif
-DO i=1,n
-  z(ind(i))=a*z(ind(i))
-END DO
-END SUBROUTINE k_scale_ind
 ! Offload is disabled: no device copies, and all calls leave the host array alone
 SUBROUTINE test_disabled
 REAL(r8), POINTER, CONTIGUOUS :: v(:)
@@ -316,7 +324,7 @@ passed=ALL(v==2.d0*i)
 CALL oft_dev_delete(dev)
 DEALLOCATE(v)
 END FUNCTION thread_cycle
-! The shadow backend must make missing calls visible
+! Filling stale copies must make missing calls visible
 SUBROUTINE test_stale
 INTEGER(i4), PARAMETER :: n = 20
 INTEGER(i4), POINTER, CONTIGUOUS :: ind(:)
@@ -384,7 +392,7 @@ CASE(2) ! Offload enabled
   CALL test_types
   CALL test_copy
   CALL test_threads
-  IF(OFT_GPU_BACKEND=='shadow')CALL test_stale
+  IF(oft_dev_fill_stale)CALL test_stale
 CASE(3:8)
   CALL test_misuse(test_id)
 CASE(9) ! Offload requested without a backend, which must have stopped in oft_init
