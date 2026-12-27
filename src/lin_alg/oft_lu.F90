@@ -829,7 +829,7 @@ INTERFACE
   TYPE(c_ptr), INTENT(inout) :: f_factors !< cuDSS solver handle
   INTEGER(c_int), VALUE, INTENT(in) :: refine !< Perform iterative refinement? (ignored in single precision)
   INTEGER(c_int), VALUE, INTENT(in) :: row_perm !< Permute large entries to the diagonal if pivots are too small without it?
-  INTEGER(c_int), VALUE, INTENT(in) :: node_rank !< Rank of this process on its node (selects the GPU)
+  INTEGER(c_int), VALUE, INTENT(in) :: node_rank !< Rank of this process on its node, or number of the GPU to use (see @ref cudss_gpu_index)
   INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success, see @ref cudss_check)
   END SUBROUTINE oft_cudss_dgssv
 !------------------------------------------------------------------------------
@@ -851,7 +851,7 @@ INTERFACE
   TYPE(c_ptr), INTENT(inout) :: f_factors !< cuDSS solver handle
   INTEGER(c_int), VALUE, INTENT(in) :: refine !< Perform iterative refinement? (ignored in single precision)
   INTEGER(c_int), VALUE, INTENT(in) :: row_perm !< Permute large entries to the diagonal if pivots are too small without it?
-  INTEGER(c_int), VALUE, INTENT(in) :: node_rank !< Rank of this process on its node (selects the GPU)
+  INTEGER(c_int), VALUE, INTENT(in) :: node_rank !< Rank of this process on its node, or number of the GPU to use (see @ref cudss_gpu_index)
   INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success, see @ref cudss_check)
   END SUBROUTINE oft_cudss_sgssv
 !------------------------------------------------------------------------------
@@ -1476,11 +1476,11 @@ CASE("superd")
           mat_vals_r4(i)=REAL(mat_vals(i)/self%a_scale,r4)
         END DO
         CALL oft_cudss_sgssv(mode,A_native%nr,A_native%nnz,nrhs,mat_vals_r4,A_native%lc,A_native%kr, &
-          vals_r4,ldb,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
+          vals_r4,ldb,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),cudss_gpu_index(),ierr)
         DEALLOCATE(mat_vals_r4)
       ELSE
         CALL oft_cudss_dgssv(mode,A_native%nr,A_native%nnz,nrhs,mat_vals,A_native%lc,A_native%kr, &
-          vals,ldb,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
+          vals,ldb,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),cudss_gpu_index(),ierr)
       END IF
       CALL cudss_check('Factorization',ierr)
       CALL cudss_claim(self%cudss_struct)
@@ -1507,11 +1507,11 @@ CASE("superd")
     END IF
     IF(self%factor_single)THEN
       CALL oft_cudss_sgssv(mode,A_native%nr,A_native%nnz,nrhs,r4_dummy,A_native%lc,A_native%kr, &
-        vals_r4,ldb,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
+        vals_r4,ldb,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),cudss_gpu_index(),ierr)
     ELSE
       CALL oft_cudss_dgssv(mode,A_native%nr,A_native%nnz,nrhs,mat_vals,A_native%lc,A_native%kr, &
         vals,ldb,self%cudss_struct%f_factors,MERGE(1,0,LOGICAL(self%iter_refine)), &
-        MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
+        MERGE(1,0,LOGICAL(self%row_perm)),cudss_gpu_index(),ierr)
     END IF
     CALL cudss_check('Solve',ierr)
     IF(.NOT.self%factor_single)THEN
@@ -1949,6 +1949,17 @@ DO k=1,nrhs
 END DO
 END SUBROUTINE cudss_check_singular
 !------------------------------------------------------------------------------
+!> Get the number that selects the GPU for cuDSS (modulo the number of GPUs)
+!!
+!! @result GPU used for offload (see @ref oft_base::oft_init "oft_init") if enabled, so that all
+!! work of a process is on the same GPU, otherwise the rank of this process on its node
+!------------------------------------------------------------------------------
+FUNCTION cudss_gpu_index() RESULT(ind)
+INTEGER(i4) :: ind
+ind=oft_env%node_rank
+IF(oft_env%gpu_device>=0)ind=oft_env%gpu_device
+END FUNCTION cudss_gpu_index
+!------------------------------------------------------------------------------
 !> Check if the cuDSS handle of a structure was created by it (or there is none)
 !!
 !! @result Handle owned (or none)?
@@ -2073,7 +2084,7 @@ DO step=0,max_steps
   END DO
   IF(ALL(done).OR.(step==max_steps))EXIT
   CALL oft_cudss_sgssv(2,A_native%nr,A_native%nnz,nrhs,r4_dummy,A_native%lc,A_native%kr, &
-    dx,A_native%nr,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
+    dx,A_native%nr,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),cudss_gpu_index(),ierr)
   CALL cudss_check('Solve',ierr)
   DO k=1,nrhs
     DO i=1,A_native%nr
