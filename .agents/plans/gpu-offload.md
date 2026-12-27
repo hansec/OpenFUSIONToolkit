@@ -329,7 +329,7 @@ now. Tested with ROCm 10.2.0 (LLVM 24.0.0git, `-fopenmp-targets=x86_64-unknown-l
 | Dense matvec, multi-RHS | Vendor BLAS | Mature and simple to call |
 | Dense Cholesky, LU, inverse | Vendor LAPACK | Not worth writing |
 | Sparse LU, NVIDIA | cuDSS | Refactorization, FP32/FP64, real and complex |
-| Sparse LU, AMD | STRUMPACK or SuperLU_DIST GPU build | rocSOLVER refactorization needs factors computed elsewhere first |
+| Sparse LU, other vendors and comparison with cuDSS | STRUMPACK GPU build on one GPU (D16) | Same package for NVIDIA and AMD. rocSOLVER refactorization needs factors computed elsewhere first |
 | ILU(0) | Stays on the CPU; GPU blocks use full LU (D14) | Sequential dependencies |
 | HODLR matvec and preconditioner | OpenMP over packed blocks; MAGMA batched only if clearly faster | Avoids a new dependency |
 | ACA+ compression | Stay on CPU | Sequential pivoting per block |
@@ -576,7 +576,7 @@ This is the "matvec and LU on the GPU, GMRES on the CPU" step.
 | 1.2 | Dense matvec, single and multi-RHS | `native_la.F90` dense types, bridge | H, then N/A | S | 1.1b |
 | 1.3 | Dense Cholesky, LU and inverse; use in ThinCurr direct time-dependent and frequency solvers | `oft_lu.F90`, `thin_wall_solvers.F90` | H, then N/A | M | 1.2 |
 | 1.4 | `oft_lusolver` package `cudss`: analysis once per pattern, refactorization on `refactor`, FP32 with refinement, multi-RHS | `oft_lu.F90`, `cudss_bridge.c`, `cmake/FindCUDSS.cmake` | N | M | 0.1 |
-| 1.5 | AMD sparse LU: allow GPU builds of STRUMPACK, compare with SuperLU_DIST | `FindOFT_STRUMPACK.cmake`, `build_libs.py`, bridges | A | M | 1.4 |
+| 1.5 | GPU builds of STRUMPACK for NVIDIA (CUDA) and AMD (HIP), one GPU, no SLATE; compare with cuDSS and CPU STRUMPACK | `FindOFT_STRUMPACK.cmake`, `build_libs.py`, `strumpack_bridge.cxx`, `oft_lu.F90` | N, then A | M | 1.4 |
 
 Why host vectors are acceptable here *(estimate)*: a product moves 16 bytes per row over the
 bus, while an FP64 CSR product with 4-byte columns reads about 12 bytes per nonzero from
@@ -588,6 +588,23 @@ Limits: stitching stays on the host. Block-Jacobi applies blocks from several th
 must serialize device calls or use one queue per block. ThinCurr's `Lmat` is exposed to Python
 by address, so its host copy must stay valid. GPU memory caps the dense cases: L plus the
 inverse is 16N^2 bytes, or 40 GB at N = 50,000.
+
+**Notes for 1.5**, from the source of STRUMPACK 8.1.0, the version `build_libs.py` uses:
+
+- NVIDIA: `STRUMPACK_USE_CUDA` needs `nvcc`, cuBLAS and cuSOLVER, all in the CUDA toolkit. AMD:
+  `STRUMPACK_USE_HIP` needs a HIP compiler, hipBLAS, hipSPARSE, rocBLAS, rocSOLVER and rocPRIM, all part
+  of ROCm. Check that they are installed. MAGMA, KBLAS and SLATE are optional and stay off. SLATE is only
+  for distributed factorization on several GPUs.
+- For general LU, the factorization runs on the GPU, but the factors are copied back and the solves run
+  on the CPU. That limits the gain where one factorization serves many solves, as in MUG. Time factor and
+  solve separately, for the number of solves MUG really does.
+- Matrices and vectors are passed in host memory. If a factorization does not fit on the GPU, STRUMPACK
+  splits it into parts, so larger problems than with a plain GPU solver may work.
+- The GPU is on by default in GPU builds. OFT must turn it off when offload is off, and block-Jacobi must
+  not start several GPU factorizations at once without a check of the memory. GPU builds that also use
+  MPI are not distributed over GPUs.
+- `FindOFT_STRUMPACK.cmake` rejects all GPU builds today. Accept CUDA and HIP and link their libraries;
+  keep rejecting SLATE, MAGMA and KBLAS. `build_libs.py` gets an option that is off by default.
 
 **Gate to continue:**
 
@@ -721,7 +738,7 @@ multi-GPU ThinCurr.
   |     \---> 3.2 -> 3.3            MUG solver (3.3 also needs 1.4)
   |            \---> 3.4, 3.5
   |--> 1.4 (NVIDIA)                 sparse LU; used by 3.3
-  |     \---> 1.5 (AMD)            sparse LU
+  |     \---> 1.5 (STRUMPACK)      sparse LU
   \--> 2.3 -> 2.4                   ThinCurr HODLR
 2.1 -> 2.2, 2.6                     (2.5 needs 2.2 and 2.3)
 PR 457 -> 4.1 -> 4.2 -> 4.3 -> 4.4  start beside Stage 3 (4.2 also needs 0.1)
@@ -847,7 +864,7 @@ Problems found on `main` along the way, not fixed yet:
 | PRs 457 and 549 conflict in `xmhd.F90` | Settle their merge order before WP 4.1 |
 | GPU memory limits | Check free memory before allocating; clear error or CPU fallback |
 | Several MPI ranks sharing one GPU | Document one rank per GPU as the starting configuration |
-| AMD sparse LU is weaker | 1.5 is separate and does not block NVIDIA work |
+| AMD has no counterpart to cuDSS, and STRUMPACK solves on the CPU | 1.5 is separate and does not block NVIDIA work |
 | AMD performance cannot be judged on the APU | Claim correctness only; seek Instinct access before tuning |
 
 ## 9. Decisions
@@ -867,6 +884,7 @@ Settled by the maintainer:
 | D13 | PR 558 merges before PR 549, which is then updated for both `main` and 558. 549 replaces the empty `ordered` region that 558 adds. |
 | D14 | Full LU matters more than ILU. GPU work starts with LU solves (`cudss`) and general dense and sparse linear algebra. ILU on the GPU, and the study of smoothers to replace it (WP 3.1), are deferred. |
 | D15 | Use vendor libraries for sparse and dense products. For sparse products, time them against an OpenMP kernel on OFT's matrices before fixing the default. |
+| D16 | After cuDSS, add GPU builds of STRUMPACK for all vendors, on one GPU and without SLATE. No other library is added to the build without the maintainer's permission. |
 
 Still open; the recommendation applies unless changed:
 
