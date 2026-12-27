@@ -2207,7 +2207,7 @@ TYPE(oft_native_matrix), POINTER :: A,A2
 TYPE(oft_native_vector), POINTER :: u,g,u2,g2
 TYPE(oft_lusolver) :: lu
 REAL(r8), ALLOCATABLE :: rhs(:,:)
-INTEGER(i4) :: i,k,n
+INTEGER(i4) :: i,j,k,n
 INTEGER(i4), PARAMETER :: nrhs(4) = [3,1,2,5]
 CHARACTER(LEN=1) :: tag
 A=>make_grid(12,1.d0); n=A%nr
@@ -2301,6 +2301,29 @@ u%v=0.d0
 CALL lu%apply(u,g)
 CALL check('cuDSS: matrix that needs row exchanges',rel_resid(A2,u%v,g%v)<1.d-10)
 CALL lu%delete
+!---Equations with very different units, set by new values: same solution
+DO i=1,A2%nnz
+  A2%lc(i)=A%lc(i)
+  A2%M(i)=A%M(i)
+END DO
+A2%kr=A%kr
+lu%A=>A2
+g2=>make_vec(n)
+g2%v=g%v
+DO k=1,2
+  u%v=0.d0
+  CALL lu%apply(u,g2)
+  CALL check('cuDSS: badly scaled rows',rel_resid(A,u%v,g%v)<1.d-12)
+  DO i=1,n
+    g2%v(i)=g%v(i)*10.d0**(8*MOD(i,3)-8)
+    DO j=A%kr(i),A%kr(i+1)-1
+      A2%M(j)=A%M(j)*10.d0**(8*MOD(i,3)-8)
+    END DO
+  END DO
+  CALL lu%update(.FALSE.)
+END DO
+CALL lu%delete
+CALL free_vec(g2)
 DEALLOCATE(rhs)
 CALL free_mat(A2)
 CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)

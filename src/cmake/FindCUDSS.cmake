@@ -6,16 +6,15 @@
 # from `CUDAToolkit_ROOT` or the `nvcc` on the current path, and must have the
 # same major version as the cuDSS build (cuDSS is released for each separately).
 #
-# cuDSS loads cuBLAS and NVRTC from the CUDA toolkit at run time, so the
-# toolkit's library folder must be on the library search path (eg.
-# `LD_LIBRARY_PATH`) unless it is known to the system.
+# cuDSS needs cuBLAS and NVRTC from the same toolkit, which are linked explicitly so
+# that they are found at run time. The NVIDIA HPC SDK keeps cuBLAS in its own folder.
 #
 # This will define the following variables
 #
 #    CUDSS_FOUND
 #    CUDSS_VERSION
 #    CUDSS_INCLUDE_DIRS (cuDSS and CUDA runtime)
-#    CUDSS_LIBRARIES (cuDSS and CUDA runtime)
+#    CUDSS_LIBRARIES (cuDSS, cuBLAS, NVRTC, and CUDA runtime)
 #
 # Author: Chris Hansen
 
@@ -33,6 +32,15 @@ find_library(CUDSS_LIBRARY
   HINTS ${OFT_CUDSS_ROOT}
   PATH_SUFFIXES lib lib64 lib/${CUDAToolkit_VERSION_MAJOR} libcudss/${CUDAToolkit_VERSION_MAJOR}
 )
+
+foreach(lib cublas nvrtc)
+  find_library(CUDSS_${lib}_LIBRARY
+    NAMES ${lib}
+    HINTS
+      ${CUDAToolkit_LIBRARY_DIR}
+      ${CUDAToolkit_LIBRARY_DIR}/../../../math_libs/${CUDAToolkit_VERSION_MAJOR}.${CUDAToolkit_VERSION_MINOR}/lib64
+  )
+endforeach()
 
 if(CUDSS_INCLUDE_DIR)
   file(STRINGS "${CUDSS_INCLUDE_DIR}/cudss.h" cudss_defines REGEX "#define[ \t]+CUDSS_(VERSION_)?(MAJOR|MINOR|PATCH)")
@@ -53,10 +61,14 @@ find_package_handle_standard_args(CUDSS
     CUDSS_INCLUDE_DIR
     CUDAToolkit_INCLUDE_DIRS
     CUDA_cudart_LIBRARY
+    CUDSS_cublas_LIBRARY
+    CUDSS_nvrtc_LIBRARY
   VERSION_VAR CUDSS_VERSION
 )
 
 if(CUDSS_FOUND)
   set(CUDSS_INCLUDE_DIRS ${CUDSS_INCLUDE_DIR} ${CUDAToolkit_INCLUDE_DIRS})
-  set(CUDSS_LIBRARIES ${CUDSS_LIBRARY} ${CUDA_cudart_LIBRARY})
+  # cuBLAS and NVRTC are only used by cuDSS, so the linker would drop them by default
+  set(CUDSS_LIBRARIES ${CUDSS_LIBRARY} "-Wl,--push-state,--no-as-needed" ${CUDSS_cublas_LIBRARY}
+    ${CUDSS_nvrtc_LIBRARY} "-Wl,--pop-state" ${CUDA_cudart_LIBRARY})
 endif()

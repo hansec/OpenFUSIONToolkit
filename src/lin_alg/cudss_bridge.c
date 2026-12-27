@@ -13,6 +13,11 @@
 * freed in any order. All calls are serialized within a process, as cuDSS does not
 * guarantee thread safety for analysis and factorization, and block-Jacobi factors and
 * applies its blocks from several threads.
+*
+* Rows and columns are scaled here before each factorization. The matching of cuDSS (which
+* also scales the matrix) is only used if pivots had to be replaced without it: for matrices
+* that do not need it, it can take much longer than all other steps, add fill, and even give
+* a wrong solution (seen for the 2D MHD Jacobian of MUG with cuDSS 1.0.0).
 *----------------------------------------------------------------------------*/
 #ifdef HAVE_CUDSS
 #include <math.h>
@@ -23,7 +28,7 @@
 #include <cuda_runtime.h>
 #include "cudss.h"
 
-/* Return values (`info`), translated to messages by `cudss_error` in oft_lu.F90 */
+/* Return values (`info`), translated to messages by `cudss_check` in oft_lu.F90 */
 #define INFO_OK 0
 #define INFO_BAD_CALL -1
 #define INFO_NO_GPU 1
@@ -31,11 +36,9 @@
 #define INFO_SINGULAR 3
 #define INFO_FAILED 4
 
-/* Pivots smaller than this (relative to the largest matrix entry) are replaced by cuDSS */
+/* Pivots smaller than this (the largest entry of the scaled matrix is about 1) are replaced by cuDSS */
 #define PIVOT_EPS_D 1.e-13
-#define PIVOT_EPS_S 1.e-5
-/* Lower bound on the condition number from which a matrix with replaced pivots is singular */
-#define SINGULAR_COND 1.e12
+#define PIVOT_EPS_S 1.e-7
 /* Number of refinement steps with `refine` (double precision only) */
 #define REFINE_STEPS 2
 
@@ -46,7 +49,9 @@ typedef struct {
     int single;                 /* Single precision (FP32) values and factors? */
     int device;                 /* CUDA device used by this solver */
     int n, nnz;                 /* Matrix size */
+    int row_perm;               /* Use matching if pivots have to be replaced without it? */
     int matching;               /* Matching used for the current analysis? */
+    double *row_scale, *col_scale; /* Scale factors for the last matrix (powers of 2) */
     int factored;               /* Are there usable factors? */
     int nperturbed;             /* Number of replaced pivots in the last factorization */
     cudaStream_t stream;
@@ -117,6 +122,7 @@ static const char *status_name(cudssStatus_t status) {
         case CUDSS_STATUS_NOT_SUPPORTED: return "not supported";
         case CUDSS_STATUS_EXECUTION_FAILED: return "execution failed";
         case CUDSS_STATUS_INTERNAL_ERROR: return "internal error";
+        case CUDSS_STATUS_IR_FAILED: return "iterative refinement failed";
         default: return "unknown status";
     }
 }
@@ -196,6 +202,8 @@ static void free_solver(cudss_factors_t *f) {
     free_matrix(f);
     if ( f->handle ) cudssDestroy(f->handle);
     if ( f->stream ) cudaStreamDestroy(f->stream);
+    free(f->row_scale);
+    free(f->col_scale);
     free(f);
 }
 
@@ -243,11 +251,97 @@ static int setup_rhs(cudss_factors_t *f, int nrhs) {
     return INFO_OK;
 }
 
-/* Send a new matrix to the device and analyze it. The values are used by the matching */
+/* Power of 2 that scales `val` to between 0.5 and 1, so that scaling does not round */
+static double scale_factor(double val) {
+    int iexp = 0;
+    if ( val == 0.0 || !isfinite(val) ) return 1.0;
+    frexp(val, &iexp);
+    return ldexp(1.0, -iexp);
+}
+
+/*
+* Scale the largest entry of each row, and then of each column, to between 0.5 and 1.
+* Returns a scaled copy of the values, to be freed by the caller
+*/
+static int scale_matrix(cudss_factors_t *f, int n, int nnz, const void *values, const int *colind,
+                        const int *rowptr, void **scaled) {
+    const double *vals_d = (const double *)values;
+    const float *vals_s = (const float *)values;
+    double amax = 0.0;
+    int nfail = 0;
+    double *rs = (double *)realloc(f->row_scale, (size_t)n*sizeof(double));
+    if ( rs ) f->row_scale = rs;
+    double *cs = (double *)realloc(f->col_scale, (size_t)n*sizeof(double));
+    if ( cs ) f->col_scale = cs;
+    *scaled = malloc((size_t)nnz*value_size(f));
+    if ( !rs || !cs || !*scaled ) {
+        fprintf(stderr, "cuDSS: not enough memory on the host\n");
+        return INFO_FAILED;
+    }
+    #pragma omp parallel for reduction(max:amax)
+    for (int i = 0; i < n; ++i) {
+        double rmax = 0.0;
+        for (int j = rowptr[i] - 1; j < rowptr[i+1] - 1; ++j) {
+            const double val = fabs(f->single ? (double)vals_s[j] : vals_d[j]);
+            if ( val > rmax ) rmax = val;
+        }
+        rs[i] = scale_factor(rmax);
+        if ( rmax > amax ) amax = rmax;
+    }
+    if ( amax == 0.0 ) {
+        fprintf(stderr, "cuDSS: all matrix values are zero\n");
+        return INFO_SINGULAR;
+    }
+    for (int i = 0; i < n; ++i) cs[i] = 0.0;
+    #pragma omp parallel reduction(+:nfail)
+    {
+        double *cmax = (double *)calloc((size_t)n, sizeof(double)); /* Of the rows of this thread */
+        if ( !cmax ) nfail++;
+        #pragma omp for
+        for (int i = 0; i < n; ++i) {
+            if ( !cmax ) continue;
+            for (int j = rowptr[i] - 1; j < rowptr[i+1] - 1; ++j) {
+                const double val = rs[i]*fabs(f->single ? (double)vals_s[j] : vals_d[j]);
+                if ( val > cmax[colind[j]-1] ) cmax[colind[j]-1] = val;
+            }
+        }
+        #pragma omp critical (oft_cudss_scale)
+        for (int i = 0; i < n; ++i) if ( cmax && cmax[i] > cs[i] ) cs[i] = cmax[i];
+        free(cmax);
+    }
+    if ( nfail > 0 ) {
+        fprintf(stderr, "cuDSS: not enough memory on the host\n");
+        return INFO_FAILED;
+    }
+    for (int i = 0; i < n; ++i) cs[i] = scale_factor(cs[i]);
+    #pragma omp parallel for
+    for (int i = 0; i < n; ++i) {
+        for (int j = rowptr[i] - 1; j < rowptr[i+1] - 1; ++j) {
+            const double fac = rs[i]*cs[colind[j]-1];
+            if ( f->single ) ((float *)*scaled)[j] = (float)(fac*vals_s[j]);
+            else ((double *)*scaled)[j] = fac*vals_d[j];
+        }
+    }
+    return INFO_OK;
+}
+
+/* Multiply the columns of `b` by the factors `scale` */
+static void scale_rhs(const cudss_factors_t *f, int nrhs, const double *scale, void *b) {
+    for (int k = 0; k < nrhs; ++k) {
+        const size_t i0 = (size_t)k*(size_t)f->n;
+        for (int i = 0; i < f->n; ++i) {
+            if ( f->single ) ((float *)b)[i0+i] = (float)(scale[i]*((float *)b)[i0+i]);
+            else ((double *)b)[i0+i] *= scale[i];
+        }
+    }
+}
+
+/* Send a new (scaled) matrix to the device and analyze it. The values are used by the matching */
 static int analyze(cudss_factors_t *f, int n, int nnz, const void *values, const int *colind,
                    const int *rowptr, int matching) {
     const cudaDataType_t vtype = f->single ? CUDA_R_32F : CUDA_R_64F;
-    const char *krend;
+    const cudssMatchingAlg_t alg = matching ? CUDSS_MATCHING_ALG_MAX_DIAG_PRODUCT : CUDSS_MATCHING_ALG_NONE;
+    const double eps = f->single ? PIVOT_EPS_S : PIVOT_EPS_D;
     int64_t mem[16] = {0};
     size_t nwritten = 0;
     double t0;
@@ -263,15 +357,14 @@ static int analyze(cudss_factors_t *f, int n, int nnz, const void *values, const
     TRY( upload(f, f->d_vals, values, (size_t)nnz*value_size(f)) );
     TRY( cudss_error(f, cudssConfigCreate(&f->config), "setup") );
     TRY( cudss_error(f, cudssDataCreate(f->handle, &f->data), "setup") );
-    krend = (const char *)f->d_kr + sizeof(int);
-    TRY( cudss_error(f, cudssMatrixCreateCsr(&f->A, n, n, nnz, f->d_kr, krend, f->d_lc, f->d_vals,
+    /* Separate row ends are not supported (NULL: rows are contiguous) */
+    TRY( cudss_error(f, cudssMatrixCreateCsr(&f->A, n, n, nnz, f->d_kr, NULL, f->d_lc, f->d_vals,
                                              CUDA_R_32I, CUDA_R_32I, vtype, CUDSS_MTYPE_GENERAL,
                                              CUDSS_MVIEW_FULL, CUDSS_BASE_ONE), "matrix setup") );
-    if ( !matching ) {
-        const cudssMatchingAlg_t alg = CUDSS_MATCHING_ALG_NONE;
-        TRY( cudss_error(f, cudssConfigSet(f->config, CUDSS_CONFIG_MATCHING_ALG, &alg, sizeof(alg)),
-                         "matching option") );
-    }
+    TRY( cudss_error(f, cudssConfigSet(f->config, CUDSS_CONFIG_MATCHING_ALG, &alg, sizeof(alg)),
+                     "matching option") );
+    TRY( cudss_error(f, cudssConfigSet(f->config, CUDSS_CONFIG_PIVOT_EPSILON, &eps, sizeof(eps)),
+                     "pivot option") );
     TRY( setup_rhs(f, 1) );
     t0 = wtime();
     TRY( run_phase(f, CUDSS_PHASE_ANALYSIS, "analysis") );
@@ -283,6 +376,8 @@ static int analyze(cudss_factors_t *f, int n, int nnz, const void *values, const
         f->mem_perm = mem[0];
         f->mem_peak = mem[1];
     }
+    if ( cudssDataGet(f->handle, f->data, CUDSS_DATA_LU_NNZ, &f->lu_nnz, sizeof(f->lu_nnz), &nwritten)
+         != CUDSS_STATUS_SUCCESS ) f->lu_nnz = 0;
     return INFO_OK;
 }
 
@@ -294,84 +389,52 @@ static int solve(cudss_factors_t *f, int nrhs, void *b, int refine) {
     TRY( setup_rhs(f, nrhs) );
     TRY( cudss_error(f, cudssConfigSet(f->config, CUDSS_CONFIG_IR_N_STEPS, &nsteps, sizeof(nsteps)),
                      "refinement option") );
+    scale_rhs(f, nrhs, f->row_scale, b);
     TRY( upload(f, f->d_b, b, nbytes) );
     t0 = wtime();
     TRY( run_phase(f, CUDSS_PHASE_SOLVE, "solve") );
     f->t_solve += wtime() - t0;
     f->nsolve++;
-    return download(f, b, f->d_x, nbytes);
+    TRY( download(f, b, f->d_x, nbytes) );
+    scale_rhs(f, nrhs, f->col_scale, b);
+    return INFO_OK;
 }
 
-/*
-* cuDSS replaces small pivots instead of reporting a singular matrix, and then returns a
-* meaningless solution. Replaced pivots alone are not an error (indefinite matrices can have
-* some), so estimate the condition number with two steps of inverse iteration.
-*/
-static int check_singular(cudss_factors_t *f, double amax) {
-    double growth = 0.0;
-    int ierr = INFO_OK;
-    double *v = (double *)malloc((size_t)f->n*sizeof(double));
-    if ( !v ) return INFO_FAILED;
-    for (int i = 0; i < f->n; ++i) v[i] = 1.0 + 0.5*sin(1.7*(double)i);
-    for (int k = 0; k < 2 && ierr == INFO_OK; ++k) {
-        double vmax = 0.0;
-        int finite = 1;
-        ierr = solve(f, 1, v, 0);
-        if ( ierr != INFO_OK ) break;
-        for (int i = 0; i < f->n; ++i) {
-            if ( !isfinite(v[i]) ) finite = 0;
-            if ( fabs(v[i]) > vmax ) vmax = fabs(v[i]);
-        }
-        growth = amax*vmax;
-        if ( !finite || growth > SINGULAR_COND ) {
-            fprintf(stderr, "cuDSS: %d pivots replaced and condition number above %.1e\n",
-                    f->nperturbed, SINGULAR_COND);
-            ierr = INFO_SINGULAR;
-        } else if ( vmax > 0.0 ) {
-            for (int i = 0; i < f->n; ++i) v[i] /= vmax;
-        }
-    }
-    free(v);
-    return ierr;
-}
-
+/* Factor the (scaled) matrix, which is on the device already after an analysis */
 static int factor(cudss_factors_t *f, const void *values, int refactor) {
-    double amax = 0.0, eps, t0;
+    double t0;
     size_t nwritten = 0;
     f->factored = 0;
-    for (int i = 0; i < f->nnz; ++i) {
-        const double val = f->single ? fabs((double)((const float *)values)[i]) : fabs(((const double *)values)[i]);
-        if ( val > amax ) amax = val;
-    }
-    if ( amax == 0.0 ) {
-        fprintf(stderr, "cuDSS: all matrix values are zero\n");
-        return INFO_SINGULAR;
-    }
-    /* The threshold is absolute. Matching also scales the matrix, otherwise do it here */
-    if ( !f->matching ) {
-        eps = amax*( f->single ? PIVOT_EPS_S : PIVOT_EPS_D );
-        TRY( cudss_error(f, cudssConfigSet(f->config, CUDSS_CONFIG_PIVOT_EPSILON, &eps, sizeof(eps)),
-                         "pivot option") );
-    }
     if ( refactor ) TRY( upload(f, f->d_vals, values, (size_t)f->nnz*value_size(f)) );
     t0 = wtime();
     TRY( run_phase(f, refactor ? CUDSS_PHASE_REFACTORIZATION : CUDSS_PHASE_FACTORIZATION, "factorization") );
     f->t_factor += wtime() - t0;
     f->nfactor++;
-    /* Statistics only, as above */
-    if ( cudssDataGet(f->handle, f->data, CUDSS_DATA_LU_NNZ, &f->lu_nnz, sizeof(f->lu_nnz), &nwritten)
-         != CUDSS_STATUS_SUCCESS ) f->lu_nnz = 0;
     TRY( cudss_error(f, cudssDataGet(f->handle, f->data, CUDSS_DATA_NPIVOTS, &f->nperturbed,
                                      sizeof(f->nperturbed), &nwritten), "pivot query") );
-    /* The pivot threshold in single precision is too large to tell singular matrices apart */
-    if ( f->nperturbed > 0 && !f->single ) TRY( check_singular(f, amax) );
     f->factored = 1;
+    return INFO_OK;
+}
+
+/* Analyze (if needed) and factor new values */
+static int setup_factors(cudss_factors_t *f, int refactor, int n, int nnz, const void *values,
+                         const int *colind, const int *rowptr, int row_perm) {
+    if ( !refactor || row_perm != f->row_perm ) {
+        refactor = 0;
+        f->row_perm = row_perm;
+        TRY( analyze(f, n, nnz, values, colind, rowptr, 0) );
+    }
+    TRY( factor(f, values, refactor) );
+    if ( f->nperturbed > 0 && row_perm && !f->matching ) {
+        TRY( analyze(f, n, nnz, values, colind, rowptr, 1) );
+        TRY( factor(f, values, 0) );
+    }
     return INFO_OK;
 }
 
 static int cudss_call(int iopt, int single, int n, int nnz, int nrhs, const void *values, const int *colind,
                       const int *rowptr, void *b, int ldb, cudss_factors_t **f_factors, int refine,
-                      int matching, int node_rank) {
+                      int row_perm, int node_rank) {
     cudss_factors_t *f = *f_factors;
     if ( iopt == 4 ) {
         free_solver(f);
@@ -389,12 +452,12 @@ static int cudss_call(int iopt, int single, int n, int nnz, int nrhs, const void
             ierr = cuda_error(f, cudaSetDevice(f->device), "GPU selection");
         }
         if ( ierr == INFO_OK && iopt == 3 && ( !f->data || n != f->n || nnz != f->nnz ) ) ierr = INFO_BAD_CALL;
-        /* Matching is part of the analysis */
-        if ( ierr == INFO_OK && ( iopt == 1 || matching != f->matching ) ) {
-            iopt = 1;
-            ierr = analyze(f, n, nnz, values, colind, rowptr, matching);
+        if ( ierr == INFO_OK ) {
+            void *scaled = NULL;
+            ierr = scale_matrix(f, n, nnz, values, colind, rowptr, &scaled);
+            if ( ierr == INFO_OK ) ierr = setup_factors(f, iopt == 3, n, nnz, scaled, colind, rowptr, row_perm);
+            free(scaled);
         }
-        if ( ierr == INFO_OK ) ierr = factor(f, values, iopt == 3);
         if ( ierr != INFO_OK ) {
             free_solver(f);
             *f_factors = NULL;
@@ -424,7 +487,7 @@ static int cudss_call(int iopt, int single, int n, int nnz, int nrhs, const void
 *      = 1, analyze and factor a matrix (new pattern)
 *      = 2, solve with the existing factors
 *      = 3, factor new values with the same pattern, reusing the analysis (and its
-*           matching and scaling, unless `matching` has changed)
+*           matching, if any, unless `row_perm` has changed)
 *      = 4, free all storage
 *
 * values, colind, rowptr (input)
@@ -440,8 +503,8 @@ static int cudss_call(int iopt, int single, int n, int nnz, int nrhs, const void
 *      Perform iterative refinement? Ignored in single precision, where cuDSS would compute
 *      the residual in single precision as well.
 *
-* matching (input) int
-*      Permute large entries to the diagonal, and scale the matrix, before factorization?
+* row_perm (input) int
+*      Permute large entries to the diagonal if pivots have to be replaced without this?
 *
 * node_rank (input) int
 *      Rank of this process on its node, used to share out the GPUs
@@ -450,17 +513,17 @@ static int cudss_call(int iopt, int single, int n, int nnz, int nrhs, const void
 *      0 if successful, otherwise one of the INFO_* values. Details are printed.
 */
 void oft_cudss_dgssv_c(int iopt, int n, int nnz, int nrhs, double *values, int *colind, int *rowptr,
-                       double *b, int ldb, cudss_factors_t **f_factors, int refine, int matching,
+                       double *b, int ldb, cudss_factors_t **f_factors, int refine, int row_perm,
                        int node_rank, int *info) {
     #pragma omp critical (oft_cudss)
-    *info = cudss_call(iopt, 0, n, nnz, nrhs, values, colind, rowptr, b, ldb, f_factors, refine, matching, node_rank);
+    *info = cudss_call(iopt, 0, n, nnz, nrhs, values, colind, rowptr, b, ldb, f_factors, refine, row_perm, node_rank);
 }
 
 void oft_cudss_sgssv_c(int iopt, int n, int nnz, int nrhs, float *values, int *colind, int *rowptr,
-                       float *b, int ldb, cudss_factors_t **f_factors, int refine, int matching,
+                       float *b, int ldb, cudss_factors_t **f_factors, int refine, int row_perm,
                        int node_rank, int *info) {
     #pragma omp critical (oft_cudss)
-    *info = cudss_call(iopt, 1, n, nnz, nrhs, values, colind, rowptr, b, ldb, f_factors, refine, matching, node_rank);
+    *info = cudss_call(iopt, 1, n, nnz, nrhs, values, colind, rowptr, b, ldb, f_factors, refine, row_perm, node_rank);
 }
 
 /*

@@ -225,12 +225,15 @@ END TYPE strumpack_struc
 !! address in `owner`), and a copy of a solver starts again without one.
 !!
 !! @note A refactorization with the same non-zero pattern (`update(.FALSE.)`) reuses the
-!! ordering, matching and scaling of the last full factorization. cuDSS only pivots within
-!! blocks, so after large changes in matrix values a full factorization (`update(.TRUE.)`)
-!! can be needed for an accurate solution. A new pattern is detected automatically.
+!! ordering of the last full factorization, and its row permutation if there is one. Rows
+!! and columns are always scaled anew. cuDSS only pivots within blocks: if pivots are too
+!! small and `row_perm` is set, the analysis is repeated with a row permutation (matching and
+!! scaling), which is then kept until the next full factorization. A new pattern is detected
+!! automatically.
 !------------------------------------------------------------------------------
 TYPE :: cudss_struc
   LOGICAL :: verbose = .FALSE. !< Print factor size, memory use and times?
+  REAL(r8) :: amax = 0.d0 !< Largest magnitude in the last factored matrix
   TYPE(C_PTR) :: f_factors = C_NULL_PTR !< cuDSS solver handle
   TYPE(C_PTR) :: owner = C_NULL_PTR !< Address of the structure that created `f_factors`
 END TYPE cudss_struc
@@ -313,7 +316,7 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_lusolver
   LOGICAL :: distributed = .FALSE.
   !> Permute rows to place large entries on the diagonal before factorization ("superd" [MC64],
   !! "strumpack" [MC64 matching and scaling], "mkl" [weighted matching and scaling, `iparm(11)` and `iparm(13)`],
-  !! "cudss" [matching and scaling],
+  !! "cudss" [matching and scaling, only if pivots are too small without it],
   !! and "mumps" [`ICNTL(6)`] only).
   !! Disabling the row permutation is often advantageous when the solver is used as a preconditioner.
   LOGICAL(kind=c_bool) :: row_perm = .TRUE.
@@ -811,7 +814,7 @@ INTERFACE
 !> Interface to double-precision sparse LU factorization from NVIDIA cuDSS
 !------------------------------------------------------------------------------
   SUBROUTINE oft_cudss_dgssv(iopt,n,nnz,nrhs,values,colind,rowptr,b,ldb, &
-    f_factors,refine,matching,node_rank,info) BIND(C,NAME="oft_cudss_dgssv_c")
+    f_factors,refine,row_perm,node_rank,info) BIND(C,NAME="oft_cudss_dgssv_c")
   IMPORT c_int, c_double, c_ptr
   INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> analyze and factor a new matrix,
   !! 2 -> solve, 3 -> factor new values with the same non-zero pattern, 4 -> free all storage)
@@ -825,7 +828,7 @@ INTERFACE
   REAL(c_double), DIMENSION(ldb,nrhs), INTENT(inout) :: b !< Right hand side -> overwritten with solution [ldb,nrhs]
   TYPE(c_ptr), INTENT(inout) :: f_factors !< cuDSS solver handle
   INTEGER(c_int), VALUE, INTENT(in) :: refine !< Perform iterative refinement? (ignored in single precision)
-  INTEGER(c_int), VALUE, INTENT(in) :: matching !< Permute large entries to the diagonal and scale the matrix?
+  INTEGER(c_int), VALUE, INTENT(in) :: row_perm !< Permute large entries to the diagonal if pivots are too small without it?
   INTEGER(c_int), VALUE, INTENT(in) :: node_rank !< Rank of this process on its node (selects the GPU)
   INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success, see @ref cudss_check)
   END SUBROUTINE oft_cudss_dgssv
@@ -833,7 +836,7 @@ INTERFACE
 !> Interface to single-precision sparse LU factorization from NVIDIA cuDSS
 !------------------------------------------------------------------------------
   SUBROUTINE oft_cudss_sgssv(iopt,n,nnz,nrhs,values,colind,rowptr,b,ldb, &
-    f_factors,refine,matching,node_rank,info) BIND(C,NAME="oft_cudss_sgssv_c")
+    f_factors,refine,row_perm,node_rank,info) BIND(C,NAME="oft_cudss_sgssv_c")
   IMPORT c_int, c_float, c_ptr
   INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> analyze and factor a new matrix,
   !! 2 -> solve, 3 -> factor new values with the same non-zero pattern, 4 -> free all storage)
@@ -847,7 +850,7 @@ INTERFACE
   REAL(c_float), DIMENSION(ldb,nrhs), INTENT(inout) :: b !< Right hand side -> overwritten with solution [ldb,nrhs]
   TYPE(c_ptr), INTENT(inout) :: f_factors !< cuDSS solver handle
   INTEGER(c_int), VALUE, INTENT(in) :: refine !< Perform iterative refinement? (ignored in single precision)
-  INTEGER(c_int), VALUE, INTENT(in) :: matching !< Permute large entries to the diagonal and scale the matrix?
+  INTEGER(c_int), VALUE, INTENT(in) :: row_perm !< Permute large entries to the diagonal if pivots are too small without it?
   INTEGER(c_int), VALUE, INTENT(in) :: node_rank !< Rank of this process on its node (selects the GPU)
   INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success, see @ref cudss_check)
   END SUBROUTINE oft_cudss_sgssv
@@ -957,7 +960,7 @@ LOGICAL :: graph_changed
 REAL(r4) :: r4_dummy(1)
 REAL(r4), ALLOCATABLE, DIMENSION(:) :: mat_vals_r4
 REAL(r4), ALLOCATABLE, DIMENSION(:,:) :: vals_r4
-REAL(r8) :: sol_scale
+REAL(r8) :: sol_scale,amax
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: b_scale
 REAL(r8), POINTER, DIMENSION(:) :: csc_vals,vtmp
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: mat_vals !< Matrix values (`M` or `Mfull`, contiguous: passed to explicit-shape arguments without copies)
@@ -1481,22 +1484,28 @@ CASE("superd")
       END IF
       CALL cudss_check('Factorization',ierr)
       CALL cudss_claim(self%cudss_struct)
+      amax=0.d0
+      !$omp parallel do reduction(max:amax) if(.NOT.omp_in_parallel())
+      DO i=1,A_native%nnz
+        amax=MAX(amax,ABS(mat_vals(i)))
+      END DO
+      self%cudss_struct%amax=amax
       IF(mode==1)CALL lu_key_set(self%cudss_key,A_native)
       IF(self%cudss_struct%verbose)CALL cudss_report(self%cudss_struct,A_native%nr,A_native%nnz)
       self%refactor=.FALSE.
       self%update_graph=.FALSE.
     END IF
     mode=2
-    IF(self%factor_single)THEN
-      IF(self%iter_refine)THEN
-        !---Refined below, once the solution is back in double precision
-        ALLOCATE(b(A_native%nr,nrhs))
-        DO j=1,nrhs
-          DO i=1,A_native%nr
-            b(i,j)=vals(i,j)
-          END DO
+    !---Keep the RHS for refinement (FP32, below) or the check of the solution (FP64)
+    IF(self%iter_refine.OR.(.NOT.self%factor_single))THEN
+      ALLOCATE(b(A_native%nr,nrhs))
+      DO j=1,nrhs
+        DO i=1,A_native%nr
+          b(i,j)=vals(i,j)
         END DO
-      END IF
+      END DO
+    END IF
+    IF(self%factor_single)THEN
       CALL oft_cudss_sgssv(mode,A_native%nr,A_native%nnz,nrhs,r4_dummy,A_native%lc,A_native%kr, &
         vals_r4,ldb,self%cudss_struct%f_factors,0,MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
     ELSE
@@ -1505,6 +1514,10 @@ CASE("superd")
         MERGE(1,0,LOGICAL(self%row_perm)),oft_env%node_rank,ierr)
     END IF
     CALL cudss_check('Solve',ierr)
+    IF(.NOT.self%factor_single)THEN
+      CALL cudss_check_singular(self%cudss_struct,A_native,mat_vals,nrhs,b,vals)
+      DEALLOCATE(b)
+    END IF
 #else
     CALL oft_abort('OFT not compiled with cuDSS','lusolver_apply',__FILE__)
 #endif
@@ -1895,6 +1908,46 @@ SELECT CASE(info)
     CALL oft_abort(stage//' failed (cuDSS)','cudss_check',__FILE__)
 END SELECT
 END SUBROUTINE cudss_check
+!------------------------------------------------------------------------------
+!> Stop if double-precision solutions from cuDSS show that the matrix is singular
+!!
+!! cuDSS does not report singular matrices: small pivots are replaced, or kept if they are just
+!! above its threshold. Solutions are then dominated by the null space, so they are very large
+!! and do not satisfy the equations at all. The residual is only computed for large solutions
+!! and if pivots were replaced.
+!! A solution that exists in spite of a singular matrix is accepted.
+!------------------------------------------------------------------------------
+SUBROUTINE cudss_check_singular(cstruct,A_native,mat_vals,nrhs,b,x)
+TYPE(cudss_struc), INTENT(in) :: cstruct !< cuDSS information
+CLASS(oft_native_matrix), INTENT(in) :: A_native !< Factored matrix
+REAL(r8), CONTIGUOUS, INTENT(in) :: mat_vals(:) !< Matrix values
+INTEGER(i4), INTENT(in) :: nrhs !< Number of RHS
+REAL(r8), CONTIGUOUS, INTENT(in) :: b(:,:) !< Right hand sides
+REAL(r8), CONTIGUOUS, INTENT(in) :: x(:,:) !< Solutions
+REAL(r8), PARAMETER :: max_growth = 1.d12 !< Size of `A*x` relative to `b` from which to compute the residual
+REAL(r8), PARAMETER :: max_resid = 1.d-1 !< Residual relative to `b` of a meaningless solution
+INTEGER(i4) :: i,j,k
+REAL(r8) :: tmp,bmax,xmax,rmax,stats(12)
+CALL oft_cudss_stats(cstruct%f_factors,stats)
+DO k=1,nrhs
+  bmax=0.d0
+  xmax=0.d0
+  DO i=1,A_native%nr
+    bmax=MAX(bmax,ABS(b(i,k)))
+    xmax=MAX(xmax,ABS(x(i,k)))
+  END DO
+  IF((cstruct%amax*xmax<=max_growth*bmax).AND.(stats(4)==0.d0))CYCLE
+  rmax=0.d0
+  DO i=1,A_native%nr
+    tmp=b(i,k)
+    DO j=A_native%kr(i),A_native%kr(i+1)-1
+      tmp=tmp-mat_vals(j)*x(A_native%lc(j),k)
+    END DO
+    rmax=MAX(rmax,ABS(tmp))
+  END DO
+  IF(rmax>max_resid*bmax)CALL cudss_check('Solve',3)
+END DO
+END SUBROUTINE cudss_check_singular
 !------------------------------------------------------------------------------
 !> Check if the cuDSS handle of a structure was created by it (or there is none)
 !!
