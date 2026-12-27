@@ -593,13 +593,14 @@ inverse is 16N^2 bytes, or 40 GB at N = 50,000.
 
 - NVIDIA: `STRUMPACK_USE_CUDA` needs `nvcc`, cuBLAS and cuSOLVER, all in the CUDA toolkit. AMD:
   `STRUMPACK_USE_HIP` needs a HIP compiler, hipBLAS, hipSPARSE, rocBLAS, rocSOLVER and rocPRIM, all part
-  of ROCm. Check that they are installed. MAGMA, KBLAS and SLATE are optional and stay off. SLATE is only
+  of ROCm. Check that they are installed. MAGMA, KBLAS and SLATE are optional and stay off in OFT's build. SLATE is only
   for distributed factorization on several GPUs.
 - For general LU, where the solve runs depends on MAGMA. Without it (`FrontGPU`), the factorization runs on
   the GPU, but the factors are copied back and the solves run on the CPU. With MAGMA (`FrontMAGMA`), the
   solves run on the GPU too if the factors fit there. This matters where one factorization serves many
   solves, as in MUG. Time factor and solve separately, for the number of solves MUG really does.
-- MAGMA would be a new library, for NVIDIA or AMD. It needs the maintainer's permission (D16).
+- MAGMA would be a new library. The maintainer approved MAGMA 2.10.0 for the comparison below only, built
+  separately. Adding it to `build_libs.py` or OFT's build needs a new decision (D16).
 - Matrices and vectors are passed in host memory. If a factorization does not fit on the GPU, STRUMPACK
   splits it into parts, so larger problems than with a plain GPU solver may work.
 - The GPU is on by default in GPU builds. OFT must turn it off when offload is off, and block-Jacobi must
@@ -616,7 +617,7 @@ has been run yet):
   `DiagInv=YES`, LAPACK, and the `pdgssvx` or `pdgssvx3d` driver. NVSHMEM and MAGMA are optional and stay off.
 - OFT cannot use this now. It builds 8.2.1, whose GPU solve is real FP64 only and behind a compile-time flag,
   and its normal `superd` solves call `pdgssvx_ABglobal`, which has no GPU solve in 9.4.0 either.
-- Build both libraries outside OFT's own library tree. Write out real MUG matrices (rayleigh_taylor_2d, and
+- Build both libraries outside OFT's own library tree, STRUMPACK once with and once without MAGMA. Write out real MUG matrices (rayleigh_taylor_2d, and
   a per-field block of a 3D case) and run each library with a small driver. Use the same matrices for cuDSS.
 - Report analysis, factorization, refactorization with the same pattern, and one solve, each on its own, with
   accuracy and GPU memory. Also give the total for one factorization plus the number of solves MUG does.
@@ -911,7 +912,7 @@ Settled by the maintainer:
 | D13 | PR 558 merges before PR 549, which is then updated for both `main` and 558. 549 replaces the empty `ordered` region that 558 adds. |
 | D14 | Full LU matters more than ILU. GPU work starts with LU solves (`cudss`) and general dense and sparse linear algebra. ILU on the GPU, and the study of smoothers to replace it (WP 3.1), are deferred. |
 | D15 | Use vendor libraries for sparse and dense products. For sparse products, time them against an OpenMP kernel on OFT's matrices before fixing the default. |
-| D16 | After cuDSS, add GPU builds of STRUMPACK for all vendors, on one GPU and without SLATE. Compare with SuperLU_DIST 9.4.0 first. No other library is added to the build without the maintainer's permission. |
+| D16 | After cuDSS, add GPU builds of STRUMPACK for all vendors, on one GPU and without SLATE. Compare with SuperLU_DIST 9.4.0 first, with MAGMA allowed in that comparison only. No other library is added to the build without the maintainer's permission. |
 
 Still open; the recommendation applies unless changed:
 
