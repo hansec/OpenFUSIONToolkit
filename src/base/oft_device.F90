@@ -201,6 +201,17 @@ INTERFACE
   END FUNCTION oft_dev_download_c
 END INTERFACE
 #endif
+#ifdef OFT_GPU_NVIDIA
+INTERFACE
+!------------------------------------------------------------------------------
+!> Return unused memory held by the NVHPC runtime to the GPU
+!------------------------------------------------------------------------------
+  SUBROUTINE acc_clear_freelists() BIND(C,NAME="acc_clear_freelists")
+  END SUBROUTINE acc_clear_freelists
+END INTERFACE
+!> Arrays with at least this size in bytes are returned to the GPU when they are freed
+INTEGER(c_size_t), PARAMETER :: dev_return_size = 67108864_c_size_t
+#endif
 REAL(r8), TARGET :: dev_empty(1) = 0.d0 !< Address used for arrays without entries
 PUBLIC oft_dev_create, oft_dev_delete, oft_dev_reset, oft_dev_get, oft_dev_use, oft_dev_to_device, &
   oft_dev_to_host, oft_dev_device_changed, oft_dev_host_changed, oft_dev_reset_stats
@@ -242,6 +253,11 @@ IF(.NOT.C_ASSOCIATED(self%dev))CALL oft_abort('Device memory allocation failed',
 END SUBROUTINE dev_mem_alloc
 !------------------------------------------------------------------------------
 !> Free the device memory of a host array
+!!
+!! The NVHPC runtime (26.5 to 26.11) keeps freed memory for its own later use, where cuDSS, cuSOLVER and
+!! other libraries cannot allocate it. Its environment variables do not change this, so
+!! memory of large arrays is returned explicitly, which takes about 20 ms. Small arrays (eg. vectors)
+!! are left to the runtime, as they are created and deleted often.
 !------------------------------------------------------------------------------
 SUBROUTINE dev_mem_free(self)
 TYPE(oft_dev_array), INTENT(in) :: self !< Device array
@@ -249,6 +265,13 @@ TYPE(oft_dev_array), INTENT(in) :: self !< Device array
 INTEGER(i4), POINTER, CONTIGUOUS :: words(:)
 CALL dev_words(self%host,self%nbytes,words)
 CALL dev_map_delete(SIZE(words,KIND=i8),words)
+#ifdef OFT_GPU_NVIDIA
+IF(self%nbytes>=dev_return_size)THEN
+  !$omp critical (oft_dev_update)
+  CALL acc_clear_freelists()
+  !$omp end critical (oft_dev_update)
+END IF
+#endif
 #else
 CALL oft_dev_free_c(self%host,self%dev)
 #endif
@@ -367,7 +390,7 @@ TYPE(oft_dev_array), TARGET, INTENT(inout) :: self !< Device array
 INTEGER(i4), POINTER, CONTIGUOUS, INTENT(in) :: host(:) !< Host array
 IF(.NOT.oft_env%use_gpu)RETURN
 IF(.NOT.ASSOCIATED(host))CALL oft_abort('Host array is not allocated','oft_dev_create',__FILE__)
-IF(SIZE(host)>0)THEN
+IF(SIZE(host,KIND=i8)>0)THEN
   CALL dev_create(self,C_LOC(host),SIZE(host,KIND=c_size_t)*4_c_size_t)
 ELSE
   CALL dev_create(self,C_LOC(dev_empty),0_c_size_t)
@@ -381,7 +404,7 @@ TYPE(oft_dev_array), TARGET, INTENT(inout) :: self !< Device array
 REAL(r8), POINTER, CONTIGUOUS, INTENT(in) :: host(:) !< Host array
 IF(.NOT.oft_env%use_gpu)RETURN
 IF(.NOT.ASSOCIATED(host))CALL oft_abort('Host array is not allocated','oft_dev_create',__FILE__)
-IF(SIZE(host)>0)THEN
+IF(SIZE(host,KIND=i8)>0)THEN
   CALL dev_create(self,C_LOC(host),SIZE(host,KIND=c_size_t)*8_c_size_t)
 ELSE
   CALL dev_create(self,C_LOC(dev_empty),0_c_size_t)
@@ -395,7 +418,7 @@ TYPE(oft_dev_array), TARGET, INTENT(inout) :: self !< Device array
 COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(in) :: host(:) !< Host array
 IF(.NOT.oft_env%use_gpu)RETURN
 IF(.NOT.ASSOCIATED(host))CALL oft_abort('Host array is not allocated','oft_dev_create',__FILE__)
-IF(SIZE(host)>0)THEN
+IF(SIZE(host,KIND=i8)>0)THEN
   CALL dev_create(self,C_LOC(host),SIZE(host,KIND=c_size_t)*16_c_size_t)
 ELSE
   CALL dev_create(self,C_LOC(dev_empty),0_c_size_t)
