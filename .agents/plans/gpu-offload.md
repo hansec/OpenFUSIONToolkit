@@ -1,9 +1,10 @@
 # GPU offload plan for OFT
 
-Status, 26 December 2026: **WPs 0.1 (groundwork), 0.2 (compiler probes, NVIDIA and AMD) and 0.3 (CPU
+Status, 27 December 2026: **WPs 0.1 (groundwork), 0.2 (compiler probes, NVIDIA and AMD) and 0.3 (CPU
 baselines) are done. The first CPU improvements (C1, C2) and
-the NVHPC fixes (WP 0.5) are in open PRs, as is WP 0.1, tested on three machines. No OFT kernel runs on a GPU
-yet.** Surveyed at commit `c6cae5d5`; line numbers refer
+the NVHPC fixes (WP 0.5) are in open PRs, as is WP 0.1, tested on three machines. On the A100, the sparse and dense
+products, the dense factorizations and `cudss` work and pass their tests (WPs 1.1b, 1.2, 1.4 and the library part of
+1.3), on branches that are not reviewed or combined yet. Results are at the end of Stage 1.** Surveyed at commit `c6cae5d5`; line numbers refer
 to that commit.
 
 | PR | Content | State |
@@ -329,7 +330,7 @@ now. Tested with ROCm 10.2.0 (LLVM 24.0.0git, `-fopenmp-targets=x86_64-unknown-l
 | Dense matvec, multi-RHS | Vendor BLAS | Mature and simple to call |
 | Dense Cholesky, LU, inverse | Vendor LAPACK | Not worth writing |
 | Sparse LU, NVIDIA | cuDSS | Refactorization, FP32/FP64, real and complex |
-| Sparse LU, other vendors and comparison with cuDSS | STRUMPACK or SuperLU_DIST 9.4 on one GPU, chosen by the comparison in 1.5 (D16) | Both support NVIDIA and AMD. SuperLU_DIST can also solve on the GPU; STRUMPACK can only with MAGMA. rocSOLVER refactorization needs factors computed elsewhere first, eg. by UMFPACK |
+| Sparse LU, AMD | Open: STRUMPACK, SuperLU_DIST 9.4 or rocSOLVER refactorization, to be timed on AMD (1.5, D16). On the A100, both libraries were slower than PARDISO on the CPU | Both support NVIDIA and AMD. SuperLU_DIST can also solve on the GPU; STRUMPACK can only with MAGMA. rocSOLVER refactorization needs factors computed elsewhere first, eg. by UMFPACK |
 | ILU(0) | Stays on the CPU; GPU blocks use full LU (D14) | Sequential dependencies |
 | HODLR matvec and preconditioner | OpenMP over packed blocks; MAGMA batched only if clearly faster | Avoids a new dependency |
 | ACA+ compression | Stay on CPU | Sequential pivoting per block |
@@ -357,7 +358,12 @@ now. Tested with ROCm 10.2.0 (LLVM 24.0.0git, `-fopenmp-targets=x86_64-unknown-l
    kernel, or one kernel per vector.
 8. Do not let a kernel fall back to the CPU inside a CPU parallel region; choose the CPU code path
    before the kernel is reached. AMD's OpenMP runtime can crash there (section 4).
-9. Follow `AGENTS.md` (uppercase keywords, explicit KIND, Doxygen, ASCII). Never edit
+9. Put kernels in modules that use only `oft_local`. nvfortran does not compile a `target` region if a
+   `threadprivate` variable is visible in its scope, even if it is not used there (TPR #31776, seen with
+   26.5, 26.9 and 26.11). `oft_base` and the FE and physics modules have such variables.
+10. Give complex scalars that a kernel reads `map(to: a)`. As `firstprivate`, the default, their value is
+   wrong on the device with the same nvfortran versions, usually without an error.
+11. Follow `AGENTS.md` (uppercase keywords, explicit KIND, Doxygen, ASCII). Never edit
    `src/ext_libs/`.
 
 ### 3.6 Direct access to native storage
@@ -609,8 +615,8 @@ inverse is 16N^2 bytes, or 40 GB at N = 50,000.
 - `FindOFT_STRUMPACK.cmake` rejects all GPU builds today. Accept CUDA and HIP and link their libraries;
   keep rejecting SLATE, MAGMA and KBLAS. `build_libs.py` gets an option that is off by default.
 
-**SuperLU_DIST comparison in 1.5**, before any change to OFT (from the source and README of 9.4.0; nothing
-has been run yet):
+**SuperLU_DIST comparison in 1.5**, before any change to OFT (written from the source and README of 9.4.0. The
+NVIDIA part is done; see the results below):
 
 - 9.4.0 can solve on the GPU for real and complex FP32 and FP64, with CUDA or HIP, and keeps the factors
   there. The vectors are copied for each solve. It is off by default and needs `SUPERLU_ACC_SOLVE=1`,
@@ -645,6 +651,52 @@ has been run yet):
   the CPU until 5.5.
 
 If either misses, profile and report before starting dependent work.
+
+**Results on the A100, 27 December 2026.** From the reports of the two work sessions; the code is not reviewed
+yet. NVHPC 26.9, GCC 13.3, OpenBLAS 0.3.33, cuDSS 1.0.0. Another user's 30-core job ran during the CPU timings.
+
+*Kernels.* Times in ms, best CPU time at 1 to 32 threads:
+
+| Real sparse product (rows / nonzeros) | CPU | cuSPARSE, host vectors | cuSPARSE, device vectors | OpenMP kernel, device vectors |
+|---|---|---|---|---|
+| Spheromak_tilt (285k / 31.1M) | 4.9 | 0.75 | 0.30 | 3.0 |
+| slab_recon (342k / 26.6M) | 4.2 | 0.76 | 0.26 | 2.6 |
+| rayleigh_taylor_2d (260k / 21.0M) | 3.3 | 0.63 | 0.21 | 1.8 |
+| slab_recon, small (52k / 1.5M) | 0.05 | 0.16 | 0.035 | 0.047 |
+
+- cuSPARSE is the default (D15). Below about 1.5M nonzeros the GPU loses with host vectors, but the size
+  threshold is 0 now. Set a useful default.
+- Dense at 21,971 unknowns: product 2.8 ms (40 ms on 32 threads), Cholesky factor plus inverse 1.2 s without
+  transfers (14.9 s).
+- ThinCurr gate: reachable if at least 57% of the 23.8 s outside the factorization is dense products *(estimate)*.
+  Not run yet; it needs 1.3 connected to ThinCurr.
+- The NVHPC runtime keeps freed GPU memory for its own use, so cuDSS and other libraries may run out early. Test this
+  when both are in one build.
+
+*`cudss`.* The gate is met: 0.074 s of LU per step on rayleigh_taylor_2d, against about 0.165 s for MKL PARDISO (30
+threads) and 1.08 s for UMFPACK (8 threads). It was measured without PR 549, where whole steps take 4 to 5 s
+and do not get faster. The per-field blocks of the 3D cases need at most 2.4 GB in FP64, which settles the risk in
+section 8 at p = 2, not at p = 3.
+
+*Comparison for 1.5.* Seconds for one refactorization plus the solves MUG does with it, vectors on the host, largest block
+of the 3D cases, best settings of each library:
+
+| Library | rayleigh_taylor_2d, 21 solves | Spheromak_tilt, 1,600 solves | slab_recon, 475 solves |
+|---|---|---|---|
+| cuDSS | 0.14 | 3.8 | 1.2 |
+| PARDISO, 16 threads | 0.61 | 20.7 | 5.4 |
+| STRUMPACK, GPU, with MAGMA | 1.08 | 36.9 | 14.1 |
+| STRUMPACK, GPU | 1.55 | 42.3 | 13.0 |
+| STRUMPACK, CPU | 1.57 | 48.0 | 15.1 |
+| SuperLU_DIST, GPU | 5.3 | 35.8 | 11.0 |
+| SuperLU_DIST, CPU | 5.4 | 47.1 | 16.5 |
+| UMFPACK | 4.3 | 232 | 52 |
+
+- Row matching, the default in cuDSS, STRUMPACK and SuperLU_DIST, fails or gives wrong answers on the 2D matrix. Check
+  the residual with every library.
+- The GPU gains STRUMPACK 1.1 to 1.5x over its own CPU version, and SuperLU_DIST 1.0 to 1.5x. With MAGMA, STRUMPACK
+  uses the GPU for about a third of the solve time.
+- Not tested: FP32, several right-hand sides, AMD, and STRUMPACK or SuperLU_DIST inside MUG.
 
 ### Stage 2: ThinCurr
 
@@ -921,6 +973,7 @@ Still open; the recommendation applies unless changed:
 | D3 | Does ThinCurr or MUG lead? | ThinCurr direct (1.1-1.3) and `cudss` (1.4) in parallel |
 | D4 | May the MUG examples use LU blocks if WP 3.3 shows they are better? | Yes, as an option; keep ILU as the default on the CPU |
 | D6 | Are the revised gate values acceptable? | Use as written (Stages 1, 2, 3 and 5 changed after the baselines), and update the CPU numbers after C1, C2 and PR 549 |
+| D17 | Which sparse LU packages get GPU builds, after the comparison in 1.5? | `cudss` only on NVIDIA. Decide on STRUMPACK's GPU build for AMD after timing it there next to SuperLU_DIST and the rocSOLVER route |
 | D8 | May WPs 4.1, 4.2 and 5.1 start beside Stage 3? | Yes, once PR 457 is merged |
 
 ## 10. Sources
