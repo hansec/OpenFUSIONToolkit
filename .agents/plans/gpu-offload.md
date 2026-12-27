@@ -308,14 +308,17 @@ WP 0.1 provides `none` and `shadow`. Limits of the module that later packages mu
 - The Python `OFT_env` cannot turn offload on yet.
 
 `shadow` finds missing transfers but does not run the `map` and `target update` statements themselves.
-Two additions are planned:
+Runs on a real GPU check those. To make mistakes visible there, filling stale copies with NaN moves
+from the C code of `shadow` to `oft_device.F90`, as a debug option for every backend.
 
-- Filling stale copies with NaN moves from the C code of `shadow` to `oft_device.F90`, as a debug option
-  for every backend, so runs on a real GPU can use it too.
-- LLVM can offload to the host CPU on Linux with separate memory (its host plugin uses its own `malloc`
-  and `memcpy`), which would check the OpenMP statements without a GPU. It does not fill stale data,
-  host addresses stay valid in device code, and it runs one team. Whether it works from Fortran is being
-  tested with the ROCm compilers. `shadow` stays for macOS and GCC, where this is not available.
+LLVM can also offload to the host CPU on Linux with separate memory, but this cannot replace `shadow`
+now. Tested with ROCm 10.2.0 (LLVM 24.0.0git, `-fopenmp-targets=x86_64-unknown-linux-gnu`):
+
+- C kernels and Fortran data statements work, with separate copies. Fortran kernels do not link
+  (`__kmpc_target_init` undefined), because flang generates GPU-style kernels for the CPU.
+- With kernels in C, missing updates and wrong map directions gave wrong results, or NaN with the fill.
+  Host pointers used in device code were not reliably caught, and neither was a missing `enter data`.
+- It is not available on macOS or with GCC. Try it again when flang can link such kernels.
 
 ### 3.4 OpenMP versus library, by area
 
