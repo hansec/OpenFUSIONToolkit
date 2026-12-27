@@ -329,7 +329,7 @@ now. Tested with ROCm 10.2.0 (LLVM 24.0.0git, `-fopenmp-targets=x86_64-unknown-l
 | Dense matvec, multi-RHS | Vendor BLAS | Mature and simple to call |
 | Dense Cholesky, LU, inverse | Vendor LAPACK | Not worth writing |
 | Sparse LU, NVIDIA | cuDSS | Refactorization, FP32/FP64, real and complex |
-| Sparse LU, other vendors and comparison with cuDSS | STRUMPACK GPU build on one GPU (D16) | Same package for NVIDIA and AMD. rocSOLVER refactorization needs factors computed elsewhere first |
+| Sparse LU, other vendors and comparison with cuDSS | STRUMPACK or SuperLU_DIST 9.4 on one GPU, chosen by the comparison in 1.5 (D16) | Both support NVIDIA and AMD. Only SuperLU_DIST also solves on the GPU. rocSOLVER refactorization needs factors computed elsewhere first |
 | ILU(0) | Stays on the CPU; GPU blocks use full LU (D14) | Sequential dependencies |
 | HODLR matvec and preconditioner | OpenMP over packed blocks; MAGMA batched only if clearly faster | Avoids a new dependency |
 | ACA+ compression | Stay on CPU | Sequential pivoting per block |
@@ -576,7 +576,7 @@ This is the "matvec and LU on the GPU, GMRES on the CPU" step.
 | 1.2 | Dense matvec, single and multi-RHS | `native_la.F90` dense types, bridge | H, then N/A | S | 1.1b |
 | 1.3 | Dense Cholesky, LU and inverse; use in ThinCurr direct time-dependent and frequency solvers | `oft_lu.F90`, `thin_wall_solvers.F90` | H, then N/A | M | 1.2 |
 | 1.4 | `oft_lusolver` package `cudss`: analysis once per pattern, refactorization on `refactor`, FP32 with refinement, multi-RHS | `oft_lu.F90`, `cudss_bridge.c`, `cmake/FindCUDSS.cmake` | N | M | 0.1 |
-| 1.5 | GPU builds of STRUMPACK for NVIDIA (CUDA) and AMD (HIP), one GPU, no SLATE; compare with cuDSS and CPU STRUMPACK | `FindOFT_STRUMPACK.cmake`, `build_libs.py`, `strumpack_bridge.cxx`, `oft_lu.F90` | N, then A | M | 1.4 |
+| 1.5 | First time STRUMPACK 8.1.0 and SuperLU_DIST 9.4.0 on their own on one GPU, against cuDSS and the CPU. Then GPU builds of STRUMPACK for NVIDIA (CUDA) and AMD (HIP), no SLATE | `FindOFT_STRUMPACK.cmake`, `build_libs.py`, `strumpack_bridge.cxx`, `oft_lu.F90` | N, then A | M | 1.4 |
 
 Why host vectors are acceptable here *(estimate)*: a product moves 16 bytes per row over the
 bus, while an FP64 CSR product with 4-byte columns reads about 12 bytes per nonzero from
@@ -605,6 +605,22 @@ inverse is 16N^2 bytes, or 40 GB at N = 50,000.
   MPI are not distributed over GPUs.
 - `FindOFT_STRUMPACK.cmake` rejects all GPU builds today. Accept CUDA and HIP and link their libraries;
   keep rejecting SLATE, MAGMA and KBLAS. `build_libs.py` gets an option that is off by default.
+
+**SuperLU_DIST comparison in 1.5**, before any change to OFT (from the source and README of 9.4.0; nothing
+has been run yet):
+
+- 9.4.0 can solve on the GPU for real and complex FP32 and FP64, with CUDA or HIP, and keeps the factors
+  there. The vectors are copied for each solve. It is off by default and needs `SUPERLU_ACC_SOLVE=1`,
+  `DiagInv=YES`, LAPACK, and the `pdgssvx` or `pdgssvx3d` driver. NVSHMEM and MAGMA are optional and stay off.
+- OFT cannot use this now. It builds 8.2.1, whose GPU solve is real FP64 only and behind a compile-time flag,
+  and its normal `superd` solves call `pdgssvx_ABglobal`, which has no GPU solve in 9.4.0 either.
+- Build both libraries outside OFT's own library tree. Write out real MUG matrices (rayleigh_taylor_2d, and
+  a per-field block of a 3D case) and run each library with a small driver. Use the same matrices for cuDSS.
+- Report analysis, factorization, refactorization with the same pattern, and one solve, each on its own, with
+  accuracy and GPU memory. Also give the total for one factorization plus the number of solves MUG does.
+  For SuperLU_DIST, time the CPU and the GPU solve, and both drivers.
+- Result: a recommendation for each vendor. If SuperLU_DIST is better, report what the upgrade to 9.x and
+  the change of driver would take, and let the maintainer decide.
 
 **Gate to continue:**
 
@@ -864,7 +880,7 @@ Problems found on `main` along the way, not fixed yet:
 | PRs 457 and 549 conflict in `xmhd.F90` | Settle their merge order before WP 4.1 |
 | GPU memory limits | Check free memory before allocating; clear error or CPU fallback |
 | Several MPI ranks sharing one GPU | Document one rank per GPU as the starting configuration |
-| AMD has no counterpart to cuDSS, and STRUMPACK solves on the CPU | 1.5 is separate and does not block NVIDIA work |
+| AMD has no counterpart to cuDSS; STRUMPACK solves on the CPU, and the speed of SuperLU_DIST's GPU solve is unknown | 1.5 is separate and does not block NVIDIA work |
 | AMD performance cannot be judged on the APU | Claim correctness only; seek Instinct access before tuning |
 
 ## 9. Decisions
@@ -884,7 +900,7 @@ Settled by the maintainer:
 | D13 | PR 558 merges before PR 549, which is then updated for both `main` and 558. 549 replaces the empty `ordered` region that 558 adds. |
 | D14 | Full LU matters more than ILU. GPU work starts with LU solves (`cudss`) and general dense and sparse linear algebra. ILU on the GPU, and the study of smoothers to replace it (WP 3.1), are deferred. |
 | D15 | Use vendor libraries for sparse and dense products. For sparse products, time them against an OpenMP kernel on OFT's matrices before fixing the default. |
-| D16 | After cuDSS, add GPU builds of STRUMPACK for all vendors, on one GPU and without SLATE. No other library is added to the build without the maintainer's permission. |
+| D16 | After cuDSS, add GPU builds of STRUMPACK for all vendors, on one GPU and without SLATE. Compare with SuperLU_DIST 9.4.0 first. No other library is added to the build without the maintainer's permission. |
 
 Still open; the recommendation applies unless changed:
 
@@ -906,6 +922,7 @@ Vendor documentation, read December 2026. Recheck versions when starting a packa
 - [R6] rocSOLVER refactorization: https://rocm.docs.amd.com/projects/rocSOLVER/en/latest/reference/refact.html
 - [R7] hipfort with OpenMP offload: https://rocm.docs.amd.com/projects/hipfort/en/latest/how-to/openmp-offload.html
 - [R8] STRUMPACK GPU support: https://portal.nersc.gov/project/sparse/strumpack/master/GPU_Support.html
+- SuperLU_DIST 9.4.0: https://github.com/xiaoyeli/superlu_dist/tree/v9.4.0
 - [R9] SuperLU_DIST releases: https://github.com/xiaoyeli/superlu_dist/releases
 - [R10] MAGMA: https://icl.utk.edu/magma/
 - [R11] PR 457: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/457 (reports: `benchmarks/xmhd_qcache/RESULTS.md` on the fork branch `claude/xmhd-qcache-harness`; phase reports on the fork branches `claude/xmhd-qcache-phase0` to `phase4`)
