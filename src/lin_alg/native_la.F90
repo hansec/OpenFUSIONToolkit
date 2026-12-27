@@ -18,6 +18,22 @@
 !! - Vector class
 !! - Composite field class
 !!
+!! GPU offload
+!!
+!! Vectors, matrices and patterns hold the device copies of their arrays and record which copy
+!! is current (see @ref oft_device). Every procedure in this module keeps that record up to
+!! date, so code that uses vectors and matrices only through their methods does not have to know
+!! where the values are. Device copies are created by the first `borrow_device`, so nothing
+!! changes for objects that are never used on the device.
+!!
+!! Other code gets values with
+!! - `borrow_local`/`release_local` (vectors) and `borrow_vals`/`release_vals` (matrices) on the host,
+!! - `borrow_device`/`release_device` for device kernels (@ref native_pattern_borrow_device for patterns).
+!!
+!! Code that must use `v`, `M` or `Mfull` directly calls `sync_host` before reading or changing
+!! only some values, and `host_changed` after changing any. Both calls belong outside parallel
+!! regions, unless each thread has its own object.
+!!
 !! @sa oft_petsc_vectors
 !!
 !! @authors Chris Hansen
@@ -28,6 +44,8 @@ MODULE oft_native_la
 USE, INTRINSIC :: iso_c_binding, ONLY: c_int, c_int8_t
 USE oft_local
 USE oft_base
+USE oft_device, ONLY: oft_dev_array, oft_dev_create, oft_dev_delete, oft_dev_get, oft_dev_to_device, &
+  oft_dev_to_host, oft_dev_device_changed, oft_dev_host_changed
 USE oft_sort, ONLY: search_array, sort_array
 USE oft_stitching, ONLY: oft_seam, oft_global_stitch, oft_stitch_check, seam_free_plan, &
   seam_build_own
@@ -51,6 +69,7 @@ type, public, extends(oft_vector) :: oft_native_vector
   real(r8), pointer, contiguous, dimension(:) :: local_tmp => NULL() !< Local value cache
   REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: acc => NULL() !< Accumulation storage (`OFT_ACCESS_ACCUMULATE`, persistent)
   LOGICAL :: acc_open = .FALSE. !< Accumulation in progress?
+  TYPE(oft_dev_array), PRIVATE :: dev_v !< Device copy of `v`
 contains
   procedure :: new_real => vec_new_vec
   procedure :: new_complex => vec_new_cvec
@@ -84,6 +103,14 @@ contains
   PROCEDURE :: borrow_local => vec_borrow_local
   !> Release borrowed local values
   PROCEDURE :: release_local => vec_release_local
+  !> Borrow local values for device kernels
+  PROCEDURE :: borrow_device => vec_borrow_device
+  !> Release values borrowed for device kernels
+  PROCEDURE :: release_device => vec_release_device
+  !> Make host values current before using `v` directly
+  PROCEDURE :: sync_host => vec_sync_host
+  !> Record that `v` was changed directly
+  PROCEDURE :: host_changed => vec_host_changed
   !> Copy values from a second vector
   PROCEDURE :: copy => vec_copy
   !> Add a linear combination of vectors
@@ -101,6 +128,7 @@ type, public, extends(oft_cvector) :: oft_native_cvector
   complex(c8), pointer, contiguous, dimension(:) :: local_tmp => NULL() !< Local value cache
   COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: acc => NULL() !< Accumulation storage (`OFT_ACCESS_ACCUMULATE`, persistent)
   LOGICAL :: acc_open = .FALSE. !< Accumulation in progress?
+  TYPE(oft_dev_array), PRIVATE :: dev_v !< Device copy of `v`
 contains
   procedure :: new_real => cvec_new_vec
   procedure :: new_complex => cvec_new_cvec
@@ -134,6 +162,14 @@ contains
   PROCEDURE :: borrow_local => cvec_borrow_local
   !> Release borrowed local values
   PROCEDURE :: release_local => cvec_release_local
+  !> Borrow local values for device kernels
+  PROCEDURE :: borrow_device => cvec_borrow_device
+  !> Release values borrowed for device kernels
+  PROCEDURE :: release_device => cvec_release_device
+  !> Make host values current before using `v` directly
+  PROCEDURE :: sync_host => cvec_sync_host
+  !> Record that `v` was changed directly
+  PROCEDURE :: host_changed => cvec_host_changed
   PROCEDURE :: copy_real => cvec_copy_vec
   PROCEDURE :: copy_complex => cvec_copy_cvec
   !> Add a linear combination of vectors
@@ -209,6 +245,8 @@ TYPE, PUBLIC :: oft_native_pattern
   TYPE(native_diag_index), PRIVATE :: diag_index !< Diagonal locations (built by assembly)
   TYPE(native_ilu_sched), POINTER, PRIVATE :: ilu_sched => NULL() !< ILU(0) level schedules (see @ref native_pattern_ilu_sched)
   TYPE(native_extraction), POINTER :: extracts => NULL() !< Cached submatrix extractions (see @ref native_extraction_get)
+  TYPE(oft_dev_array), PRIVATE :: dev_kr !< Device copy of `kr`
+  TYPE(oft_dev_array), PRIVATE :: dev_lc !< Device copy of `lc`
 END TYPE oft_native_pattern
 !---------------------------------------------------------------------------------
 !> Extraction of a submatrix (row set by column set) from a native CRS pattern
@@ -247,6 +285,8 @@ type, public, extends(oft_matrix) :: oft_native_matrix
   real(r8), pointer, contiguous, dimension(:) :: Mfull => NULL() !< Full local matrix entries
   TYPE(oft_matrix_map), POINTER, DIMENSION(:,:) :: map => NULL() !< Block maps (alias of `pattern%map`)
   TYPE(oft_seam), POINTER :: linkage => NULL() !< Seam for full local matrix (alias of `pattern%linkage`)
+  TYPE(oft_dev_array), PRIVATE :: dev_M !< Device copy of `M`
+  TYPE(oft_dev_array), PRIVATE :: dev_Mfull !< Device copy of `Mfull`
 contains
   procedure :: apply_real => mat_apply_vec
   procedure :: apply_complex => mat_apply_cvec
@@ -272,6 +312,18 @@ contains
   procedure :: delete => mat_delete
   !> Save matrix
   procedure :: save => mat_save
+  !> Borrow matrix values without a copy
+  PROCEDURE :: borrow_vals => mat_borrow_vals
+  !> Release borrowed matrix values
+  PROCEDURE :: release_vals => mat_release_vals
+  !> Borrow matrix values for device kernels
+  PROCEDURE :: borrow_device => mat_borrow_device
+  !> Release values borrowed for device kernels
+  PROCEDURE :: release_device => mat_release_device
+  !> Make host values current before using `M` directly
+  PROCEDURE :: sync_host => mat_sync_host
+  !> Record that `M` was changed directly
+  PROCEDURE :: host_changed => mat_host_changed
 end type oft_native_matrix
 !---------------------------------------------------------------------------------
 !> Native CRS complex matrix class
@@ -290,6 +342,7 @@ type, public, extends(oft_cmatrix) :: oft_native_cmatrix
   complex(c8), pointer, contiguous, dimension(:) :: Mfull => NULL() !< Full local matrix entries
   TYPE(oft_matrix_map), POINTER, DIMENSION(:,:) :: map => NULL() !< Block maps (alias of `pattern%map`)
   TYPE(oft_seam), POINTER :: linkage => NULL() !< Seam for full local matrix (alias of `pattern%linkage`)
+  TYPE(oft_dev_array), PRIVATE :: dev_M !< Device copy of `M`
 contains
   procedure :: apply_real => cmat_apply_vec
   procedure :: apply_complex => cmat_apply_cvec
@@ -311,6 +364,18 @@ contains
   procedure :: zero_cols => cmat_zero_cols
   !> Delete matrix
   procedure :: delete => cmat_delete
+  !> Borrow matrix values without a copy
+  PROCEDURE :: borrow_vals => cmat_borrow_vals
+  !> Release borrowed matrix values
+  PROCEDURE :: release_vals => cmat_release_vals
+  !> Borrow matrix values for device kernels
+  PROCEDURE :: borrow_device => cmat_borrow_device
+  !> Release values borrowed for device kernels
+  PROCEDURE :: release_device => cmat_release_device
+  !> Make host values current before using `M` directly
+  PROCEDURE :: sync_host => cmat_sync_host
+  !> Record that `M` was changed directly
+  PROCEDURE :: host_changed => cmat_host_changed
 end type oft_native_cmatrix
 !---------------------------------------------------------------------------------
 !> Class for extracting a submatrix of @ref oft_native_matrix (eg. for block solvers)
@@ -335,6 +400,7 @@ end type oft_native_submatrix
 !---------------------------------------------------------------------------------
 type, public, extends(oft_matrix) :: oft_native_dense_matrix
   real(r8), pointer, CONTIGUOUS, DIMENSION(:,:) :: M => NULL() !< Matrix values
+  TYPE(oft_dev_array), PRIVATE :: dev_M !< Device copy of `M`
 contains
   procedure :: apply_real => dense_mat_apply_vec
   procedure :: apply_complex => dense_mat_apply_cvec
@@ -354,12 +420,25 @@ contains
   procedure :: zero_rows => dense_mat_zero_rows
   !> Delete matrix
   procedure :: delete => dense_mat_delete
+  !> Borrow matrix values without a copy
+  PROCEDURE :: borrow_vals => dense_mat_borrow_vals
+  !> Release borrowed matrix values
+  PROCEDURE :: release_vals => dense_mat_release_vals
+  !> Borrow matrix values for device kernels
+  PROCEDURE :: borrow_device => dense_mat_borrow_device
+  !> Release values borrowed for device kernels
+  PROCEDURE :: release_device => dense_mat_release_device
+  !> Make host values current before using `M` directly
+  PROCEDURE :: sync_host => dense_mat_sync_host
+  !> Record that `M` was changed directly
+  PROCEDURE :: host_changed => dense_mat_host_changed
 end type oft_native_dense_matrix
 !---------------------------------------------------------------------------------
 !> Native dense complex matrix implementation
 !---------------------------------------------------------------------------------
 type, public, extends(oft_cmatrix) :: oft_native_dense_cmatrix
   complex(c8), pointer, CONTIGUOUS, DIMENSION(:,:) :: M => NULL() !< Matrix values
+  TYPE(oft_dev_array), PRIVATE :: dev_M !< Device copy of `M`
 contains
   procedure :: apply_real => dense_cmat_apply_vec
   procedure :: apply_complex => dense_cmat_apply_cvec
@@ -379,6 +458,18 @@ contains
   procedure :: zero_rows => dense_cmat_zero_rows
   !> Delete matrix
   procedure :: delete => dense_cmat_delete
+  !> Borrow matrix values without a copy
+  PROCEDURE :: borrow_vals => dense_cmat_borrow_vals
+  !> Release borrowed matrix values
+  PROCEDURE :: release_vals => dense_cmat_release_vals
+  !> Borrow matrix values for device kernels
+  PROCEDURE :: borrow_device => dense_cmat_borrow_device
+  !> Release values borrowed for device kernels
+  PROCEDURE :: release_device => dense_cmat_release_device
+  !> Make host values current before using `M` directly
+  PROCEDURE :: sync_host => dense_cmat_sync_host
+  !> Record that `M` was changed directly
+  PROCEDURE :: host_changed => dense_cmat_host_changed
 end type oft_native_dense_cmatrix
 INTERFACE
 !------------------------------------------------------------------------------
@@ -444,6 +535,7 @@ public native_vector_slice_push, native_vector_slice_pop
 PUBLIC native_pattern_create, native_pattern_retain, native_pattern_release
 PUBLIC native_matrix_set_pattern, native_matrix_adopt_pattern, native_matrix_share
 PUBLIC native_extraction_get, native_pattern_diag, native_pattern_ilu_sched
+PUBLIC native_pattern_borrow_device, native_vector_setup_local
 contains
 !---------------------------------------------------------------------------------
 !> Cast an abstract vector object to @ref oft_native_vector
@@ -495,12 +587,17 @@ END FUNCTION native_seam_owned
 !!
 !! Native vectors are accessed in place, other vectors are copied with `get_local`.
 !---------------------------------------------------------------------------------
-FUNCTION native_get_rvals(a,vals) RESULT(copied)
+FUNCTION native_get_rvals(a,vals,overwrite) RESULT(copied)
 CLASS(oft_vector), TARGET, INTENT(inout) :: a !< Vector
 REAL(r8), POINTER, CONTIGUOUS, INTENT(out) :: vals(:) !< Local values
+LOGICAL, OPTIONAL, INTENT(in) :: overwrite !< All values will be set, so current values are not needed (optional)
 LOGICAL :: copied !< Values were copied (deallocate when done)?
+LOGICAL :: sync
 SELECT TYPE(a)
 CLASS IS(oft_native_vector)
+  sync=.TRUE.
+  IF(PRESENT(overwrite))sync=(.NOT.overwrite)
+  IF(sync)CALL oft_dev_to_host(a%dev_v)
   vals=>a%v
   copied=.FALSE.
 CLASS DEFAULT
@@ -514,12 +611,17 @@ END FUNCTION native_get_rvals
 !!
 !! Native vectors are accessed in place, other vectors are copied with `get_local`.
 !---------------------------------------------------------------------------------
-FUNCTION native_get_cvals(a,vals) RESULT(copied)
+FUNCTION native_get_cvals(a,vals,overwrite) RESULT(copied)
 CLASS(oft_cvector), TARGET, INTENT(inout) :: a !< Vector
 COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(out) :: vals(:) !< Local values
+LOGICAL, OPTIONAL, INTENT(in) :: overwrite !< All values will be set, so current values are not needed (optional)
 LOGICAL :: copied !< Values were copied (deallocate when done)?
+LOGICAL :: sync
 SELECT TYPE(a)
 CLASS IS(oft_native_cvector)
+  sync=.TRUE.
+  IF(PRESENT(overwrite))sync=(.NOT.overwrite)
+  IF(sync)CALL oft_dev_to_host(a%dev_v)
   vals=>a%v
   copied=.FALSE.
 CLASS DEFAULT
@@ -531,7 +633,8 @@ END FUNCTION native_get_cvals
 !---------------------------------------------------------------------------------
 !> Finish writing values obtained with @ref native_get_rvals
 !!
-!! Copied values are restored (without synchronization) and deallocated.
+!! Copied values are restored (without synchronization) and deallocated. For native vectors
+!! the device copy becomes stale.
 !---------------------------------------------------------------------------------
 SUBROUTINE native_put_rvals(a,vals,copied)
 CLASS(oft_vector), INTENT(inout) :: a !< Vector
@@ -540,12 +643,18 @@ LOGICAL, INTENT(in) :: copied !< Values were copied?
 IF(copied)THEN
   CALL a%restore_local(vals,wait=.TRUE.)
   DEALLOCATE(vals)
+ELSE
+  SELECT TYPE(a)
+  CLASS IS(oft_native_vector)
+    CALL oft_dev_host_changed(a%dev_v)
+  END SELECT
 END IF
 END SUBROUTINE native_put_rvals
 !---------------------------------------------------------------------------------
 !> Finish writing values obtained with @ref native_get_cvals
 !!
-!! Copied values are restored (without synchronization) and deallocated.
+!! Copied values are restored (without synchronization) and deallocated. For native vectors
+!! the device copy becomes stale.
 !---------------------------------------------------------------------------------
 SUBROUTINE native_put_cvals(a,vals,copied)
 CLASS(oft_cvector), INTENT(inout) :: a !< Vector
@@ -554,8 +663,21 @@ LOGICAL, INTENT(in) :: copied !< Values were copied?
 IF(copied)THEN
   CALL a%restore_local(vals,wait=.TRUE.)
   DEALLOCATE(vals)
+ELSE
+  SELECT TYPE(a)
+  CLASS IS(oft_native_cvector)
+    CALL oft_dev_host_changed(a%dev_v)
+  END SELECT
 END IF
 END SUBROUTINE native_put_cvals
+!---------------------------------------------------------------------------------
+!> Stop if an access mode is not one of read, write or read-write
+!---------------------------------------------------------------------------------
+SUBROUTINE native_check_mode(mode,sname)
+INTEGER(i4), INTENT(in) :: mode !< Access mode
+CHARACTER(LEN=*), INTENT(in) :: sname !< Name of calling procedure
+IF(mode<OFT_ACCESS_READ.OR.mode>OFT_ACCESS_READWRITE)CALL oft_abort('Invalid access mode',sname,__FILE__)
+END SUBROUTINE native_check_mode
 !---------------------------------------------------------------------------------
 !> Locate a block of entries in a native CRS non-zero pattern
 !!
@@ -722,6 +844,7 @@ random_flag=.FALSE.
 IF(PRESENT(random))random_flag=random
 IF(PRESENT(iblock))THEN
   IF(iblock>self%nblocks)CALL oft_abort('Requested block exceeds nblocks.','vec_set',__FILE__)
+  CALL oft_dev_to_host(self%dev_v)
   i1=self%map(iblock)%offset+1
   i2=self%map(iblock)%offset+self%map(iblock)%n
   IF(random_flag)THEN
@@ -729,13 +852,16 @@ IF(PRESENT(iblock))THEN
   ELSE
     CALL nk_set(self%map(iblock)%n,alpha,self%v(i1:i2))
   END IF
+  CALL oft_dev_host_changed(self%dev_v)
   CALL self%stitch(0)
 ELSE
   IF(random_flag)THEN
     CALL oft_random_number(self%v,self%n)
+    CALL oft_dev_host_changed(self%dev_v)
     CALL self%stitch(0)
   ELSE
     CALL nk_set(self%n,alpha,self%v)
+    CALL oft_dev_host_changed(self%dev_v)
   END IF
 END IF
 DEBUG_STACK_POP
@@ -749,6 +875,7 @@ REAL(r8), POINTER, INTENT(inout) :: array(:) !< Slice values
 INTEGER(i4), OPTIONAL, INTENT(in) :: iblock !< Sub-block to retrieve
 INTEGER(i4) :: i
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 IF(PRESENT(iblock))THEN
   IF(iblock>self%nblocks)CALL oft_abort('Requested block exceeds nblocks.','vec_get_slice',__FILE__)
   IF(.NOT.ASSOCIATED(array))ALLOCATE(array(self%map(iblock)%nslice))
@@ -787,6 +914,7 @@ logical, optional, intent(in) :: wait !< Wait to perform global sync?
 INTEGER(i4) :: i
 logical :: do_wait
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 do_wait=.FALSE.
 IF(PRESENT(wait))do_wait=wait
 IF(PRESENT(iblock))THEN
@@ -813,6 +941,7 @@ ELSE
     END DO
   END IF
 END IF
+CALL oft_dev_host_changed(self%dev_v)
 IF(.NOT.do_wait)call self%stitch(0)
 DEBUG_STACK_POP
 end subroutine vec_restore_slice
@@ -825,6 +954,7 @@ real(r8), pointer, intent(inout) :: array(:) !< Local values
 integer(i4), optional, intent(in) :: iblock !< Sub-block to retrieve
 INTEGER(i4) :: i1,i2
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 IF(PRESENT(iblock))THEN
   IF(iblock>self%nblocks)CALL oft_abort('Requested block exceeds nblocks.','vec_get_local',__FILE__)
   IF(.NOT.ASSOCIATED(array))ALLOCATE(array(self%map(iblock)%n))
@@ -869,7 +999,9 @@ IF(PRESENT(iblock))THEN
       DEALLOCATE(self%local_tmp)
     END IF
   ELSE
+    CALL oft_dev_to_host(self%dev_v)
     CALL nk_copy(self%map(iblock)%n,array,self%v(i1:i2))
+    CALL oft_dev_host_changed(self%dev_v)
     IF(.NOT.do_wait)CALL self%stitch(0)
   END IF
 ELSE
@@ -884,6 +1016,7 @@ ELSE
     DEALLOCATE(atmp)
   ELSE
     CALL nk_copy(self%n,array,self%v)
+    CALL oft_dev_host_changed(self%dev_v)
     CALL self%stitch(0)
   END IF
 END IF
@@ -893,7 +1026,9 @@ contains
 subroutine full_restore_local(array_loc)
 real(r8), intent(inout) :: array_loc(:)
 CALL oft_global_stitch(self%stitch_info,array_loc,1)
+CALL oft_dev_to_host(self%dev_v)
 CALL nk_axpby(self%n,1.d0,1.d0,array_loc,self%v)
+CALL oft_dev_host_changed(self%dev_v)
 end subroutine full_restore_local
 end subroutine vec_restore_local
 !---------------------------------------------------------------------------------
@@ -911,6 +1046,7 @@ class(oft_vector), target, optional, intent(inout) :: b !< Second vector to add 
 LOGICAL :: copied(2)
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp,btmp
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 IF(self%n/=a%n)CALL oft_abort('First source does not match destination size.','vec_add_vec',__FILE__)
 copied(1)=native_get_vals(a,atmp)
 if(present(beta).AND.present(b))then ! Add two vectors to the source
@@ -922,6 +1058,7 @@ else ! Add one vector to the source
   CALL nk_axpby(self%n,gamma,alpha,atmp,self%v)
 end if
 IF(copied(1))DEALLOCATE(atmp)
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 end subroutine vec_add
 !---------------------------------------------------------------------------------
@@ -936,6 +1073,7 @@ logical, optional, intent(in) :: div_flag !< Divide instead of multiply?
 LOGICAL :: div,copied
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 div=.FALSE.
 if(present(div_flag))div=div_flag
 IF(self%n/=a%n)CALL oft_abort('Vector sizes do not match.','vec_mult_vec',__FILE__)
@@ -946,6 +1084,7 @@ else
   CALL nk_mult(self%n,atmp,self%v)
 end if
 IF(copied)DEALLOCATE(atmp)
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 end subroutine vec_mult
 !---------------------------------------------------------------------------------
@@ -955,7 +1094,9 @@ subroutine vec_scale(self,alpha)
 class(oft_native_vector), intent(inout) :: self !< Vector object
 real(r8), intent(in) :: alpha !< Scale factor
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 CALL nk_scale(self%n,alpha,self%v)
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 end subroutine vec_scale
 !---------------------------------------------------------------------------------
@@ -968,9 +1109,11 @@ real(r8) :: dot !< \f$ \sum_i self_i a_i \f$
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 select type(this=>a)
   class is(oft_native_vector)
     if(self%n/=this%n)call oft_abort('Vector lengths do not match.','vec_dot_vec',__FILE__)
+    CALL oft_dev_to_host(this%dev_v)
     dot=0.d0
     IF(native_seam_owned(self%stitch_info,self%n,nw,w))dot=nk_owned_dot(self%n,self%v,this%v,nw,w)
     IF(.NOT.self%stitch_info%full)dot=oft_mpi_sum(dot)
@@ -989,9 +1132,11 @@ complex(c8) :: dot !< \f$ \sum_i self_i a_i \f$
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 select type(this=>a)
   class is(oft_native_cvector)
     if(self%n/=this%n)call oft_abort('Vector lengths do not match.','vec_dot_cvec',__FILE__)
+    CALL oft_dev_to_host(this%dev_v)
     dot=(0.d0,0.d0)
     IF(native_seam_owned(self%stitch_info,self%n,nw,w))dot=nk_owned_dot(self%n,self%v,this%v,nw,w)
     IF(.NOT.self%stitch_info%full)dot=oft_mpi_sum(dot)
@@ -1020,6 +1165,7 @@ LOGICAL :: copied(n)
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 TYPE(native_rvals_ptr) :: vals(n)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 DO k=1,n
   IF(self%n/=a(k)%f%n)CALL oft_abort('Vector lengths do not match.','vec_mdot_vec',__FILE__)
   copied(k)=native_get_rvals(a(k)%f,vals(k)%v) ! Non-native vectors are copied
@@ -1049,6 +1195,7 @@ LOGICAL :: copied(n)
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 TYPE(native_cvals_ptr) :: vals(n)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 DO k=1,n
   IF(self%n/=a(k)%f%n)CALL oft_abort('Vector lengths do not match.','vec_mdot_cvec',__FILE__)
   copied(k)=native_get_cvals(a(k)%f,vals(k)%v) ! Non-native vectors are copied
@@ -1072,6 +1219,7 @@ real(r8) :: sum !< Sum of vector elements
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 sum=0.d0
 IF(native_seam_owned(self%stitch_info,self%n,nw,w))sum=nk_owned_sum(self%n,self%v,nw,w)
 IF(.NOT.self%stitch_info%full)sum=oft_mpi_sum(sum)
@@ -1087,6 +1235,7 @@ real(r8) :: norm !< Specified norm of vector
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 SELECT CASE(itype)
   CASE(1)
     norm=0.d0
@@ -1108,7 +1257,14 @@ subroutine vec_stitch(self,up_method)
 class(oft_native_vector), intent(inout) :: self !< Vector object
 integer(i4), intent(in) :: up_method !< Type of stitching to perform
 DEBUG_STACK_PUSH
-call oft_global_stitch(self%stitch_info,self%v,up_method)
+!---Values only change, and are only needed on the host, if there are shared values
+IF(self%stitch_info%skip.OR.(self%stitch_info%nbe==0))THEN
+  DEBUG_STACK_POP
+  RETURN
+END IF
+CALL oft_dev_to_host(self%dev_v)
+CALL oft_global_stitch(self%stitch_info,self%v,up_method)
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 end subroutine vec_stitch
 #ifdef OFT_DEBUG
@@ -1183,6 +1339,7 @@ IF(mode==OFT_ACCESS_ACCUMULATE)THEN
     array=>self%acc
   END IF
 ELSE
+  IF((mode/=OFT_ACCESS_WRITE).OR.PRESENT(iblock))CALL oft_dev_to_host(self%dev_v)
   IF(PRESENT(iblock))THEN
     array=>self%v(self%map(iblock)%offset+1:self%map(iblock)%offset+self%map(iblock)%n)
   ELSE
@@ -1232,18 +1389,100 @@ IF(mode==OFT_ACCESS_ACCUMULATE)THEN
   !---Complete accumulation: sum contributions across copies once and add
   IF(sync)THEN
     CALL oft_global_stitch(self%stitch_info,self%acc,1)
+    CALL oft_dev_to_host(self%dev_v)
     CALL nk_axpby(self%n,1.d0,1.d0,self%acc,self%v)
+    CALL oft_dev_host_changed(self%dev_v)
     self%acc_open=.FALSE.
   END IF
   DEBUG_STACK_POP
   RETURN
 END IF
+IF(IAND(mode,OFT_ACCESS_WRITE)/=0)CALL oft_dev_host_changed(self%dev_v)
 IF(sync.AND.(IAND(mode,OFT_ACCESS_WRITE)/=0))CALL self%stitch(0)
 #ifdef OFT_DEBUG
 IF((.NOT.sync).AND.(IAND(mode,OFT_ACCESS_WRITE)/=0))CALL native_check_shared(self%stitch_info,self%v,'vec_release_local')
 #endif
 DEBUG_STACK_POP
 END SUBROUTINE vec_release_local
+!---------------------------------------------------------------------------------
+!> Borrow local values for device kernels
+!!
+!! The device copy is created on first use, which requires GPU offload to be enabled
+!! (`oft_env%use_gpu`). Values are only transferred if they are needed and stale. The
+!! rules for `borrow_local` (@ref oft_la_base::vector_borrow_local "vector_borrow_local")
+!! apply here too: with @ref oft_la_base::oft_access_write "OFT_ACCESS_WRITE" every entry must
+!! be set, and other methods of the vector must not be called before the release.
+!! `array` may only be used in device kernels.
+!---------------------------------------------------------------------------------
+SUBROUTINE vec_borrow_device(self,array,mode)
+CLASS(oft_native_vector), INTENT(inout) :: self !< Vector object
+REAL(r8), POINTER, CONTIGUOUS, INTENT(inout) :: array(:) !< Local values for device kernels (output)
+INTEGER(i4), INTENT(in) :: mode !< Access mode (`OFT_ACCESS_READ`, `OFT_ACCESS_WRITE` or `OFT_ACCESS_READWRITE`)
+DEBUG_STACK_PUSH
+CALL native_check_mode(mode,'vec_borrow_device')
+!$omp critical (native_dev_create)
+IF(.NOT.self%dev_v%enabled)CALL oft_dev_create(self%dev_v,self%v)
+!$omp end critical (native_dev_create)
+IF(mode/=OFT_ACCESS_WRITE)CALL oft_dev_to_device(self%dev_v)
+CALL oft_dev_get(self%dev_v,array)
+DEBUG_STACK_POP
+END SUBROUTINE vec_borrow_device
+!---------------------------------------------------------------------------------
+!> Release local values obtained with `borrow_device`
+!!
+!! If `mode` includes @ref oft_la_base::oft_access_write "OFT_ACCESS_WRITE" the host values
+!! become stale. Values shared between processes are not synchronized; use `stitch` if needed.
+!---------------------------------------------------------------------------------
+SUBROUTINE vec_release_device(self,array,mode)
+CLASS(oft_native_vector), INTENT(inout) :: self !< Vector object
+REAL(r8), POINTER, CONTIGUOUS, INTENT(inout) :: array(:) !< Borrowed values (nullified on return)
+INTEGER(i4), INTENT(in) :: mode !< Access mode used in the matching borrow
+CALL native_check_mode(mode,'vec_release_device')
+NULLIFY(array)
+IF(IAND(mode,OFT_ACCESS_WRITE)/=0)CALL oft_dev_device_changed(self%dev_v)
+END SUBROUTINE vec_release_device
+!---------------------------------------------------------------------------------
+!> Make host values current, for code that uses `v` directly
+!!
+!! Call before reading `v` or changing only some of its values.
+!---------------------------------------------------------------------------------
+SUBROUTINE vec_sync_host(self)
+CLASS(oft_native_vector), INTENT(inout) :: self !< Vector object
+CALL oft_dev_to_host(self%dev_v)
+END SUBROUTINE vec_sync_host
+!---------------------------------------------------------------------------------
+!> Record that host values were changed by code that uses `v` directly
+!---------------------------------------------------------------------------------
+SUBROUTINE vec_host_changed(self)
+CLASS(oft_native_vector), INTENT(inout) :: self !< Vector object
+CALL oft_dev_host_changed(self%dev_v)
+END SUBROUTINE vec_host_changed
+!---------------------------------------------------------------------------------
+!> Create or resize a stand-alone local vector
+!!
+!! For vectors that are not created from an existing vector, eg. work vectors of a
+!! subdomain. Existing storage is reused if the size is unchanged; otherwise it is replaced,
+!! together with its device copy. Values are not set.
+!---------------------------------------------------------------------------------
+SUBROUTINE native_vector_setup_local(vec,n,seam)
+CLASS(oft_native_vector), INTENT(inout) :: vec !< Local vector
+INTEGER(i4), INTENT(in) :: n !< Number of local values
+TYPE(oft_seam), TARGET, INTENT(inout) :: seam !< Seam for vector (must exist as long as the vector)
+IF(ASSOCIATED(vec%v))THEN
+  IF(SIZE(vec%v)/=n)THEN
+    CALL oft_dev_delete(vec%dev_v)
+    DEALLOCATE(vec%v)
+    IF(ASSOCIATED(vec%local_tmp))DEALLOCATE(vec%local_tmp)
+    IF(ASSOCIATED(vec%acc))DEALLOCATE(vec%acc)
+    vec%acc_open=.FALSE.
+  END IF
+END IF
+IF(.NOT.ASSOCIATED(vec%v))ALLOCATE(vec%v(n))
+vec%n=n
+vec%ng=INT(n,i8)
+vec%nslice=n
+vec%stitch_info=>seam
+END SUBROUTINE native_vector_setup_local
 !---------------------------------------------------------------------------------
 !> Copy values from a second vector
 !!
@@ -1259,6 +1498,7 @@ NULLIFY(atmp)
 CALL a%borrow_local(atmp,OFT_ACCESS_READ)
 CALL nk_copy(self%n,atmp,self%v)
 CALL a%release_local(atmp,OFT_ACCESS_READ,.FALSE.)
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 END SUBROUTINE vec_copy
 !---------------------------------------------------------------------------------
@@ -1282,6 +1522,7 @@ INTEGER(i4) :: k
 LOGICAL :: copied(n)
 TYPE(native_rvals_ptr) :: vals(n)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 DO k=1,n
   IF(self%n/=a(k)%f%n)CALL oft_abort('Vector lengths do not match.','vec_maxpy',__FILE__)
   copied(k)=native_get_rvals(a(k)%f,vals(k)%v) ! Non-native vectors are copied
@@ -1290,6 +1531,7 @@ CALL nk_maxpy(self%n,n,alpha,vals,self%v)
 DO k=1,n
   IF(copied(k))DEALLOCATE(vals(k)%v)
 END DO
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 END SUBROUTINE vec_maxpy
 !---------------------------------------------------------------------------------
@@ -1298,6 +1540,7 @@ END SUBROUTINE vec_maxpy
 subroutine vec_delete(self)
 class(oft_native_vector), intent(inout) :: self !< Vector object
 DEBUG_STACK_PUSH
+CALL oft_dev_delete(self%dev_v)
 if(associated(self%v))deallocate(self%v)
 if(associated(self%local_tmp))deallocate(self%local_tmp)
 IF(ASSOCIATED(self%acc))DEALLOCATE(self%acc)
@@ -1331,6 +1574,7 @@ type(mpi_request) :: requests(4)
 integer(i4) :: requests(4)
 #endif
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 if(self%stitch_info%full)then
   rst_info%offset=0
   rst_info%count=INT(self%ng,4)
@@ -1544,6 +1788,7 @@ else
 CALL oft_abort("Distributed vectors require MPI","native_vector_slice_pop",__FILE__)
 #endif
 end if
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 end subroutine native_vector_slice_pop
 !---------------------------------------------------------------------------------
@@ -1627,6 +1872,7 @@ random_flag=.FALSE.
 IF(PRESENT(random))random_flag=random
 IF(PRESENT(iblock))THEN
   IF(iblock>self%nblocks)CALL oft_abort('Requested block exceeds nblocks.','cvec_set',__FILE__)
+  CALL oft_dev_to_host(self%dev_v)
   i1=self%map(iblock)%offset+1
   i2=self%map(iblock)%offset+self%map(iblock)%n
   IF(random_flag)THEN
@@ -1634,13 +1880,16 @@ IF(PRESENT(iblock))THEN
   ELSE
     CALL nk_set(self%map(iblock)%n,alpha,self%v(i1:i2))
   END IF
+  CALL oft_dev_host_changed(self%dev_v)
   CALL self%stitch(0)
 ELSE
   IF(random_flag)THEN
     CALL oft_random_number(self%v,self%n)
+    CALL oft_dev_host_changed(self%dev_v)
     CALL self%stitch(0)
   ELSE
     CALL nk_set(self%n,alpha,self%v)
+    CALL oft_dev_host_changed(self%dev_v)
   END IF
 END IF
 DEBUG_STACK_POP
@@ -1654,6 +1903,7 @@ COMPLEX(c8), POINTER, INTENT(inout) :: array(:) !< Slice values
 INTEGER(i4), OPTIONAL, INTENT(in) :: iblock !< Sub-block to retrieve
 INTEGER(i4) :: i
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 IF(PRESENT(iblock))THEN
   IF(iblock>self%nblocks)CALL oft_abort('Requested block exceeds nblocks.','cvec_get_slice',__FILE__)
   IF(.NOT.ASSOCIATED(array))ALLOCATE(array(self%map(iblock)%nslice))
@@ -1692,6 +1942,7 @@ logical, optional, intent(in) :: wait !< Wait to perform global sync?
 INTEGER(i4) :: i
 logical :: do_wait
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 do_wait=.FALSE.
 IF(PRESENT(wait))do_wait=wait
 IF(PRESENT(iblock))THEN
@@ -1718,6 +1969,7 @@ ELSE
     END DO
   END IF
 END IF
+CALL oft_dev_host_changed(self%dev_v)
 IF(.NOT.do_wait)call self%stitch(0)
 DEBUG_STACK_POP
 end subroutine cvec_restore_slice
@@ -1730,6 +1982,7 @@ complex(c8), pointer, intent(inout) :: array(:) !< Local values
 integer(i4), optional, intent(in) :: iblock !< Sub-block to retrieve
 INTEGER(i4) :: i1,i2
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 IF(PRESENT(iblock))THEN
   IF(iblock>self%nblocks)CALL oft_abort('Requested block exceeds nblocks.','cvec_get_local',__FILE__)
   IF(.NOT.ASSOCIATED(array))ALLOCATE(array(self%map(iblock)%n))
@@ -1774,7 +2027,9 @@ IF(PRESENT(iblock))THEN
       DEALLOCATE(self%local_tmp)
     END IF
   ELSE
+    CALL oft_dev_to_host(self%dev_v)
     CALL nk_copy(self%map(iblock)%n,array,self%v(i1:i2))
+    CALL oft_dev_host_changed(self%dev_v)
     IF(.NOT.do_wait)CALL self%stitch(0)
   END IF
 ELSE
@@ -1789,6 +2044,7 @@ ELSE
     DEALLOCATE(atmp)
   ELSE
     CALL nk_copy(self%n,array,self%v)
+    CALL oft_dev_host_changed(self%dev_v)
     CALL self%stitch(0)
   END IF
 END IF
@@ -1798,7 +2054,9 @@ contains
 subroutine full_restore_local(array_loc)
 complex(c8), intent(inout) :: array_loc(:)
 CALL oft_global_stitch(self%stitch_info,array_loc,1)
+CALL oft_dev_to_host(self%dev_v)
 CALL nk_axpby(self%n,(1.d0,0.d0),(1.d0,0.d0),array_loc,self%v)
+CALL oft_dev_host_changed(self%dev_v)
 end subroutine full_restore_local
 end subroutine cvec_restore_local
 !---------------------------------------------------------------------------------
@@ -1816,6 +2074,7 @@ class(oft_vector), target, optional, intent(inout) :: b !< Second vector to add 
 LOGICAL :: copied(2)
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp,btmp
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 IF(self%n/=a%n)CALL oft_abort('First source does not match destination size.','cvec_add_vec',__FILE__)
 copied(1)=native_get_vals(a,atmp)
 if(present(beta).AND.present(b))then ! Add two vectors to the source
@@ -1827,6 +2086,7 @@ else ! Add one vector to the source
   CALL nk_axpby(self%n,gamma,alpha,atmp,self%v)
 end if
 IF(copied(1))DEALLOCATE(atmp)
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 end subroutine cvec_add_vec
 !---------------------------------------------------------------------------------
@@ -1844,6 +2104,7 @@ class(oft_cvector), target, optional, intent(inout) :: b !< Second vector to add
 LOGICAL :: copied(2)
 COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp,btmp
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 IF(self%n/=a%n)CALL oft_abort('First source does not match destination size.','cvec_add_cvec',__FILE__)
 copied(1)=native_get_vals(a,atmp)
 if(present(beta).AND.present(b))then ! Add two vectors to the source
@@ -1855,6 +2116,7 @@ else ! Add one vector to the source
   CALL nk_axpby(self%n,gamma,alpha,atmp,self%v)
 end if
 IF(copied(1))DEALLOCATE(atmp)
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 end subroutine cvec_add_cvec
 !---------------------------------------------------------------------------------
@@ -1869,6 +2131,7 @@ logical, optional, intent(in) :: div_flag !< Divide instead of multiply?
 LOGICAL :: div,copied
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 div=.FALSE.
 if(present(div_flag))div=div_flag
 IF(self%n/=a%n)CALL oft_abort('Vector sizes do not match.','cvec_mult_vec',__FILE__)
@@ -1879,6 +2142,7 @@ else
   CALL nk_mult(self%n,atmp,self%v)
 end if
 IF(copied)DEALLOCATE(atmp)
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 end subroutine cvec_mult_vec
 !---------------------------------------------------------------------------------
@@ -1893,6 +2157,7 @@ logical, optional, intent(in) :: div_flag !< Divide instead of multiply?
 LOGICAL :: div,copied
 COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 div=.FALSE.
 if(present(div_flag))div=div_flag
 IF(self%n/=a%n)CALL oft_abort('Vector sizes do not match.','cvec_mult_cvec',__FILE__)
@@ -1903,6 +2168,7 @@ else
   CALL nk_mult(self%n,atmp,self%v)
 end if
 IF(copied)DEALLOCATE(atmp)
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 end subroutine cvec_mult_cvec
 !---------------------------------------------------------------------------------
@@ -1912,7 +2178,9 @@ subroutine cvec_scale(self,alpha)
 class(oft_native_cvector), intent(inout) :: self !< Vector object
 complex(c8), intent(in) :: alpha !< Scale factor
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 CALL nk_scale(self%n,alpha,self%v)
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 end subroutine cvec_scale
 !---------------------------------------------------------------------------------
@@ -1925,9 +2193,11 @@ COMPLEX(c8) :: dot !< \f$ \sum_i \overline{self_i} a_i \f$
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 select type(this=>a)
   class is(oft_native_vector)
     if(self%n/=this%n)call oft_abort('Vector lengths do not match.','cvec_dot_vec',__FILE__)
+    CALL oft_dev_to_host(this%dev_v)
     dot=(0.d0,0.d0)
     IF(native_seam_owned(self%stitch_info,self%n,nw,w))dot=nk_owned_dot(self%n,self%v,this%v,nw,w)
     IF(.NOT.self%stitch_info%full)dot=oft_mpi_sum(dot)
@@ -1946,9 +2216,11 @@ COMPLEX(c8) :: dot !< \f$ \sum_i \overline{self_i} a_i \f$
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 select type(this=>a)
   class is(oft_native_cvector)
     IF(self%n/=this%n)CALL oft_abort('Vector lengths do not match.','cvec_dot_cvec',__FILE__)
+    CALL oft_dev_to_host(this%dev_v)
     dot=(0.d0,0.d0)
     IF(native_seam_owned(self%stitch_info,self%n,nw,w))dot=nk_owned_dot(self%n,self%v,this%v,nw,w)
     IF(.NOT.self%stitch_info%full)dot=oft_mpi_sum(dot)
@@ -1972,6 +2244,7 @@ LOGICAL :: copied(n)
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 TYPE(native_rvals_ptr) :: vals(n)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 DO k=1,n
   IF(self%n/=a(k)%f%n)CALL oft_abort('Vector lengths do not match.','cvec_mdot_vec',__FILE__)
   copied(k)=native_get_rvals(a(k)%f,vals(k)%v) ! Non-native vectors are copied
@@ -2001,6 +2274,7 @@ LOGICAL :: copied(n)
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 TYPE(native_cvals_ptr) :: vals(n)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 DO k=1,n
   IF(self%n/=a(k)%f%n)CALL oft_abort('Vector lengths do not match.','cvec_mdot_cvec',__FILE__)
   copied(k)=native_get_cvals(a(k)%f,vals(k)%v) ! Non-native vectors are copied
@@ -2024,6 +2298,7 @@ complex(c8) :: sum !< Sum of vector elements
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 sum=(0.d0,0.d0)
 IF(native_seam_owned(self%stitch_info,self%n,nw,w))sum=nk_owned_sum(self%n,self%v,nw,w)
 IF(.NOT.self%stitch_info%full)sum=oft_mpi_sum(sum)
@@ -2039,6 +2314,7 @@ REAL(r8) :: norm !< Specified norm of vector
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 SELECT CASE(itype)
   CASE(1)
     norm=0.d0
@@ -2060,7 +2336,14 @@ subroutine cvec_stitch(self,up_method)
 class(oft_native_cvector), intent(inout) :: self !< Vector object
 integer(i4), intent(in) :: up_method
 DEBUG_STACK_PUSH
-call oft_global_stitch(self%stitch_info,self%v,up_method)
+!---Values only change, and are only needed on the host, if there are shared values
+IF(self%stitch_info%skip.OR.(self%stitch_info%nbe==0))THEN
+  DEBUG_STACK_POP
+  RETURN
+END IF
+CALL oft_dev_to_host(self%dev_v)
+CALL oft_global_stitch(self%stitch_info,self%v,up_method)
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 end subroutine cvec_stitch
 !---------------------------------------------------------------------------------
@@ -2093,6 +2376,7 @@ IF(mode==OFT_ACCESS_ACCUMULATE)THEN
     array=>self%acc
   END IF
 ELSE
+  IF((mode/=OFT_ACCESS_WRITE).OR.PRESENT(iblock))CALL oft_dev_to_host(self%dev_v)
   IF(PRESENT(iblock))THEN
     array=>self%v(self%map(iblock)%offset+1:self%map(iblock)%offset+self%map(iblock)%n)
   ELSE
@@ -2142,12 +2426,15 @@ IF(mode==OFT_ACCESS_ACCUMULATE)THEN
   !---Complete accumulation: sum contributions across copies once and add
   IF(sync)THEN
     CALL oft_global_stitch(self%stitch_info,self%acc,1)
+    CALL oft_dev_to_host(self%dev_v)
     CALL nk_axpby(self%n,(1.d0,0.d0),(1.d0,0.d0),self%acc,self%v)
+    CALL oft_dev_host_changed(self%dev_v)
     self%acc_open=.FALSE.
   END IF
   DEBUG_STACK_POP
   RETURN
 END IF
+IF(IAND(mode,OFT_ACCESS_WRITE)/=0)CALL oft_dev_host_changed(self%dev_v)
 IF(sync.AND.(IAND(mode,OFT_ACCESS_WRITE)/=0))CALL self%stitch(0)
 #ifdef OFT_DEBUG
 !---Real and imaginary parts are checked separately
@@ -2158,6 +2445,54 @@ END IF
 #endif
 DEBUG_STACK_POP
 END SUBROUTINE cvec_release_local
+!---------------------------------------------------------------------------------
+!> Borrow local values of a complex vector for device kernels
+!!
+!! See @ref vec_borrow_device.
+!---------------------------------------------------------------------------------
+SUBROUTINE cvec_borrow_device(self,array,mode)
+CLASS(oft_native_cvector), INTENT(inout) :: self !< Vector object
+COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(inout) :: array(:) !< Local values for device kernels (output)
+INTEGER(i4), INTENT(in) :: mode !< Access mode (`OFT_ACCESS_READ`, `OFT_ACCESS_WRITE` or `OFT_ACCESS_READWRITE`)
+DEBUG_STACK_PUSH
+CALL native_check_mode(mode,'cvec_borrow_device')
+!$omp critical (native_dev_create)
+IF(.NOT.self%dev_v%enabled)CALL oft_dev_create(self%dev_v,self%v)
+!$omp end critical (native_dev_create)
+IF(mode/=OFT_ACCESS_WRITE)CALL oft_dev_to_device(self%dev_v)
+CALL oft_dev_get(self%dev_v,array)
+DEBUG_STACK_POP
+END SUBROUTINE cvec_borrow_device
+!---------------------------------------------------------------------------------
+!> Release local values obtained with `borrow_device`
+!!
+!! If `mode` includes @ref oft_la_base::oft_access_write "OFT_ACCESS_WRITE" the host values
+!! become stale. Values shared between processes are not synchronized; use `stitch` if needed.
+!---------------------------------------------------------------------------------
+SUBROUTINE cvec_release_device(self,array,mode)
+CLASS(oft_native_cvector), INTENT(inout) :: self !< Vector object
+COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(inout) :: array(:) !< Borrowed values (nullified on return)
+INTEGER(i4), INTENT(in) :: mode !< Access mode used in the matching borrow
+CALL native_check_mode(mode,'cvec_release_device')
+NULLIFY(array)
+IF(IAND(mode,OFT_ACCESS_WRITE)/=0)CALL oft_dev_device_changed(self%dev_v)
+END SUBROUTINE cvec_release_device
+!---------------------------------------------------------------------------------
+!> Make host values current, for code that uses `v` directly
+!!
+!! Call before reading `v` or changing only some of its values.
+!---------------------------------------------------------------------------------
+SUBROUTINE cvec_sync_host(self)
+CLASS(oft_native_cvector), INTENT(inout) :: self !< Vector object
+CALL oft_dev_to_host(self%dev_v)
+END SUBROUTINE cvec_sync_host
+!---------------------------------------------------------------------------------
+!> Record that host values were changed by code that uses `v` directly
+!---------------------------------------------------------------------------------
+SUBROUTINE cvec_host_changed(self)
+CLASS(oft_native_cvector), INTENT(inout) :: self !< Vector object
+CALL oft_dev_host_changed(self%dev_v)
+END SUBROUTINE cvec_host_changed
 !---------------------------------------------------------------------------------
 !> Copy values from a real vector
 !!
@@ -2173,6 +2508,7 @@ NULLIFY(atmp)
 CALL a%borrow_local(atmp,OFT_ACCESS_READ)
 CALL nk_copy(self%n,atmp,self%v)
 CALL a%release_local(atmp,OFT_ACCESS_READ,.FALSE.)
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 END SUBROUTINE cvec_copy_vec
 !---------------------------------------------------------------------------------
@@ -2190,6 +2526,7 @@ NULLIFY(atmp)
 CALL a%borrow_local(atmp,OFT_ACCESS_READ)
 CALL nk_copy(self%n,atmp,self%v)
 CALL a%release_local(atmp,OFT_ACCESS_READ,.FALSE.)
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 END SUBROUTINE cvec_copy_cvec
 !---------------------------------------------------------------------------------
@@ -2208,6 +2545,7 @@ INTEGER(i4) :: k
 LOGICAL :: copied(n)
 TYPE(native_cvals_ptr) :: vals(n)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_v)
 DO k=1,n
   IF(self%n/=a(k)%f%n)CALL oft_abort('Vector lengths do not match.','cvec_maxpy',__FILE__)
   copied(k)=native_get_cvals(a(k)%f,vals(k)%v) ! Non-native vectors are copied
@@ -2216,6 +2554,7 @@ CALL nk_maxpy(self%n,n,alpha,vals,self%v)
 DO k=1,n
   IF(copied(k))DEALLOCATE(vals(k)%v)
 END DO
+CALL oft_dev_host_changed(self%dev_v)
 DEBUG_STACK_POP
 END SUBROUTINE cvec_maxpy
 !---------------------------------------------------------------------------------
@@ -2224,6 +2563,7 @@ END SUBROUTINE cvec_maxpy
 subroutine cvec_delete(self)
 class(oft_native_cvector), intent(inout) :: self !< Vector object
 DEBUG_STACK_PUSH
+CALL oft_dev_delete(self%dev_v)
 if(associated(self%v))deallocate(self%v)
 if(associated(self%local_tmp))deallocate(self%local_tmp)
 IF(ASSOCIATED(self%acc))DEALLOCATE(self%acc)
@@ -2322,6 +2662,8 @@ pattern%refcount=pattern%refcount-1
 nleft=pattern%refcount
 !$omp end atomic
 IF(nleft<=0)THEN
+  CALL oft_dev_delete(pattern%dev_kr)
+  CALL oft_dev_delete(pattern%dev_lc)
   IF(ASSOCIATED(pattern%kr))DEALLOCATE(pattern%kr)
   IF(ASSOCIATED(pattern%lc))DEALLOCATE(pattern%lc)
   IF(ASSOCIATED(pattern%lc_small))DEALLOCATE(pattern%lc_small)
@@ -2360,6 +2702,27 @@ END IF
 NULLIFY(pattern)
 DEBUG_STACK_POP
 END SUBROUTINE native_pattern_release
+!---------------------------------------------------------------------------------
+!> Get the CRS structure of a pattern for device kernels
+!!
+!! The structure is copied to the device on first use (requires `oft_env%use_gpu`), and is
+!! valid there for the lifetime of the pattern, as patterns do not change. It must not be
+!! modified, and may only be used in device kernels. There is no matching release.
+!---------------------------------------------------------------------------------
+SUBROUTINE native_pattern_borrow_device(pattern,kr,lc)
+TYPE(oft_native_pattern), POINTER, INTENT(in) :: pattern !< Pattern
+INTEGER(i4), POINTER, CONTIGUOUS, INTENT(out) :: kr(:) !< Row pointer for device kernels [nr+1]
+INTEGER(i4), POINTER, CONTIGUOUS, INTENT(out) :: lc(:) !< Column list for device kernels [nnz]
+IF(.NOT.ASSOCIATED(pattern))CALL oft_abort('Pattern not associated','native_pattern_borrow_device',__FILE__)
+!$omp critical (native_dev_create)
+IF(.NOT.pattern%dev_kr%enabled)CALL oft_dev_create(pattern%dev_kr,pattern%kr)
+IF(.NOT.pattern%dev_lc%enabled)CALL oft_dev_create(pattern%dev_lc,pattern%lc)
+!$omp end critical (native_dev_create)
+CALL oft_dev_to_device(pattern%dev_kr)
+CALL oft_dev_to_device(pattern%dev_lc)
+CALL oft_dev_get(pattern%dev_kr,kr)
+CALL oft_dev_get(pattern%dev_lc,lc)
+END SUBROUTINE native_pattern_borrow_device
 !---------------------------------------------------------------------------------
 !> Point the pattern aliases of a matrix at the components of its pattern
 !!
@@ -2686,10 +3049,11 @@ class(oft_vector), intent(inout) :: b !< Result of matrix product
 LOGICAL :: copied(2)
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp,btmp
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 if(b%n/=self%nr)call oft_abort('Row mismatch','mat_apply_vec',__FILE__)
 if(a%n/=self%nc)call oft_abort('Col mismatch','mat_apply_vec',__FILE__)
 copied(1)=native_get_vals(a,atmp)
-copied(2)=native_get_vals(b,btmp)
+copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.)
 IF(.NOT.ASSOCIATED(self%pattern))CALL native_matrix_adopt_pattern(self)
 IF(ASSOCIATED(self%pattern%lc_small))THEN
   CALL nk_csr_matvec(self%nr,self%kr,self%pattern%lc_small,self%M,atmp,btmp)
@@ -2713,10 +3077,11 @@ CLASS(oft_cvector), INTENT(inout) :: b !< Result of matrix product
 LOGICAL :: copied(2)
 COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp,btmp
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 IF(b%n/=self%nr)CALL oft_abort('Row mismatch','mat_apply_cvec',__FILE__)
 IF(a%n/=self%nc)CALL oft_abort('Col mismatch','mat_apply_cvec',__FILE__)
 copied(1)=native_get_vals(a,atmp)
-copied(2)=native_get_vals(b,btmp)
+copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.)
 IF(.NOT.ASSOCIATED(self%pattern))CALL native_matrix_adopt_pattern(self)
 IF(ASSOCIATED(self%pattern%lc_small))THEN
   CALL nk_csr_matvec(self%nr,self%kr,self%pattern%lc_small,self%M,atmp,btmp)
@@ -2740,10 +3105,11 @@ class(oft_vector), intent(inout) :: b !< Result of matrix product
 LOGICAL :: copied(2)
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp,btmp
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 if(b%n/=self%nc)call oft_abort('Col mismatch','mat_applyt_vec',__FILE__)
 if(a%n/=self%nr)call oft_abort('Row mismatch','mat_applyt_vec',__FILE__)
 copied(1)=native_get_vals(a,atmp)
-copied(2)=native_get_vals(b,btmp)
+copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.)
 IF(.NOT.ASSOCIATED(self%pattern))CALL native_matrix_adopt_pattern(self)
 !$omp critical (oft_native_csc_build)
 CALL native_csc_build(self%pattern%csc,self%kr,self%lc,self%nr,self%nc)
@@ -2766,10 +3132,11 @@ class(oft_cvector), intent(inout) :: b !< Result of matrix product
 LOGICAL :: copied(2)
 complex(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp,btmp
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 if(b%n/=self%nc)call oft_abort('Col mismatch','mat_applyt_cvec',__FILE__)
 if(a%n/=self%nr)call oft_abort('Row mismatch','mat_applyt_cvec',__FILE__)
 copied(1)=native_get_vals(a,atmp)
-copied(2)=native_get_vals(b,btmp)
+copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.)
 IF(.NOT.ASSOCIATED(self%pattern))CALL native_matrix_adopt_pattern(self)
 !$omp critical (oft_native_csc_build)
 CALL native_csc_build(self%pattern%csc,self%kr,self%lc,self%nr,self%nc)
@@ -2794,12 +3161,14 @@ integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 self%full_current=.FALSE.
 if(ANY(i_inds>self%nr))call oft_abort('Index exceeds graph','mat_set_values',__FILE__)
 if(ANY(j_inds>self%nc))call oft_abort('Index exceeds graph','mat_set_values',__FILE__)
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
 IF(ANY(loc==0))CALL oft_abort('Entry not found!','mat_set_values',__FILE__)
 CALL nk_set_at(n,m,loc,b,self%M)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine mat_set_values
 !---------------------------------------------------------------------------------
@@ -2817,12 +3186,14 @@ integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 integer(i4), optional, intent(inout) :: loc_cache(n,m) !< Cache of entry locations
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','mat_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','mat_add_values',__FILE__)
 self%full_current=.FALSE.
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
 IF(ANY(loc==0))CALL oft_abort('Entry not found!','mat_add_values',__FILE__)
 CALL nk_add_at(n,m,loc,b,self%M)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine mat_add_values
 !---------------------------------------------------------------------------------
@@ -2840,12 +3211,14 @@ integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 integer(i4), optional, intent(inout) :: loc_cache(n,m) !< Cache of entry locations
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','mat_atomic_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','mat_atomic_add_values',__FILE__)
 self%full_current=.FALSE.
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
 IF(ANY(loc==0))CALL oft_abort('Entry not found!','mat_atomic_add_values',__FILE__)
 CALL nk_atomic_add_at(n,m,loc,b,self%M)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine mat_atomic_add_values
 !---------------------------------------------------------------------------------
@@ -2855,6 +3228,7 @@ subroutine mat_assemble(self,diag)
 class(oft_native_matrix), intent(inout) :: self !< Matrix object
 class(oft_vector), optional, target, intent(inout) :: diag !< Diagonal entries of matrix [nr] (optional)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 IF(.NOT.ASSOCIATED(self%pattern))CALL native_matrix_adopt_pattern(self)
 !---Setup diagonal scaling
 if(present(diag))then
@@ -2890,6 +3264,7 @@ class(oft_native_matrix), intent(inout) :: self !< Matrix object
 DEBUG_STACK_PUSH
 self%full_current=.FALSE.
 CALL nk_set(self%nnz,0.d0,self%M)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine mat_zero
 !---------------------------------------------------------------------------------
@@ -2904,12 +3279,14 @@ logical, optional, intent(in) :: keep_diag !< Keep diagonal entries
 logical :: zero_diag
 INTEGER(i4) :: ioff
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 self%full_current=.FALSE.
 zero_diag=.TRUE.
 IF(PRESENT(keep_diag))zero_diag=(.NOT.keep_diag)
 ioff=0
 IF(PRESENT(iblock))ioff=self%i_map(iblock)%offset
 CALL nk_csr_zero_rows(nrows,irows,ioff,self%kr,self%lc,zero_diag,self%M)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine mat_zero_rows
 !---------------------------------------------------------------------------------
@@ -2924,14 +3301,138 @@ logical, optional, intent(in) :: keep_diag !< Keep diagonal entries
 logical :: zero_diag
 INTEGER(i4) :: coff
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 self%full_current=.FALSE.
 zero_diag=.TRUE.
 IF(PRESENT(keep_diag))zero_diag=(.NOT.keep_diag)
 coff=0
 IF(PRESENT(jblock))coff=self%j_map(jblock)%offset
 CALL nk_csr_zero_cols(self%nr,ncols,icols,coff,self%kr,self%lc,zero_diag,self%M)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine mat_zero_cols
+!---------------------------------------------------------------------------------
+!> Borrow the values of a real CRS matrix without a copy
+!!
+!! Returns a pointer to the matrix's own storage. The rules are those of `borrow_local` for
+!! vectors (@ref oft_la_base::vector_borrow_local "vector_borrow_local"): release with the same
+!! arguments, do not call other methods of the matrix before the release, only write if `mode`
+!! allows it, and set every entry with @ref oft_la_base::oft_access_write "OFT_ACCESS_WRITE".
+!!
+!! With `full=.TRUE.` the values of the full local matrix are returned, which are first updated
+!! if needed (collective, requires @ref native_matrix_setup_full).
+!---------------------------------------------------------------------------------
+SUBROUTINE mat_borrow_vals(self,vals,mode,full)
+CLASS(oft_native_matrix), INTENT(inout) :: self !< Matrix object
+REAL(r8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:) !< Matrix values (output)
+INTEGER(i4), INTENT(in) :: mode !< Access mode (`OFT_ACCESS_READ`, `OFT_ACCESS_WRITE` or `OFT_ACCESS_READWRITE`)
+LOGICAL, OPTIONAL, INTENT(in) :: full !< Get full local values (`Mfull`)? (optional, read only)
+LOGICAL :: use_full
+DEBUG_STACK_PUSH
+CALL native_check_mode(mode,'mat_borrow_vals')
+use_full=.FALSE.
+IF(PRESENT(full))use_full=full
+IF(use_full)THEN
+  IF(mode/=OFT_ACCESS_READ)CALL oft_abort('Full local values are read only','mat_borrow_vals',__FILE__)
+  IF(.NOT.self%full_current)CALL self%update_slice
+  IF(.NOT.ASSOCIATED(self%Mfull))CALL oft_abort('Full local matrix not available','mat_borrow_vals',__FILE__)
+  CALL oft_dev_to_host(self%dev_Mfull)
+  vals=>self%Mfull
+ELSE
+  IF(mode/=OFT_ACCESS_WRITE)CALL oft_dev_to_host(self%dev_M)
+  vals=>self%M
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE mat_borrow_vals
+!---------------------------------------------------------------------------------
+!> Release matrix values obtained with `borrow_vals`
+!!
+!! If `mode` includes @ref oft_la_base::oft_access_write "OFT_ACCESS_WRITE" values that depend
+!! on them (full local matrix and device copy) become stale.
+!---------------------------------------------------------------------------------
+SUBROUTINE mat_release_vals(self,vals,mode)
+CLASS(oft_native_matrix), INTENT(inout) :: self !< Matrix object
+REAL(r8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:) !< Borrowed values (nullified on return)
+INTEGER(i4), INTENT(in) :: mode !< Access mode used in the matching borrow
+LOGICAL :: match
+CALL native_check_mode(mode,'mat_release_vals')
+!---Check that the values were borrowed from this matrix (zero-size targets never match)
+match=(SIZE(self%M)==0)
+IF(.NOT.match)match=ASSOCIATED(vals,self%M)
+IF((.NOT.match).AND.(mode==OFT_ACCESS_READ).AND.ASSOCIATED(self%Mfull))match=ASSOCIATED(vals,self%Mfull)
+IF(.NOT.match)CALL oft_abort('Values were not borrowed from this matrix','mat_release_vals',__FILE__)
+NULLIFY(vals)
+IF(IAND(mode,OFT_ACCESS_WRITE)/=0)CALL mat_host_changed(self)
+END SUBROUTINE mat_release_vals
+!---------------------------------------------------------------------------------
+!> Borrow the values of a real CRS matrix for device kernels
+!!
+!! The device copy is created on first use, which requires GPU offload to be enabled
+!! (`oft_env%use_gpu`). Values are only transferred if they are needed and stale. Otherwise as
+!! @ref mat_borrow_vals. `vals` may only be used in device kernels.
+!---------------------------------------------------------------------------------
+SUBROUTINE mat_borrow_device(self,vals,mode,full)
+CLASS(oft_native_matrix), INTENT(inout) :: self !< Matrix object
+REAL(r8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:) !< Matrix values for device kernels (output)
+INTEGER(i4), INTENT(in) :: mode !< Access mode (`OFT_ACCESS_READ`, `OFT_ACCESS_WRITE` or `OFT_ACCESS_READWRITE`)
+LOGICAL, OPTIONAL, INTENT(in) :: full !< Get full local values (`Mfull`)? (optional, read only)
+LOGICAL :: use_full
+DEBUG_STACK_PUSH
+CALL native_check_mode(mode,'mat_borrow_device')
+use_full=.FALSE.
+IF(PRESENT(full))use_full=full
+IF(use_full)THEN
+  IF(mode/=OFT_ACCESS_READ)CALL oft_abort('Full local values are read only','mat_borrow_device',__FILE__)
+  IF(.NOT.self%full_current)CALL self%update_slice
+  IF(.NOT.ASSOCIATED(self%Mfull))CALL oft_abort('Full local matrix not available','mat_borrow_device',__FILE__)
+  !$omp critical (native_dev_create)
+  IF(.NOT.self%dev_Mfull%enabled)CALL oft_dev_create(self%dev_Mfull,self%Mfull)
+  !$omp end critical (native_dev_create)
+  CALL oft_dev_to_device(self%dev_Mfull)
+  CALL oft_dev_get(self%dev_Mfull,vals)
+ELSE
+  !$omp critical (native_dev_create)
+  IF(.NOT.self%dev_M%enabled)CALL oft_dev_create(self%dev_M,self%M)
+  !$omp end critical (native_dev_create)
+  IF(mode/=OFT_ACCESS_WRITE)CALL oft_dev_to_device(self%dev_M)
+  CALL oft_dev_get(self%dev_M,vals)
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE mat_borrow_device
+!---------------------------------------------------------------------------------
+!> Release matrix values obtained with `borrow_device`
+!!
+!! If `mode` includes @ref oft_la_base::oft_access_write "OFT_ACCESS_WRITE" the host values
+!! become stale.
+!---------------------------------------------------------------------------------
+SUBROUTINE mat_release_device(self,vals,mode)
+CLASS(oft_native_matrix), INTENT(inout) :: self !< Matrix object
+REAL(r8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:) !< Borrowed values (nullified on return)
+INTEGER(i4), INTENT(in) :: mode !< Access mode used in the matching borrow
+CALL native_check_mode(mode,'mat_release_device')
+NULLIFY(vals)
+IF(IAND(mode,OFT_ACCESS_WRITE)/=0)THEN
+  self%full_current=.FALSE.
+  CALL oft_dev_device_changed(self%dev_M)
+END IF
+END SUBROUTINE mat_release_device
+!---------------------------------------------------------------------------------
+!> Make host values current, for code that uses `M` directly
+!!
+!! Call before reading `M` or changing only some of its values.
+!---------------------------------------------------------------------------------
+SUBROUTINE mat_sync_host(self)
+CLASS(oft_native_matrix), INTENT(inout) :: self !< Matrix object
+CALL oft_dev_to_host(self%dev_M)
+END SUBROUTINE mat_sync_host
+!---------------------------------------------------------------------------------
+!> Record that host values were changed by code that uses `M` directly
+!---------------------------------------------------------------------------------
+SUBROUTINE mat_host_changed(self)
+CLASS(oft_native_matrix), INTENT(inout) :: self !< Matrix object
+self%full_current=.FALSE.
+CALL oft_dev_host_changed(self%dev_M)
+END SUBROUTINE mat_host_changed
 !---------------------------------------------------------------------------------
 !> Delete matrix
 !!
@@ -2941,6 +3442,8 @@ end subroutine mat_zero_cols
 subroutine mat_delete(self)
 CLASS(oft_native_matrix), INTENT(inout) :: self !< Matrix object
 DEBUG_STACK_PUSH
+CALL oft_dev_delete(self%dev_M)
+CALL oft_dev_delete(self%dev_Mfull)
 self%full_current=.FALSE.
 if(ASSOCIATED(self%M))deallocate(self%M)
 if(ASSOCIATED(self%Md))deallocate(self%Md)
@@ -2974,6 +3477,7 @@ integer(i4) :: i, j
 INTEGER(i8), ALLOCATABLE, DIMENSION(:) :: lg !< global index of each element
 TYPE(hdf5_file) :: fh
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 IF(oft_env%nprocs>1)CALL oft_abort('Not supported for nprocs>1','mat_save',__FILE__)
 ALLOCATE(lg(self%nr))
 IF(PRESENT(bc_flags))THEN
@@ -3457,10 +3961,12 @@ IF(.NOT.ASSOCIATED(self%pattern%linkage))CALL oft_abort('Linkage not built (see 
 !---Linkage may have been built through another matrix sharing the pattern
 CALL native_pattern_alias(self%pattern,self%kr,self%lc,self%map,self%linkage,self%redind,self%nred,self%nnz)
 !---Get values
+CALL oft_dev_to_host(self%dev_M)
 CALL nk_copy(self%nnz,self%M,self%Mfull)
 CALL oft_global_stitch(self%pattern%linkage,self%Mfull,1)
 !---Replace redundant rows with identity rows
 IF(self%pattern%nred>0)CALL nk_csr_identity_rows(self%pattern%nred,self%pattern%redind,self%kr,self%lc,self%Mfull)
+CALL oft_dev_host_changed(self%dev_Mfull)
 self%full_current=.TRUE.
 DEBUG_STACK_POP
 END SUBROUTINE matrix_update_slice
@@ -3562,7 +4068,9 @@ DEBUG_STACK_PUSH
 IF(oft_debug_print(3))WRITE(*,*)'  Get local slice'
 IF(.NOT.ASSOCIATED(self%ext))CALL oft_abort('Submatrix not set up','submatrix_update_slice',__FILE__)
 CALL matrix_update_slice(self%parent)
+CALL oft_dev_to_host(self%parent%dev_Mfull)
 CALL scatter_local(self%ext%vplan,self%parent%Mfull,self%M,OFT_SCATTER_INSERT)
+CALL oft_dev_host_changed(self%dev_M)
 self%full_current=.FALSE.
 DEBUG_STACK_POP
 end subroutine submatrix_update_slice
@@ -3754,10 +4262,11 @@ LOGICAL :: copied(2)
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
 COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: btmp
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 IF(b%n/=self%nr)CALL oft_abort('Row mismatch','cmat_apply_vec',__FILE__)
 IF(a%n/=self%nc)CALL oft_abort('Col mismatch','cmat_apply_vec',__FILE__)
 copied(1)=native_get_vals(a,atmp)
-copied(2)=native_get_vals(b,btmp)
+copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.)
 IF(.NOT.ASSOCIATED(self%pattern))CALL native_matrix_adopt_pattern(self)
 IF(ASSOCIATED(self%pattern%lc_small))THEN
   CALL nk_csr_matvec(self%nr,self%kr,self%pattern%lc_small,self%M,atmp,btmp)
@@ -3781,10 +4290,11 @@ CLASS(oft_cvector), INTENT(inout) :: b !< Result of matrix product
 LOGICAL :: copied(2)
 COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp,btmp
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 IF(b%n/=self%nr)CALL oft_abort('Row mismatch','cmat_apply_cvec',__FILE__)
 IF(a%n/=self%nc)CALL oft_abort('Col mismatch','cmat_apply_cvec',__FILE__)
 copied(1)=native_get_vals(a,atmp)
-copied(2)=native_get_vals(b,btmp)
+copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.)
 IF(.NOT.ASSOCIATED(self%pattern))CALL native_matrix_adopt_pattern(self)
 IF(ASSOCIATED(self%pattern%lc_small))THEN
   CALL nk_csr_matvec(self%nr,self%kr,self%pattern%lc_small,self%M,atmp,btmp)
@@ -3809,10 +4319,11 @@ LOGICAL :: copied(2)
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
 COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: btmp
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 IF(b%n/=self%nc)CALL oft_abort('Col mismatch','cmat_applyt_vec',__FILE__)
 IF(a%n/=self%nr)CALL oft_abort('Row mismatch','cmat_applyt_vec',__FILE__)
 copied(1)=native_get_vals(a,atmp)
-copied(2)=native_get_vals(b,btmp)
+copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.)
 IF(.NOT.ASSOCIATED(self%pattern))CALL native_matrix_adopt_pattern(self)
 !$omp critical (oft_native_csc_build)
 CALL native_csc_build(self%pattern%csc,self%kr,self%lc,self%nr,self%nc)
@@ -3835,10 +4346,11 @@ CLASS(oft_cvector), INTENT(inout) :: b !< Result of matrix product
 LOGICAL :: copied(2)
 COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp,btmp
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 IF(b%n/=self%nc)CALL oft_abort('Col mismatch','cmat_applyt_cvec',__FILE__)
 IF(a%n/=self%nr)CALL oft_abort('Row mismatch','cmat_applyt_cvec',__FILE__)
 copied(1)=native_get_vals(a,atmp)
-copied(2)=native_get_vals(b,btmp)
+copied(2)=native_get_vals(b,btmp,overwrite=.TRUE.)
 IF(.NOT.ASSOCIATED(self%pattern))CALL native_matrix_adopt_pattern(self)
 !$omp critical (oft_native_csc_build)
 CALL native_csc_build(self%pattern%csc,self%kr,self%lc,self%nr,self%nc)
@@ -3863,12 +4375,14 @@ integer(i4), optional, intent(in) :: iblock !< Row block (optional)
 integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 self%full_current=.FALSE.
 if(ANY(i_inds>self%nr))call oft_abort('Index exceeds graph','cmat_set_values',__FILE__)
 if(ANY(j_inds>self%nc))call oft_abort('Index exceeds graph','cmat_set_values',__FILE__)
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock)
 IF(ANY(loc==0))CALL oft_abort('Entry not found!','cmat_set_values',__FILE__)
 CALL nk_set_at(n,m,loc,b,self%M)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine cmat_set_values
 !---------------------------------------------------------------------------------
@@ -3886,12 +4400,14 @@ INTEGER(i4), OPTIONAL, INTENT(in) :: jblock !< Column block (optional)
 INTEGER(i4), OPTIONAL, INTENT(inout) :: loc_cache(n,m) !< Cache of entry locations
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','cmat_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','cmat_add_values',__FILE__)
 self%full_current=.FALSE.
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
 IF(ANY(loc==0))CALL oft_abort('Entry not found!','cmat_add_values',__FILE__)
 CALL nk_add_at(n,m,loc,b,self%M)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 END SUBROUTINE cmat_add_values
 !---------------------------------------------------------------------------------
@@ -3909,12 +4425,14 @@ integer(i4), optional, intent(in) :: jblock !< Column block (optional)
 integer(i4), optional, intent(inout) :: loc_cache(n,m) !< Cache of entry locations
 INTEGER(i4) :: loc(n,m)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 IF(ANY(i_inds>self%nr))CALL oft_abort('Index exceeds graph','cmat_atomic_add_values',__FILE__)
 IF(ANY(j_inds>self%nc))CALL oft_abort('Index exceeds graph','cmat_atomic_add_values',__FILE__)
 self%full_current=.FALSE.
 CALL native_locate(self%kr,self%lc,self%map,self%j_map,n,m,i_inds,j_inds,loc,iblock,jblock,loc_cache)
 IF(ANY(loc==0))CALL oft_abort('Entry not found!','cmat_atomic_add_values',__FILE__)
 CALL nk_atomic_add_at(n,m,loc,b,self%M)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine cmat_atomic_add_values
 !---------------------------------------------------------------------------------
@@ -3924,6 +4442,7 @@ subroutine cmat_assemble(self,diag)
 CLASS(oft_native_cmatrix), INTENT(inout) :: self !< Matrix object
 class(oft_cvector), optional, target, intent(inout) :: diag !< Diagonal entries of matrix [nr] (optional)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 IF(.NOT.ASSOCIATED(self%pattern))CALL native_matrix_adopt_pattern(self)
 !---Setup diagonal scaling
 if(present(diag))then
@@ -3959,6 +4478,7 @@ CLASS(oft_native_cmatrix), INTENT(inout) :: self !< Matrix object
 DEBUG_STACK_PUSH
 self%full_current=.FALSE.
 CALL nk_set(self%nnz,(0.d0,0.d0),self%M)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine cmat_zero
 !---------------------------------------------------------------------------------
@@ -3973,12 +4493,14 @@ logical, optional, intent(in) :: keep_diag !< Keep diagonal entries
 logical :: zero_diag
 INTEGER(i4) :: ioff
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 self%full_current=.FALSE.
 zero_diag=.TRUE.
 IF(PRESENT(keep_diag))zero_diag=(.NOT.keep_diag)
 ioff=0
 IF(PRESENT(iblock))ioff=self%i_map(iblock)%offset
 CALL nk_csr_zero_rows(nrows,irows,ioff,self%kr,self%lc,zero_diag,self%M)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine cmat_zero_rows
 !---------------------------------------------------------------------------------
@@ -3993,14 +4515,102 @@ logical, optional, intent(in) :: keep_diag !< Keep diagonal entries
 logical :: zero_diag
 INTEGER(i4) :: coff
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 self%full_current=.FALSE.
 zero_diag=.TRUE.
 IF(PRESENT(keep_diag))zero_diag=(.NOT.keep_diag)
 coff=0
 IF(PRESENT(jblock))coff=self%j_map(jblock)%offset
 CALL nk_csr_zero_cols(self%nr,ncols,icols,coff,self%kr,self%lc,zero_diag,self%M)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine cmat_zero_cols
+!---------------------------------------------------------------------------------
+!> Borrow the values of a complex CRS matrix without a copy
+!!
+!! See @ref mat_borrow_vals.
+!---------------------------------------------------------------------------------
+SUBROUTINE cmat_borrow_vals(self,vals,mode)
+CLASS(oft_native_cmatrix), INTENT(inout) :: self !< Matrix object
+COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:) !< Matrix values (output)
+INTEGER(i4), INTENT(in) :: mode !< Access mode (`OFT_ACCESS_READ`, `OFT_ACCESS_WRITE` or `OFT_ACCESS_READWRITE`)
+DEBUG_STACK_PUSH
+CALL native_check_mode(mode,'cmat_borrow_vals')
+IF(mode/=OFT_ACCESS_WRITE)CALL oft_dev_to_host(self%dev_M)
+vals=>self%M
+DEBUG_STACK_POP
+END SUBROUTINE cmat_borrow_vals
+!---------------------------------------------------------------------------------
+!> Release matrix values obtained with `borrow_vals`
+!!
+!! If `mode` includes @ref oft_la_base::oft_access_write "OFT_ACCESS_WRITE" values that depend
+!! on them (device copy) become stale.
+!---------------------------------------------------------------------------------
+SUBROUTINE cmat_release_vals(self,vals,mode)
+CLASS(oft_native_cmatrix), INTENT(inout) :: self !< Matrix object
+COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:) !< Borrowed values (nullified on return)
+INTEGER(i4), INTENT(in) :: mode !< Access mode used in the matching borrow
+LOGICAL :: match
+CALL native_check_mode(mode,'cmat_release_vals')
+!---Check that the values were borrowed from this matrix (zero-size targets never match)
+match=(SIZE(self%M)==0)
+IF(.NOT.match)match=ASSOCIATED(vals,self%M)
+IF(.NOT.match)CALL oft_abort('Values were not borrowed from this matrix','cmat_release_vals',__FILE__)
+NULLIFY(vals)
+IF(IAND(mode,OFT_ACCESS_WRITE)/=0)CALL cmat_host_changed(self)
+END SUBROUTINE cmat_release_vals
+!---------------------------------------------------------------------------------
+!> Borrow the values of a complex CRS matrix for device kernels
+!!
+!! See @ref mat_borrow_device.
+!---------------------------------------------------------------------------------
+SUBROUTINE cmat_borrow_device(self,vals,mode)
+CLASS(oft_native_cmatrix), INTENT(inout) :: self !< Matrix object
+COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:) !< Matrix values for device kernels (output)
+INTEGER(i4), INTENT(in) :: mode !< Access mode (`OFT_ACCESS_READ`, `OFT_ACCESS_WRITE` or `OFT_ACCESS_READWRITE`)
+DEBUG_STACK_PUSH
+CALL native_check_mode(mode,'cmat_borrow_device')
+!$omp critical (native_dev_create)
+IF(.NOT.self%dev_M%enabled)CALL oft_dev_create(self%dev_M,self%M)
+!$omp end critical (native_dev_create)
+IF(mode/=OFT_ACCESS_WRITE)CALL oft_dev_to_device(self%dev_M)
+CALL oft_dev_get(self%dev_M,vals)
+DEBUG_STACK_POP
+END SUBROUTINE cmat_borrow_device
+!---------------------------------------------------------------------------------
+!> Release matrix values obtained with `borrow_device`
+!!
+!! If `mode` includes @ref oft_la_base::oft_access_write "OFT_ACCESS_WRITE" the host values
+!! become stale.
+!---------------------------------------------------------------------------------
+SUBROUTINE cmat_release_device(self,vals,mode)
+CLASS(oft_native_cmatrix), INTENT(inout) :: self !< Matrix object
+COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:) !< Borrowed values (nullified on return)
+INTEGER(i4), INTENT(in) :: mode !< Access mode used in the matching borrow
+CALL native_check_mode(mode,'cmat_release_device')
+NULLIFY(vals)
+IF(IAND(mode,OFT_ACCESS_WRITE)/=0)THEN
+  self%full_current=.FALSE.
+  CALL oft_dev_device_changed(self%dev_M)
+END IF
+END SUBROUTINE cmat_release_device
+!---------------------------------------------------------------------------------
+!> Make host values current, for code that uses `M` directly
+!!
+!! Call before reading `M` or changing only some of its values.
+!---------------------------------------------------------------------------------
+SUBROUTINE cmat_sync_host(self)
+CLASS(oft_native_cmatrix), INTENT(inout) :: self !< Matrix object
+CALL oft_dev_to_host(self%dev_M)
+END SUBROUTINE cmat_sync_host
+!---------------------------------------------------------------------------------
+!> Record that host values were changed by code that uses `M` directly
+!---------------------------------------------------------------------------------
+SUBROUTINE cmat_host_changed(self)
+CLASS(oft_native_cmatrix), INTENT(inout) :: self !< Matrix object
+self%full_current=.FALSE.
+CALL oft_dev_host_changed(self%dev_M)
+END SUBROUTINE cmat_host_changed
 !---------------------------------------------------------------------------------
 !> Delete matrix
 !!
@@ -4010,6 +4620,7 @@ end subroutine cmat_zero_cols
 subroutine cmat_delete(self)
 CLASS(oft_native_cmatrix), INTENT(inout) :: self !< Matrix object
 DEBUG_STACK_PUSH
+CALL oft_dev_delete(self%dev_M)
 self%full_current=.FALSE.
 if(ASSOCIATED(self%M))deallocate(self%M)
 if(ASSOCIATED(self%Md))deallocate(self%Md)
@@ -4038,6 +4649,7 @@ class(oft_vector), target, intent(inout) :: a !< Source field
 class(oft_vector), intent(inout) :: b !< Result of matrix product
 real(r8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 NULLIFY(avals,bvals)
 CALL a%get_local(avals)
 CALL b%get_local(bvals)
@@ -4057,6 +4669,7 @@ class(oft_cvector), target, intent(inout) :: a !< Source field
 class(oft_cvector), intent(inout) :: b !< Result of matrix product
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 NULLIFY(avals,bvals)
 CALL a%get_local(avals)
 CALL b%get_local(bvals)
@@ -4076,6 +4689,7 @@ class(oft_vector), target, intent(inout) :: a !< Source field
 class(oft_vector), intent(inout) :: b !< Result of matrix product
 real(r8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 NULLIFY(avals,bvals)
 CALL a%get_local(avals)
 CALL b%get_local(bvals)
@@ -4095,6 +4709,7 @@ class(oft_cvector), target, intent(inout) :: a !< Source field
 class(oft_cvector), intent(inout) :: b !< Result of matrix product
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 NULLIFY(avals,bvals)
 CALL a%get_local(avals)
 CALL b%get_local(bvals)
@@ -4117,6 +4732,7 @@ INTEGER(i4), OPTIONAL, INTENT(in) :: iblock !< Row block (optional)
 INTEGER(i4), OPTIONAL, INTENT(in) :: jblock !< Column block (optional)
 INTEGER(i4) :: ioff,joff
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 ioff=0
 joff=0
 IF(PRESENT(iblock).AND.PRESENT(jblock))THEN
@@ -4128,6 +4744,7 @@ END IF
 IF(ANY(ioff+i_inds>self%nr))CALL oft_abort('Index exceeds graph','dense_mat_set_values',__FILE__)
 IF(ANY(joff+j_inds>self%nc))CALL oft_abort('Index exceeds graph','dense_mat_set_values',__FILE__)
 CALL nk_dense_insert(self%nr,self%nc,self%M,n,m,i_inds,j_inds,ioff,joff,b,0)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 END SUBROUTINE dense_mat_set_values
 !---------------------------------------------------------------------------------
@@ -4145,6 +4762,7 @@ INTEGER(i4), OPTIONAL, INTENT(in) :: jblock !< Column block (optional)
 INTEGER(i4), OPTIONAL, INTENT(inout) :: loc_cache(n,m) !< Cache of entry locations (unused)
 INTEGER(i4) :: ioff,joff
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 ioff=0
 joff=0
 IF(PRESENT(iblock).AND.PRESENT(jblock))THEN
@@ -4156,6 +4774,7 @@ END IF
 IF(ANY(ioff+i_inds>self%nr))CALL oft_abort('Index exceeds graph','dense_mat_add_values',__FILE__)
 IF(ANY(joff+j_inds>self%nc))CALL oft_abort('Index exceeds graph','dense_mat_add_values',__FILE__)
 CALL nk_dense_insert(self%nr,self%nc,self%M,n,m,i_inds,j_inds,ioff,joff,b,1)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 END SUBROUTINE dense_mat_add_values
 !---------------------------------------------------------------------------------
@@ -4173,6 +4792,7 @@ INTEGER(i4), OPTIONAL, INTENT(in) :: jblock !< Column block (optional)
 INTEGER(i4), OPTIONAL, INTENT(inout) :: loc_cache(n,m) !< Cache of entry locations (unused)
 INTEGER(i4) :: ioff,joff
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 ioff=0
 joff=0
 IF(PRESENT(iblock).AND.PRESENT(jblock))THEN
@@ -4184,6 +4804,7 @@ END IF
 IF(ANY(ioff+i_inds>self%nr))CALL oft_abort('Index exceeds graph','dense_mat_atomic_add_values',__FILE__)
 IF(ANY(joff+j_inds>self%nc))CALL oft_abort('Index exceeds graph','dense_mat_atomic_add_values',__FILE__)
 CALL nk_dense_insert(self%nr,self%nc,self%M,n,m,i_inds,j_inds,ioff,joff,b,2)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 END SUBROUTINE dense_mat_atomic_add_values
 !---------------------------------------------------------------------------------
@@ -4193,6 +4814,7 @@ subroutine dense_mat_assemble(self,diag)
 CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
 class(oft_vector), optional, target, intent(inout) :: diag !< Diagonal entries of matrix [nr] (optional)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 !---Setup diagonal scaling
 if(present(diag))then
   IF(associated(self%D))THEN
@@ -4218,6 +4840,7 @@ subroutine dense_mat_zero(self)
 class(oft_native_dense_matrix), intent(inout) :: self
 DEBUG_STACK_PUSH
 self%M=0.d0
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine dense_mat_zero
 !---------------------------------------------------------------------------------
@@ -4232,11 +4855,13 @@ logical, optional, intent(in) :: keep_diag !< Keep diagonal entries
 logical :: zero_diag
 INTEGER(i4) :: offset
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 zero_diag=.TRUE.
 IF(PRESENT(keep_diag))zero_diag=(.NOT.keep_diag)
 offset=0
 IF(PRESENT(iblock))offset=self%i_map(iblock)%offset
 CALL nk_dense_zero_rows(self%nr,self%nc,self%M,nrows,irows,offset,zero_diag)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine dense_mat_zero_rows
 !---------------------------------------------------------------------------------
@@ -4251,19 +4876,111 @@ logical, optional, intent(in) :: keep_diag !< Keep diagonal entries
 logical :: zero_diag
 INTEGER(i4) :: offset
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 zero_diag=.TRUE.
 IF(PRESENT(keep_diag))zero_diag=(.NOT.keep_diag)
 offset=0
 IF(PRESENT(jblock))offset=self%j_map(jblock)%offset
 CALL nk_dense_zero_cols(self%nr,self%nc,self%M,ncols,icols,offset,zero_diag)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine dense_mat_zero_cols
+!---------------------------------------------------------------------------------
+!> Borrow the values of a real dense matrix without a copy
+!!
+!! See @ref mat_borrow_vals.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_mat_borrow_vals(self,vals,mode)
+CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
+REAL(r8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:,:) !< Matrix values (output)
+INTEGER(i4), INTENT(in) :: mode !< Access mode (`OFT_ACCESS_READ`, `OFT_ACCESS_WRITE` or `OFT_ACCESS_READWRITE`)
+DEBUG_STACK_PUSH
+CALL native_check_mode(mode,'dense_mat_borrow_vals')
+IF(mode/=OFT_ACCESS_WRITE)CALL oft_dev_to_host(self%dev_M)
+vals=>self%M
+DEBUG_STACK_POP
+END SUBROUTINE dense_mat_borrow_vals
+!---------------------------------------------------------------------------------
+!> Release matrix values obtained with `borrow_vals`
+!!
+!! If `mode` includes @ref oft_la_base::oft_access_write "OFT_ACCESS_WRITE" values that depend
+!! on them (device copy) become stale.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_mat_release_vals(self,vals,mode)
+CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
+REAL(r8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:,:) !< Borrowed values (nullified on return)
+INTEGER(i4), INTENT(in) :: mode !< Access mode used in the matching borrow
+LOGICAL :: match
+CALL native_check_mode(mode,'dense_mat_release_vals')
+!---Check that the values were borrowed from this matrix (zero-size targets never match)
+match=(SIZE(self%M)==0)
+IF(.NOT.match)match=ASSOCIATED(vals,self%M)
+IF(.NOT.match)CALL oft_abort('Values were not borrowed from this matrix','dense_mat_release_vals',__FILE__)
+NULLIFY(vals)
+IF(IAND(mode,OFT_ACCESS_WRITE)/=0)CALL dense_mat_host_changed(self)
+END SUBROUTINE dense_mat_release_vals
+!---------------------------------------------------------------------------------
+!> Borrow the values of a real dense matrix for device kernels
+!!
+!! See @ref mat_borrow_device.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_mat_borrow_device(self,vals,mode)
+CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
+REAL(r8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:,:) !< Matrix values for device kernels (output)
+INTEGER(i4), INTENT(in) :: mode !< Access mode (`OFT_ACCESS_READ`, `OFT_ACCESS_WRITE` or `OFT_ACCESS_READWRITE`)
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: tmp
+DEBUG_STACK_PUSH
+CALL native_check_mode(mode,'dense_mat_borrow_device')
+!$omp critical (native_dev_create)
+IF(.NOT.self%dev_M%enabled)THEN
+  tmp(1:SIZE(self%M))=>self%M
+  CALL oft_dev_create(self%dev_M,tmp)
+END IF
+!$omp end critical (native_dev_create)
+IF(mode/=OFT_ACCESS_WRITE)CALL oft_dev_to_device(self%dev_M)
+CALL oft_dev_get(self%dev_M,tmp)
+vals(1:SIZE(self%M,DIM=1),1:SIZE(self%M,DIM=2))=>tmp
+DEBUG_STACK_POP
+END SUBROUTINE dense_mat_borrow_device
+!---------------------------------------------------------------------------------
+!> Release matrix values obtained with `borrow_device`
+!!
+!! If `mode` includes @ref oft_la_base::oft_access_write "OFT_ACCESS_WRITE" the host values
+!! become stale.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_mat_release_device(self,vals,mode)
+CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
+REAL(r8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:,:) !< Borrowed values (nullified on return)
+INTEGER(i4), INTENT(in) :: mode !< Access mode used in the matching borrow
+CALL native_check_mode(mode,'dense_mat_release_device')
+NULLIFY(vals)
+IF(IAND(mode,OFT_ACCESS_WRITE)/=0)THEN
+  CALL oft_dev_device_changed(self%dev_M)
+END IF
+END SUBROUTINE dense_mat_release_device
+!---------------------------------------------------------------------------------
+!> Make host values current, for code that uses `M` directly
+!!
+!! Call before reading `M` or changing only some of its values.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_mat_sync_host(self)
+CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
+CALL oft_dev_to_host(self%dev_M)
+END SUBROUTINE dense_mat_sync_host
+!---------------------------------------------------------------------------------
+!> Record that host values were changed by code that uses `M` directly
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_mat_host_changed(self)
+CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
+CALL oft_dev_host_changed(self%dev_M)
+END SUBROUTINE dense_mat_host_changed
 !---------------------------------------------------------------------------------
 !> Delete matrix
 !---------------------------------------------------------------------------------
 subroutine dense_mat_delete(self)
 class(oft_native_dense_matrix), intent(inout) :: self
 DEBUG_STACK_PUSH
+CALL oft_dev_delete(self%dev_M)
 if(ASSOCIATED(self%M))deallocate(self%M)
 IF(ASSOCIATED(self%D))THEN
   CALL self%D%delete
@@ -4283,6 +5000,7 @@ class(oft_cvector), intent(inout) :: b !< Result of matrix product
 real(r8), pointer, CONTIGUOUS, dimension(:) :: avals
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: bvals
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 NULLIFY(avals,bvals)
 CALL a%get_local(avals)
 CALL b%get_local(bvals)
@@ -4302,6 +5020,7 @@ class(oft_cvector), target, intent(inout) :: a !< Source field
 class(oft_cvector), intent(inout) :: b !< Result of matrix product
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 NULLIFY(avals,bvals)
 CALL a%get_local(avals)
 CALL b%get_local(bvals)
@@ -4322,6 +5041,7 @@ CLASS(oft_cvector), INTENT(inout) :: b !< Result of matrix product
 real(r8), pointer, CONTIGUOUS, dimension(:) :: avals
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: bvals
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 NULLIFY(avals,bvals)
 CALL a%get_local(avals)
 CALL b%get_local(bvals)
@@ -4341,6 +5061,7 @@ class(oft_cvector), target, intent(inout) :: a !< Source field
 class(oft_cvector), intent(inout) :: b !< Result of matrix product
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 NULLIFY(avals,bvals)
 CALL a%get_local(avals)
 CALL b%get_local(bvals)
@@ -4363,6 +5084,7 @@ INTEGER(i4), OPTIONAL, INTENT(in) :: iblock !< Row block (optional)
 INTEGER(i4), OPTIONAL, INTENT(in) :: jblock !< Column block (optional)
 INTEGER(i4) :: ioff,joff
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 ioff=0
 joff=0
 IF(PRESENT(iblock).AND.PRESENT(jblock))THEN
@@ -4374,6 +5096,7 @@ END IF
 IF(ANY(ioff+i_inds>self%nr))CALL oft_abort('Index exceeds graph','dense_cmat_set_values',__FILE__)
 IF(ANY(joff+j_inds>self%nc))CALL oft_abort('Index exceeds graph','dense_cmat_set_values',__FILE__)
 CALL nk_dense_insert(self%nr,self%nc,self%M,n,m,i_inds,j_inds,ioff,joff,b,0)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 END SUBROUTINE dense_cmat_set_values
 !---------------------------------------------------------------------------------
@@ -4391,6 +5114,7 @@ INTEGER(i4), OPTIONAL, INTENT(in) :: jblock !< Column block (optional)
 INTEGER(i4), OPTIONAL, INTENT(inout) :: loc_cache(n,m) !< Cache of entry locations (unused)
 INTEGER(i4) :: ioff,joff
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 ioff=0
 joff=0
 IF(PRESENT(iblock).AND.PRESENT(jblock))THEN
@@ -4402,6 +5126,7 @@ END IF
 IF(ANY(ioff+i_inds>self%nr))CALL oft_abort('Index exceeds graph','dense_cmat_add_values',__FILE__)
 IF(ANY(joff+j_inds>self%nc))CALL oft_abort('Index exceeds graph','dense_cmat_add_values',__FILE__)
 CALL nk_dense_insert(self%nr,self%nc,self%M,n,m,i_inds,j_inds,ioff,joff,b,1)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 END SUBROUTINE dense_cmat_add_values
 !---------------------------------------------------------------------------------
@@ -4419,6 +5144,7 @@ INTEGER(i4), OPTIONAL, INTENT(in) :: jblock !< Column block (optional)
 INTEGER(i4), OPTIONAL, INTENT(inout) :: loc_cache(n,m) !< Cache of entry locations (unused)
 INTEGER(i4) :: ioff,joff
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 ioff=0
 joff=0
 IF(PRESENT(iblock).AND.PRESENT(jblock))THEN
@@ -4430,6 +5156,7 @@ END IF
 IF(ANY(ioff+i_inds>self%nr))CALL oft_abort('Index exceeds graph','dense_cmat_atomic_add_values',__FILE__)
 IF(ANY(joff+j_inds>self%nc))CALL oft_abort('Index exceeds graph','dense_cmat_atomic_add_values',__FILE__)
 CALL nk_dense_insert(self%nr,self%nc,self%M,n,m,i_inds,j_inds,ioff,joff,b,2)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 END SUBROUTINE dense_cmat_atomic_add_values
 !---------------------------------------------------------------------------------
@@ -4439,6 +5166,7 @@ subroutine dense_cmat_assemble(self,diag)
 CLASS(oft_native_dense_cmatrix), INTENT(inout) :: self !< Matrix object
 class(oft_cvector), optional, target, intent(inout) :: diag !< Diagonal entries of matrix [nr] (optional)
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 !---Setup diagonal scaling
 if(present(diag))then
   IF(associated(self%D))THEN
@@ -4464,6 +5192,7 @@ subroutine dense_cmat_zero(self)
 class(oft_native_dense_cmatrix), intent(inout) :: self
 DEBUG_STACK_PUSH
 self%M=(0.d0,0.d0)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine dense_cmat_zero
 !---------------------------------------------------------------------------------
@@ -4478,11 +5207,13 @@ logical, optional, intent(in) :: keep_diag !< Keep diagonal entries
 logical :: zero_diag
 INTEGER(i4) :: offset
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 zero_diag=.TRUE.
 IF(PRESENT(keep_diag))zero_diag=(.NOT.keep_diag)
 offset=0
 IF(PRESENT(iblock))offset=self%i_map(iblock)%offset
 CALL nk_dense_zero_rows(self%nr,self%nc,self%M,nrows,irows,offset,zero_diag)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine dense_cmat_zero_rows
 !---------------------------------------------------------------------------------
@@ -4497,19 +5228,111 @@ logical, optional, intent(in) :: keep_diag !< Keep diagonal entries
 logical :: zero_diag
 INTEGER(i4) :: offset
 DEBUG_STACK_PUSH
+CALL oft_dev_to_host(self%dev_M)
 zero_diag=.TRUE.
 IF(PRESENT(keep_diag))zero_diag=(.NOT.keep_diag)
 offset=0
 IF(PRESENT(jblock))offset=self%j_map(jblock)%offset
 CALL nk_dense_zero_cols(self%nr,self%nc,self%M,ncols,icols,offset,zero_diag)
+CALL oft_dev_host_changed(self%dev_M)
 DEBUG_STACK_POP
 end subroutine dense_cmat_zero_cols
+!---------------------------------------------------------------------------------
+!> Borrow the values of a complex dense matrix without a copy
+!!
+!! See @ref mat_borrow_vals.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_cmat_borrow_vals(self,vals,mode)
+CLASS(oft_native_dense_cmatrix), INTENT(inout) :: self !< Matrix object
+COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:,:) !< Matrix values (output)
+INTEGER(i4), INTENT(in) :: mode !< Access mode (`OFT_ACCESS_READ`, `OFT_ACCESS_WRITE` or `OFT_ACCESS_READWRITE`)
+DEBUG_STACK_PUSH
+CALL native_check_mode(mode,'dense_cmat_borrow_vals')
+IF(mode/=OFT_ACCESS_WRITE)CALL oft_dev_to_host(self%dev_M)
+vals=>self%M
+DEBUG_STACK_POP
+END SUBROUTINE dense_cmat_borrow_vals
+!---------------------------------------------------------------------------------
+!> Release matrix values obtained with `borrow_vals`
+!!
+!! If `mode` includes @ref oft_la_base::oft_access_write "OFT_ACCESS_WRITE" values that depend
+!! on them (device copy) become stale.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_cmat_release_vals(self,vals,mode)
+CLASS(oft_native_dense_cmatrix), INTENT(inout) :: self !< Matrix object
+COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:,:) !< Borrowed values (nullified on return)
+INTEGER(i4), INTENT(in) :: mode !< Access mode used in the matching borrow
+LOGICAL :: match
+CALL native_check_mode(mode,'dense_cmat_release_vals')
+!---Check that the values were borrowed from this matrix (zero-size targets never match)
+match=(SIZE(self%M)==0)
+IF(.NOT.match)match=ASSOCIATED(vals,self%M)
+IF(.NOT.match)CALL oft_abort('Values were not borrowed from this matrix','dense_cmat_release_vals',__FILE__)
+NULLIFY(vals)
+IF(IAND(mode,OFT_ACCESS_WRITE)/=0)CALL dense_cmat_host_changed(self)
+END SUBROUTINE dense_cmat_release_vals
+!---------------------------------------------------------------------------------
+!> Borrow the values of a complex dense matrix for device kernels
+!!
+!! See @ref mat_borrow_device.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_cmat_borrow_device(self,vals,mode)
+CLASS(oft_native_dense_cmatrix), INTENT(inout) :: self !< Matrix object
+COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:,:) !< Matrix values for device kernels (output)
+INTEGER(i4), INTENT(in) :: mode !< Access mode (`OFT_ACCESS_READ`, `OFT_ACCESS_WRITE` or `OFT_ACCESS_READWRITE`)
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: tmp
+DEBUG_STACK_PUSH
+CALL native_check_mode(mode,'dense_cmat_borrow_device')
+!$omp critical (native_dev_create)
+IF(.NOT.self%dev_M%enabled)THEN
+  tmp(1:SIZE(self%M))=>self%M
+  CALL oft_dev_create(self%dev_M,tmp)
+END IF
+!$omp end critical (native_dev_create)
+IF(mode/=OFT_ACCESS_WRITE)CALL oft_dev_to_device(self%dev_M)
+CALL oft_dev_get(self%dev_M,tmp)
+vals(1:SIZE(self%M,DIM=1),1:SIZE(self%M,DIM=2))=>tmp
+DEBUG_STACK_POP
+END SUBROUTINE dense_cmat_borrow_device
+!---------------------------------------------------------------------------------
+!> Release matrix values obtained with `borrow_device`
+!!
+!! If `mode` includes @ref oft_la_base::oft_access_write "OFT_ACCESS_WRITE" the host values
+!! become stale.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_cmat_release_device(self,vals,mode)
+CLASS(oft_native_dense_cmatrix), INTENT(inout) :: self !< Matrix object
+COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(inout) :: vals(:,:) !< Borrowed values (nullified on return)
+INTEGER(i4), INTENT(in) :: mode !< Access mode used in the matching borrow
+CALL native_check_mode(mode,'dense_cmat_release_device')
+NULLIFY(vals)
+IF(IAND(mode,OFT_ACCESS_WRITE)/=0)THEN
+  CALL oft_dev_device_changed(self%dev_M)
+END IF
+END SUBROUTINE dense_cmat_release_device
+!---------------------------------------------------------------------------------
+!> Make host values current, for code that uses `M` directly
+!!
+!! Call before reading `M` or changing only some of its values.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_cmat_sync_host(self)
+CLASS(oft_native_dense_cmatrix), INTENT(inout) :: self !< Matrix object
+CALL oft_dev_to_host(self%dev_M)
+END SUBROUTINE dense_cmat_sync_host
+!---------------------------------------------------------------------------------
+!> Record that host values were changed by code that uses `M` directly
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_cmat_host_changed(self)
+CLASS(oft_native_dense_cmatrix), INTENT(inout) :: self !< Matrix object
+CALL oft_dev_host_changed(self%dev_M)
+END SUBROUTINE dense_cmat_host_changed
 !---------------------------------------------------------------------------------
 !> Delete matrix
 !---------------------------------------------------------------------------------
 subroutine dense_cmat_delete(self)
 class(oft_native_dense_cmatrix), intent(inout) :: self
 DEBUG_STACK_PUSH
+CALL oft_dev_delete(self%dev_M)
 if(ASSOCIATED(self%M))deallocate(self%M)
 IF(ASSOCIATED(self%D))THEN
   CALL self%D%delete

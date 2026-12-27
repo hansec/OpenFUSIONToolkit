@@ -1,0 +1,639 @@
+!---------------------------------------------------------------------------------
+! Flexible Unstructured Simulation Infrastructure with Open Numerics (Open FUSION Toolkit)
+!
+! SPDX-License-Identifier: LGPL-3.0-only
+!---------------------------------------------------------------------------------
+!> @file test_native_device.F90
+!
+!> Regression tests for host and device copies of native vectors and matrices
+!!
+!! Every operation of the native types is applied to objects whose host or device copy is
+!! stale, and the values of both copies are compared with those of objects that were never
+!! used on the device. With the `shadow` backend stale copies hold NaN, so an operation that
+!! uses one, or does not record a change, fails. Without GPU offload the same operations are
+!! checked on the host only. Results are checked in test_native_device.py.
+!!
+!! The tests are in test_native_device_ops.inc, which is used for real and complex values.
+!!
+!! @date December 2026
+!! @ingroup testing
+!--------------------------------------------------------------------------------
+MODULE test_native_device_checks
+USE oft_base
+USE oft_device
+IMPLICIT NONE
+INTEGER(i4) :: nfail = 0 ! Number of failed checks
+INTEGER(i4) :: ncheck = 0 ! Number of checks
+CONTAINS
+! Count a check and report it if it failed
+SUBROUTINE check(passed,msg)
+LOGICAL, INTENT(in) :: passed
+CHARACTER(LEN=*), INTENT(in) :: msg
+ncheck=ncheck+1
+IF(passed)RETURN
+nfail=nfail+1
+WRITE(*,'(2A)')'FAILED: ',msg
+END SUBROUTINE check
+! Check number of uploads and downloads since the last call
+SUBROUTINE check_transfers(nup,ndown,msg)
+INTEGER(i4), INTENT(in) :: nup,ndown
+CHARACTER(LEN=*), INTENT(in) :: msg
+CALL check((oft_dev_stats%nupload==nup).AND.(oft_dev_stats%ndownload==ndown),msg)
+CALL oft_dev_reset_stats
+END SUBROUTINE check_transfers
+! Is a value neither NaN nor infinite? Uses the exponent bits, as compilers may assume there are no NaNs
+FUNCTION is_number(x) RESULT(valid)
+REAL(r8), INTENT(in) :: x
+LOGICAL :: valid
+INTEGER(i8), PARAMETER :: mask = INT(z'7FF0000000000000',i8)
+valid=(IAND(TRANSFER(x,0_i8),mask)/=mask)
+END FUNCTION is_number
+! Do two values agree to rounding (threaded sums may be added in any order)?
+FUNCTION close_to(x,y) RESULT(passed)
+REAL(r8), INTENT(in) :: x,y
+LOGICAL :: passed
+passed=is_number(x).AND.is_number(y)
+IF(passed)passed=(ABS(x-y)<=1.d-12*MAX(ABS(y),1.d0))
+END FUNCTION close_to
+END MODULE test_native_device_checks
+!---Tests for real values
+MODULE test_native_device_real
+USE oft_base
+USE oft_device
+USE oft_la_base
+USE oft_native_la
+USE oft_stitching, ONLY: oft_seam
+USE test_native_device_checks
+#define VT REAL(r8)
+#define VCLS oft_vector
+#define VNAT oft_native_vector
+#define VPTR oft_vector_ptr
+#define MCLS oft_matrix
+#define MNAT oft_native_matrix
+#define DNAT oft_native_dense_matrix
+#define PREFIX 'real '
+#include "test_native_device_ops.inc"
+#undef VT
+#undef VCLS
+#undef VNAT
+#undef VPTR
+#undef MCLS
+#undef MNAT
+#undef DNAT
+#undef PREFIX
+END MODULE test_native_device_real
+!---Tests for complex values
+MODULE test_native_device_complex
+USE oft_base
+USE oft_device
+USE oft_la_base
+USE oft_native_la
+USE oft_stitching, ONLY: oft_seam
+USE test_native_device_checks
+#define TEST_COMPLEX
+#define VT COMPLEX(c8)
+#define VCLS oft_cvector
+#define VNAT oft_native_cvector
+#define VPTR oft_cvector_ptr
+#define MCLS oft_cmatrix
+#define MNAT oft_native_cmatrix
+#define DNAT oft_native_dense_cmatrix
+#define PREFIX 'complex '
+#include "test_native_device_ops.inc"
+END MODULE test_native_device_complex
+
+PROGRAM test_native_device
+USE oft_base
+USE oft_device
+USE oft_io, ONLY: hdf5_rst, hdf5_read
+USE oft_mesh_cube, ONLY: mesh_cube_id
+USE multigrid, ONLY: multigrid_mesh
+USE multigrid_build, ONLY: multigrid_construct
+USE oft_la_base
+USE oft_native_la
+USE oft_stitching, ONLY: oft_seam
+USE fem_base, ONLY: oft_ml_fem_type
+USE fem_composite, ONLY: oft_ml_fem_comp_type
+USE oft_lag_basis, ONLY: oft_lag_setup
+USE oft_lag_operators, ONLY: oft_lag_getlop
+USE test_native_device_checks
+USE test_native_device_real, ONLY: put_r => put, compare_r => compare, test_vectors_r => test_vectors, &
+  test_transfers_r => test_vector_transfers, test_matrices_r => test_matrices, &
+  test_dense_r => test_dense, k_copy_r => k_copy, k_scale_r => k_scale
+USE test_native_device_complex, ONLY: put_c => put, compare_c => compare, test_vectors_c => test_vectors, &
+  test_transfers_c => test_vector_transfers, test_matrices_c => test_matrices, test_dense_c => test_dense
+IMPLICIT NONE
+INTEGER(i4) :: io_unit,ierr
+INTEGER(i4) :: test_id = 1
+TYPE(oft_seam), TARGET :: lseam
+TYPE(multigrid_mesh) :: mg_mesh
+TYPE(oft_ml_fem_type), TARGET :: ML_oft_lagrange
+TYPE(oft_ml_fem_comp_type), TARGET :: ML_oft_vlagrange
+CLASS(oft_vector), POINTER :: u,ub
+CLASS(oft_matrix), POINTER :: lop => NULL()
+NAMELIST/test_native_device_options/test_id
+CALL oft_init
+OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
+READ(io_unit,test_native_device_options,IOSTAT=ierr)
+CLOSE(io_unit)
+IF(ierr/=0)CALL oft_abort('Error reading "test_native_device_options"','test_native_device',__FILE__)
+CALL multigrid_construct(mg_mesh)
+IF(mg_mesh%mesh%cad_type/=mesh_cube_id)CALL oft_abort('Wrong mesh type, test for CUBE only.','main',__FILE__)
+CALL oft_lag_setup(mg_mesh,2,ML_oft_lagrange,ML_vlag_obj=ML_oft_vlagrange,minlev=-1)
+CALL ML_oft_lagrange%vec_create(u)
+CALL ML_oft_vlagrange%vec_create(ub)
+CALL oft_lag_getlop(ML_oft_lagrange%current_level,lop,'none')
+SELECT TYPE(lop)
+CLASS IS(oft_native_matrix)
+  SELECT CASE(test_id)
+  CASE(1) ! Vectors
+    CALL test_vectors_r(ub)
+    CALL test_vectors_c(ub)
+    !---Without shared values, for which stitching does nothing
+    lseam%full=.TRUE.
+    ub%stitch_info=>lseam
+    CALL test_vectors_r(ub)
+    CALL test_vectors_c(ub)
+    CALL test_mixed_vectors
+    CALL test_restart
+    CALL test_local_vectors
+    IF(oft_env%use_gpu)THEN
+      CALL test_transfers_r(u)
+      CALL test_transfers_c(u)
+    END IF
+  CASE(2) ! Matrices
+    CALL test_matrices_r(u,lop)
+    CALL test_matrices_c(u,lop)
+    CALL test_mixed_matrices(lop)
+    CALL test_full(lop)
+    IF(oft_env%nprocs==1)CALL test_save(lop)
+    IF(oft_env%use_gpu)CALL test_pattern(lop)
+  CASE(3) ! Dense matrices
+    CALL test_dense_r
+    CALL test_dense_c
+    CALL test_mixed_dense
+  CASE(4:7)
+    CALL test_misuse(lop,test_id)
+  END SELECT
+CLASS DEFAULT
+  CALL oft_abort('Native matrix required','test_native_device',__FILE__)
+END SELECT
+nfail=oft_mpi_sum(nfail)
+IF(oft_env%head_proc)THEN
+  OPEN(NEWUNIT=io_unit,FILE='native_device.results')
+  WRITE(io_unit,*)nfail,ncheck
+  CLOSE(io_unit)
+END IF
+CALL oft_finalize
+CONTAINS
+! Vector operations with real and complex arguments
+SUBROUTINE test_mixed_vectors
+INTEGER(i4) :: iop,ix,iy,k,smax
+COMPLEX(c8) :: s(2),s2(2),c(2)
+CHARACTER(LEN=40) :: msg
+CLASS(oft_vector), POINTER :: y,yr
+CLASS(oft_cvector), POINTER :: x,xr
+TYPE(oft_vector_ptr) :: list(2)
+TYPE(oft_cvector_ptr) :: clist(2)
+smax=MERGE(3,0,oft_env%use_gpu)
+c=[(0.7d0,0.2d0),(-0.4d0,0.1d0)]
+DO iop=1,8
+  DO ix=0,smax
+    DO iy=0,smax
+      CALL u%new(x); CALL u%new(xr); CALL u%new(y); CALL u%new(yr)
+      CALL put_c(x,xr,1,ix)
+      CALL put_r(y,yr,2,iy)
+      s=(0.d0,0.d0)
+      DO k=1,2
+        IF(k==2)THEN ! Repeat with reference
+          list(1)%f=>yr; clist(1)%f=>xr
+        ELSE
+          list(1)%f=>y; clist(1)%f=>x
+        END IF
+        list(2)%f=>list(1)%f; clist(2)%f=>clist(1)%f
+        SELECT CASE(iop)
+        CASE(1)
+          CALL clist(1)%f%add(c(1),c(2),list(1)%f)
+        CASE(2)
+          CALL clist(1)%f%add(c(1),c(2),list(1)%f,c(1),list(2)%f)
+        CASE(3)
+          CALL clist(1)%f%mult(list(1)%f)
+        CASE(4)
+          CALL clist(1)%f%copy(list(1)%f)
+        CASE(5)
+          s(k)=clist(1)%f%dot(list(1)%f)
+        CASE(6)
+          s2=clist(1)%f%mdot(list,2)
+          s(k)=SUM(s2)
+        CASE(7)
+          s(k)=list(1)%f%dot(clist(1)%f)
+        CASE(8)
+          s2=list(1)%f%mdot(clist,2)
+          s(k)=SUM(s2)
+        END SELECT
+      END DO
+      WRITE(msg,'(A,3I2)')'mixed vector operation',iop,ix,iy
+      CALL check(close_to(REAL(s(1),r8),REAL(s(2),r8)).AND.close_to(AIMAG(s(1)),AIMAG(s(2))),TRIM(msg)//' (result)')
+      CALL compare_c(x,xr,TRIM(msg))
+      CALL compare_r(y,yr,TRIM(msg))
+      CALL x%delete; CALL xr%delete; CALL y%delete; CALL yr%delete
+      DEALLOCATE(x,xr,y,yr)
+    END DO
+  END DO
+END DO
+END SUBROUTINE test_mixed_vectors
+! Products of real matrices with complex vectors, and complex matrices with real vectors
+SUBROUTINE test_mixed_matrices(source)
+CLASS(oft_native_matrix), INTENT(inout) :: source
+INTEGER(i4) :: iop,iv,k,smax
+CHARACTER(LEN=40) :: msg
+CLASS(oft_matrix), POINTER :: a
+CLASS(oft_cmatrix), POINTER :: b
+CLASS(oft_vector), POINTER :: x,xr
+CLASS(oft_cvector), POINTER :: cx,cxr,y,yr
+REAL(r8), POINTER, CONTIGUOUS :: va(:),vs(:)
+COMPLEX(c8), POINTER, CONTIGUOUS :: vb(:)
+smax=MERGE(3,0,oft_env%use_gpu)
+DO iop=1,4
+  DO iv=0,smax
+    CALL u%new(x); CALL u%new(xr); CALL u%new(cx); CALL u%new(cxr); CALL u%new(y); CALL u%new(yr)
+    CALL native_matrix_share(source,a)
+    CALL native_matrix_share(source,b)
+    CALL put_r(x,xr,1,iv)
+    CALL put_c(cx,cxr,2,iv)
+    CALL put_c(y,yr,3,iv)
+    CALL source%borrow_vals(vs,OFT_ACCESS_READ)
+    DO k=1,2 ! With stale host values, then with current values
+      SELECT TYPE(a)
+      CLASS IS(oft_native_matrix)
+        CALL a%borrow_vals(va,OFT_ACCESS_WRITE)
+        va=vs
+        CALL a%release_vals(va,OFT_ACCESS_WRITE)
+        IF((k==1).AND.oft_env%use_gpu)THEN
+          CALL a%borrow_device(va,OFT_ACCESS_READWRITE)
+          CALL a%release_device(va,OFT_ACCESS_READWRITE)
+        END IF
+      END SELECT
+      SELECT TYPE(b)
+      CLASS IS(oft_native_cmatrix)
+        CALL b%borrow_vals(vb,OFT_ACCESS_WRITE)
+        vb=CMPLX(vs,1.d0,c8)
+        CALL b%release_vals(vb,OFT_ACCESS_WRITE)
+        IF((k==1).AND.oft_env%use_gpu)THEN
+          CALL b%borrow_device(vb,OFT_ACCESS_READWRITE)
+          CALL b%release_device(vb,OFT_ACCESS_READWRITE)
+        END IF
+      END SELECT
+      SELECT CASE(iop+4*(k-1))
+      CASE(1)
+        CALL a%apply(cx,y)
+      CASE(2)
+        CALL a%applyt(cx,y)
+      CASE(3)
+        CALL b%apply(x,y)
+      CASE(4)
+        CALL b%applyt(x,y)
+      CASE(5)
+        CALL a%apply(cxr,yr)
+      CASE(6)
+        CALL a%applyt(cxr,yr)
+      CASE(7)
+        CALL b%apply(xr,yr)
+      CASE(8)
+        CALL b%applyt(xr,yr)
+      END SELECT
+    END DO
+    CALL source%release_vals(vs,OFT_ACCESS_READ)
+    WRITE(msg,'(A,2I2)')'mixed matrix product',iop,iv
+    CALL compare_c(y,yr,TRIM(msg))
+    CALL a%delete; CALL b%delete
+    CALL x%delete; CALL xr%delete; CALL cx%delete; CALL cxr%delete; CALL y%delete; CALL yr%delete
+    DEALLOCATE(a,b,x,xr,cx,cxr,y,yr)
+  END DO
+END DO
+END SUBROUTINE test_mixed_matrices
+! Products of dense matrices with vectors of the other type
+SUBROUTINE test_mixed_dense
+INTEGER(i4), PARAMETER :: n=20
+INTEGER(i4) :: i,j,iop,k
+TYPE(oft_native_dense_matrix), TARGET :: a
+TYPE(oft_native_dense_cmatrix), TARGET :: b
+TYPE(oft_seam), TARGET :: seam
+TYPE(oft_native_vector) :: vec
+CLASS(oft_vector), POINTER :: x,xr
+CLASS(oft_cvector), POINTER :: cx,cxr,y,yr
+REAL(r8), POINTER, CONTIGUOUS :: va(:,:)
+COMPLEX(c8), POINTER, CONTIGUOUS :: vb(:,:)
+seam%full=.TRUE.
+CALL native_vector_setup_local(vec,n,seam)
+a%nr=n; a%nc=n; b%nr=n; b%nc=n
+ALLOCATE(a%M(n,n),b%M(n,n))
+CALL vec%new(x); CALL vec%new(xr); CALL vec%new(cx); CALL vec%new(cxr); CALL vec%new(y); CALL vec%new(yr)
+CALL put_r(x,xr,1,0)
+CALL put_c(cx,cxr,2,0)
+DO iop=1,4
+  DO k=1,2 ! With stale host values, then with current values
+    CALL a%borrow_vals(va,OFT_ACCESS_WRITE)
+    CALL b%borrow_vals(vb,OFT_ACCESS_WRITE)
+    DO j=1,n
+      DO i=1,n
+        va(i,j)=SIN(1.d0*i+3.d0*j)
+        vb(i,j)=CMPLX(va(i,j),1.d0,c8)
+      END DO
+    END DO
+    CALL a%release_vals(va,OFT_ACCESS_WRITE)
+    CALL b%release_vals(vb,OFT_ACCESS_WRITE)
+    IF((k==1).AND.oft_env%use_gpu)THEN
+      CALL a%borrow_device(va,OFT_ACCESS_READWRITE)
+      CALL a%release_device(va,OFT_ACCESS_READWRITE)
+      CALL b%borrow_device(vb,OFT_ACCESS_READWRITE)
+      CALL b%release_device(vb,OFT_ACCESS_READWRITE)
+    END IF
+    SELECT CASE(iop+4*(k-1))
+    CASE(1)
+      CALL a%apply(cx,y)
+    CASE(2)
+      CALL a%applyt(cx,y)
+    CASE(3)
+      CALL b%apply(x,y)
+    CASE(4)
+      CALL b%applyt(x,y)
+    CASE(5)
+      CALL a%apply(cxr,yr)
+    CASE(6)
+      CALL a%applyt(cxr,yr)
+    CASE(7)
+      CALL b%apply(xr,yr)
+    CASE(8)
+      CALL b%applyt(xr,yr)
+    END SELECT
+  END DO
+  CALL compare_c(y,yr,'mixed dense product')
+END DO
+CALL a%delete; CALL b%delete
+CALL x%delete; CALL xr%delete; CALL cx%delete; CALL cxr%delete; CALL y%delete; CALL yr%delete
+CALL vec%delete
+DEALLOCATE(x,xr,cx,cxr,y,yr)
+END SUBROUTINE test_mixed_dense
+! Vectors written to and read from restart structures
+SUBROUTINE test_restart
+INTEGER(i4) :: i
+INTEGER(i8), ALLOCATABLE :: ig(:)
+CLASS(oft_vector), POINTER :: x,r
+CLASS(oft_native_vector), POINTER :: xn,rn
+TYPE(hdf5_rst) :: rst,rst_ref
+CALL u%new(x); CALL u%new(r)
+CALL put_r(x,r,1,MERGE(1,0,oft_env%use_gpu))
+IF(.NOT.native_vector_cast(xn,x))CALL oft_abort('Native vector required','test_restart',__FILE__)
+IF(.NOT.native_vector_cast(rn,r))CALL oft_abort('Native vector required','test_restart',__FILE__)
+ALLOCATE(ig(x%n))
+DO i=1,x%n
+  ig(i)=x%map(1)%offsetg+x%map(1)%lge(i)
+END DO
+CALL native_vector_slice_push(xn,ig,rst)
+CALL native_vector_slice_push(rn,ig,rst_ref)
+CALL check(SUM(TRANSFER(rst%data,[0_i8]))==SUM(TRANSFER(rst_ref%data,[0_i8])),'restart data')
+CALL put_r(x,r,2,MERGE(1,0,oft_env%use_gpu))
+CALL native_vector_slice_pop(xn,ig,rst)
+CALL native_vector_slice_pop(rn,ig,rst_ref)
+CALL compare_r(x,r,'vector from restart data')
+DEALLOCATE(rst%data,rst_ref%data,ig)
+CALL x%delete; CALL r%delete
+DEALLOCATE(x,r)
+END SUBROUTINE test_restart
+! Stand-alone local vectors
+SUBROUTINE test_local_vectors
+INTEGER(i4) :: i
+TYPE(oft_seam), TARGET :: seam
+TYPE(oft_native_vector), TARGET :: vec
+REAL(r8), POINTER, CONTIGUOUS :: vd(:),v0(:)
+seam%full=.TRUE.
+DO i=1,3
+  CALL native_vector_setup_local(vec,10*i,seam)
+  CALL check((vec%n==10*i).AND.(vec%nslice==10*i).AND.(vec%ng==10*i).AND.(SIZE(vec%v)==10*i),'size of local vector')
+  CALL vec%set(1.d0)
+  CALL check(close_to(vec%dot(vec),10.d0*i),'dot product of local vector')
+  IF(oft_env%use_gpu)THEN
+    CALL vec%borrow_device(vd,OFT_ACCESS_READWRITE)
+    CALL k_scale_r(vec%n,2.d0,vd)
+    CALL vec%release_device(vd,OFT_ACCESS_READWRITE)
+    CALL check(oft_dev_stats%bytes_alloc==80*i,'device memory of local vector')
+    CALL oft_dev_reset_stats
+    CALL vec%stitch(1)
+    CALL check_transfers(0,0,'stitch of local vector')
+    CALL check(close_to(vec%sum(),20.d0*i),'device values of local vector')
+  END IF
+END DO
+v0=>vec%v
+CALL native_vector_setup_local(vec,30,seam)
+CALL check(ASSOCIATED(v0,vec%v),'storage of local vector with the same size')
+CALL vec%delete
+CALL check(oft_dev_stats%bytes_alloc==0,'device memory of deleted local vector')
+END SUBROUTINE test_local_vectors
+! Full local values and submatrices follow changes of the matrix
+SUBROUTINE test_full(source)
+CLASS(oft_native_matrix), INTENT(inout) :: source
+INTEGER(i4) :: i,k,smax
+CLASS(oft_matrix), POINTER :: a,r
+TYPE(oft_native_submatrix), TARGET :: sub,subr
+REAL(r8), POINTER, CONTIGUOUS :: va(:),vr(:),vd(:),vs(:)
+smax=MERGE(3,1,oft_env%use_gpu)
+CALL native_matrix_share(source,a)
+CALL native_matrix_share(source,r)
+CALL source%borrow_vals(vs,OFT_ACCESS_READ)
+SELECT TYPE(a)
+CLASS IS(oft_native_matrix)
+SELECT TYPE(r)
+CLASS IS(oft_native_matrix)
+  CALL a%borrow_vals(va,OFT_ACCESS_WRITE)
+  CALL r%borrow_vals(vr,OFT_ACCESS_WRITE)
+  va=vs; vr=vs
+  CALL a%release_vals(va,OFT_ACCESS_WRITE)
+  CALL r%release_vals(vr,OFT_ACCESS_WRITE)
+  CALL native_matrix_setup_full(a,u)
+  CALL native_matrix_setup_full(r,u)
+  CALL sub%setup(a,u)
+  CALL subr%setup(r,u)
+  DO k=1,smax
+    DO i=1,3 ! Change by borrowed values, on the device, and by a matrix operation
+      IF(i==2)THEN
+        IF(oft_env%use_gpu)THEN
+          CALL a%borrow_device(vd,OFT_ACCESS_READWRITE)
+          CALL k_scale_r(a%nnz,2.d0,vd)
+          CALL a%release_device(vd,OFT_ACCESS_READWRITE)
+        ELSE
+          CALL a%borrow_vals(va,OFT_ACCESS_READWRITE)
+          va=2.d0*va
+          CALL a%release_vals(va,OFT_ACCESS_READWRITE)
+        END IF
+      ELSE IF(i==1)THEN
+        CALL a%borrow_vals(va,OFT_ACCESS_READWRITE)
+        va=2.d0*va
+        CALL a%release_vals(va,OFT_ACCESS_READWRITE)
+      ELSE
+        CALL a%zero_rows(1,[k])
+      END IF
+      IF(i<3)THEN
+        r%M=2.d0*r%M
+      ELSE
+        CALL r%zero_rows(1,[k])
+      END IF
+      r%full_current=.FALSE.
+      CALL r%borrow_vals(vr,OFT_ACCESS_READ,full=.TRUE.)
+      CALL check(ASSOCIATED(vr,r%Mfull),'pointer to full values')
+      IF(oft_env%use_gpu)THEN
+        ALLOCATE(va(a%nnz))
+        CALL a%borrow_device(vd,OFT_ACCESS_READ,full=.TRUE.)
+        CALL k_copy_r(a%nnz,vd,va)
+        CALL a%release_device(vd,OFT_ACCESS_READ)
+        CALL check(ALL(TRANSFER(va,[0_i8])==TRANSFER(vr,[0_i8])),'full values on the device')
+        DEALLOCATE(va)
+      END IF
+      CALL a%borrow_vals(va,OFT_ACCESS_READ,full=.TRUE.)
+      CALL check(ALL(TRANSFER(va,[0_i8])==TRANSFER(vr,[0_i8])),'full values on the host')
+      CALL a%release_vals(va,OFT_ACCESS_READ)
+      CALL r%release_vals(vr,OFT_ACCESS_READ)
+      !---Submatrix values are replaced, whichever of their copies is stale
+      IF(oft_env%use_gpu)THEN
+        CALL sub%borrow_device(vd,MERGE(OFT_ACCESS_READ,OFT_ACCESS_READWRITE,k==1))
+        CALL sub%release_device(vd,MERGE(OFT_ACCESS_READ,OFT_ACCESS_READWRITE,k==1))
+      END IF
+      CALL sub%update_slice
+      CALL subr%update_slice
+      CALL subr%borrow_vals(vr,OFT_ACCESS_READ)
+      IF(oft_env%use_gpu)THEN
+        ALLOCATE(va(sub%nnz))
+        CALL sub%borrow_device(vd,OFT_ACCESS_READ)
+        CALL k_copy_r(sub%nnz,vd,va)
+        CALL sub%release_device(vd,OFT_ACCESS_READ)
+        CALL check(ALL(TRANSFER(va,[0_i8])==TRANSFER(vr,[0_i8])),'submatrix values on the device')
+        DEALLOCATE(va)
+      END IF
+      CALL sub%borrow_vals(va,OFT_ACCESS_READ)
+      CALL check(ALL(TRANSFER(va,[0_i8])==TRANSFER(vr,[0_i8])),'submatrix values on the host')
+      CALL sub%release_vals(va,OFT_ACCESS_READ)
+      CALL subr%release_vals(vr,OFT_ACCESS_READ)
+    END DO
+  END DO
+END SELECT
+END SELECT
+CALL source%release_vals(vs,OFT_ACCESS_READ)
+CALL sub%delete; CALL subr%delete
+CALL a%delete; CALL r%delete
+DEALLOCATE(a,r)
+CALL check(oft_dev_stats%bytes_alloc==0,'device memory after submatrix and full values')
+END SUBROUTINE test_full
+! Matrix saved to a file
+SUBROUTINE test_save(source)
+CLASS(oft_native_matrix), INTENT(inout) :: source
+CLASS(oft_matrix), POINTER :: a
+REAL(r8), POINTER, CONTIGUOUS :: vd(:)
+REAL(r8), ALLOCATABLE :: vals(:)
+CALL native_matrix_share(source,a)
+SELECT TYPE(a)
+CLASS IS(oft_native_matrix)
+  CALL a%borrow_vals(vd,OFT_ACCESS_WRITE)
+  vd=1.d0
+  CALL a%release_vals(vd,OFT_ACCESS_WRITE)
+  IF(oft_env%use_gpu)THEN
+    CALL a%borrow_device(vd,OFT_ACCESS_READWRITE)
+    CALL a%release_device(vd,OFT_ACCESS_READWRITE)
+  END IF
+  CALL a%save('native_device.h5','mat')
+  ALLOCATE(vals(a%nnz))
+  vals=0.d0
+  CALL hdf5_read(vals,'native_device.h5','mat/M')
+  CALL check(ALL(TRANSFER(vals,[0_i8])==TRANSFER(1.d0,0_i8)),'saved matrix')
+END SELECT
+CALL a%delete
+DEALLOCATE(a)
+END SUBROUTINE test_save
+! A pattern is copied to the device once for all matrices and threads that use it
+SUBROUTINE test_pattern(source)
+CLASS(oft_native_matrix), INTENT(inout) :: source
+INTEGER(i4) :: i
+CLASS(oft_matrix), POINTER :: a
+INTEGER(i4), POINTER, CONTIGUOUS :: kr(:),lc(:)
+LOGICAL :: passed
+INTEGER(i8) :: nbytes
+TYPE(oft_native_pattern), POINTER :: pattern
+TYPE(oft_native_matrix), TARGET :: diag
+!---Device copy is removed with the last matrix that uses the pattern
+nbytes=oft_dev_stats%bytes_alloc
+diag%nr=10; diag%nc=10
+ALLOCATE(diag%kr(11),diag%lc(10),diag%M(10))
+diag%kr=[(i,i=1,11)]
+diag%lc=[(i,i=1,10)]
+CALL native_matrix_adopt_pattern(diag)
+CALL native_pattern_borrow_device(diag%pattern,kr,lc)
+CALL check(oft_dev_stats%bytes_alloc==nbytes+84,'memory of a pattern')
+CALL diag%delete
+CALL check(oft_dev_stats%bytes_alloc==nbytes,'memory of a deleted pattern')
+!---Pattern shared by two matrices
+CALL native_matrix_share(source,a)
+CALL oft_dev_reset_stats
+passed=.TRUE.
+!$omp parallel do private(pattern,kr,lc) reduction(.AND.:passed)
+DO i=1,20
+  pattern=>source%pattern
+  IF(MOD(i,2)==0)THEN
+    SELECT TYPE(a)
+    CLASS IS(oft_native_matrix)
+      pattern=>a%pattern
+    END SELECT
+  END IF
+  CALL native_pattern_borrow_device(pattern,kr,lc)
+  passed=passed.AND.pattern_matches(source%nr,source%nnz,kr,lc,source%kr,source%lc)
+END DO
+CALL check(passed,'pattern on the device')
+CALL check_transfers(2,0,'transfers of a shared pattern')
+CALL a%delete
+DEALLOCATE(a)
+CALL check(oft_dev_stats%bytes_alloc==4*INT(source%nr+1+source%nnz,i8),'memory of a shared pattern')
+END SUBROUTINE test_pattern
+! Compare a pattern on the device with its host arrays
+FUNCTION pattern_matches(nr,nnz,kr,lc,kr_ref,lc_ref) RESULT(passed)
+INTEGER(i4), INTENT(in) :: nr,nnz
+INTEGER(i4), INTENT(in) :: kr(nr+1),lc(nnz),kr_ref(nr+1),lc_ref(nnz)
+LOGICAL :: passed
+INTEGER(i4) :: i,ndiff
+ndiff=0
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(to: kr,kr_ref) map(tofrom: ndiff) reduction(+:ndiff)
+#else
+!$omp parallel do reduction(+:ndiff)
+#endif
+DO i=1,nr+1
+  IF(kr(i)/=kr_ref(i))ndiff=ndiff+1
+END DO
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(to: lc,lc_ref) map(tofrom: ndiff) reduction(+:ndiff)
+#else
+!$omp parallel do reduction(+:ndiff)
+#endif
+DO i=1,nnz
+  IF(lc(i)/=lc_ref(i))ndiff=ndiff+1
+END DO
+passed=(ndiff==0)
+END FUNCTION pattern_matches
+! Misuse that must stop the run
+SUBROUTINE test_misuse(source,test_id)
+CLASS(oft_native_matrix), INTENT(inout) :: source
+INTEGER(i4), INTENT(in) :: test_id
+REAL(r8), POINTER, CONTIGUOUS :: vals(:)
+SELECT CASE(test_id)
+CASE(4)
+  CALL source%borrow_vals(vals,OFT_ACCESS_ACCUMULATE) ! Mode is not available
+CASE(5)
+  CALL source%borrow_vals(vals,OFT_ACCESS_WRITE,full=.TRUE.) ! Read only
+CASE(6)
+  ALLOCATE(vals(source%nnz))
+  CALL source%release_vals(vals,OFT_ACCESS_READ) ! Not borrowed
+CASE(7)
+  SELECT TYPE(u)
+  CLASS IS(oft_native_vector)
+    CALL u%borrow_device(vals,OFT_ACCESS_READ) ! Offload is not enabled
+  END SELECT
+END SELECT
+END SUBROUTINE test_misuse
+END PROGRAM test_native_device
