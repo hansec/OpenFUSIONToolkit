@@ -649,9 +649,10 @@ PR 457 -> 4.1 -> 4.2 -> 4.3 -> 4.4  start beside Stage 3 (4.2 also needs 0.1)
                   \---> 5.5
 ```
 
-After 0.1, up to four agents can work without touching the same files: 1.1 (`native_la`), 1.4
+After 0.1, up to four agents can work without touching the same files: 1.1a (`native_la`), 1.4
 (`oft_lu`), 2.1 (`thin_wall`) and 4.1 (`xmhd`, FE layer, once PR 457 is merged). 3.1 needs no
-source changes at first and can start after 0.3. 1.3 follows 1.4 because both edit `oft_lu.F90`;
+source changes at first and can start after 0.3. 1.1a also has a few lines to convert
+in `oft_lu.F90`; do those before 1.4 starts or after it merges. 1.3 follows 1.4 because both edit that file;
 2.3 can run beside 2.1.
 
 ## 6. Testing
