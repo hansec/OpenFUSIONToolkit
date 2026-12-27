@@ -19,7 +19,7 @@ oft_in_template = """
  ppn=1
  debug=0
  test_run=T
- omp_nthreads=2
+ omp_nthreads={3}
  use_gpu={0}
 /
 
@@ -40,17 +40,18 @@ oft_in_template = """
 /
 """
 
-test_ids = [pytest.param(1, id='vectors'), pytest.param(2, id='matrices'), pytest.param(3, id='dense')]
+test_ids = [pytest.param(1, id='vectors'), pytest.param(2, id='matrices'), pytest.param(3, id='dense'),
+            pytest.param(8, id='sizes'), pytest.param(9, id='solvers')]
 
 
-def run_native_device(test_id, use_gpu, nprocs=1, expect_abort=None):
+def run_native_device(test_id, use_gpu, nprocs=1, nthreads=2, expect_abort=None):
     '''Run test_native_device and return `True` if it had no failed checks, or stopped with `expect_abort`'''
     os.chdir(test_dir)
     if os.path.isfile('native_device.results'):
         os.remove('native_device.results')
     # Distributed runs refine once more after decomposing the base mesh
     with open('oft.in', 'w+') as fid:
-        fid.write(oft_in_template.format('T' if use_gpu else 'F', 1 if nprocs == 1 else 2, test_id))
+        fid.write(oft_in_template.format('T' if use_gpu else 'F', 1 if nprocs == 1 else 2, test_id, nthreads))
     if not run_OFT("./test_native_device", nprocs, 120, expect_abort=expect_abort):
         return False
     if expect_abort is not None:
@@ -78,10 +79,17 @@ def test_native_device(test_id):
 
 @pytest.mark.gpu
 @pytest.mark.mpi
-@pytest.mark.parametrize('test_id', test_ids[:2])
+@pytest.mark.parametrize('test_id', test_ids[:2] + test_ids[4:])
 def test_native_device_mpi2(test_id):
     '''All operations with stale host or device values and values shared between 2 processes'''
     assert run_native_device(test_id, True, nprocs=2)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize('nthreads', (1, 4, 8))
+def test_native_device_threads(nthreads):
+    '''Iterative solvers on the device with different numbers of host threads'''
+    assert run_native_device(9, True, nthreads=nthreads)
 
 
 @pytest.mark.coverage

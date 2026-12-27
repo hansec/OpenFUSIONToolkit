@@ -11,7 +11,8 @@
 !! stale, and the values of both copies are compared with those of objects that were never
 !! used on the device. If stale copies are filled with NaN (always with the `shadow` backend, or
 !! with `OFT_GPU_FILL_STALE`), an operation that uses one, or does not record a change, fails. Without GPU offload the same operations are
-!! checked on the host only. Results are checked in test_native_device.py.
+!! checked on the host only. Iterative solvers must give the same solution on the device, without moving vectors
+!! between iterations. Results are checked in test_native_device.py.
 !!
 !! The tests are in test_native_device_ops.inc, which is used for real and complex values.
 !!
@@ -154,9 +155,10 @@ USE oft_base
 USE oft_device
 USE oft_la_base
 USE oft_native_la
-USE oft_stitching, ONLY: oft_seam
+USE oft_stitching, ONLY: oft_seam, destory_seam, oft_stitch_active
 USE test_native_device_checks
 USE oft_lu, ONLY: native_dense_cholesky_inv
+USE oft_native_solvers, ONLY: oft_native_gmres_solver, oft_diag_scale, oft_identity_inv
 USE test_native_device_kernels, ONLY: k_scale => k_scale_r, k_copy => k_copy_r
 #define VT REAL(r8)
 #define VCLS oft_vector
@@ -165,6 +167,9 @@ USE test_native_device_kernels, ONLY: k_scale => k_scale_r, k_copy => k_copy_r
 #define MCLS oft_matrix
 #define MNAT oft_native_matrix
 #define DNAT oft_native_dense_matrix
+#define GMRES oft_native_gmres_solver
+#define DIAGPRE oft_diag_scale
+#define NPRE 2
 #define PREFIX 'real '
 #include "test_native_device_ops.inc"
 #undef VT
@@ -174,6 +179,9 @@ USE test_native_device_kernels, ONLY: k_scale => k_scale_r, k_copy => k_copy_r
 #undef MCLS
 #undef MNAT
 #undef DNAT
+#undef GMRES
+#undef DIAGPRE
+#undef NPRE
 #undef PREFIX
 END MODULE test_native_device_real
 !---Tests for complex values
@@ -182,9 +190,10 @@ USE oft_base
 USE oft_device
 USE oft_la_base
 USE oft_native_la
-USE oft_stitching, ONLY: oft_seam
+USE oft_stitching, ONLY: oft_seam, destory_seam, oft_stitch_active
 USE test_native_device_checks
 USE oft_lu, ONLY: native_dense_lu_solve
+USE oft_native_solvers, ONLY: oft_native_gmres_csolver, oft_diag_cscale
 USE test_native_device_kernels, ONLY: k_scale => k_scale_c, k_copy => k_copy_c
 #define TEST_COMPLEX
 #define VT COMPLEX(c8)
@@ -194,6 +203,9 @@ USE test_native_device_kernels, ONLY: k_scale => k_scale_c, k_copy => k_copy_c
 #define MCLS oft_cmatrix
 #define MNAT oft_native_cmatrix
 #define DNAT oft_native_dense_cmatrix
+#define GMRES oft_native_gmres_csolver
+#define DIAGPRE oft_diag_cscale
+#define NPRE 1
 #define PREFIX 'complex '
 #include "test_native_device_ops.inc"
 END MODULE test_native_device_complex
@@ -208,17 +220,20 @@ USE multigrid_build, ONLY: multigrid_construct
 USE oft_la_base
 USE oft_native_la
 USE oft_lu, ONLY: oft_lusolver, oft_ilusolver
-USE oft_stitching, ONLY: oft_seam
+USE oft_stitching, ONLY: oft_seam, destory_seam, oft_stitch_active
 USE fem_base, ONLY: oft_ml_fem_type
 USE fem_composite, ONLY: oft_ml_fem_comp_type
 USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_lag_operators, ONLY: oft_lag_getlop
+USE oft_native_solvers, ONLY: oft_native_cg_solver, oft_diag_scale, oft_identity_inv
 USE test_native_device_checks
 USE test_native_device_kernels, ONLY: k_scale_r, k_copy_r, pattern_matches
 USE test_native_device_real, ONLY: put_r => put, compare_r => compare, test_vectors_r => test_vectors, &
+  test_sizes_r => test_vector_sizes, test_gmres_r => test_gmres, near_check, &
   test_transfers_r => test_vector_transfers, test_matrices_r => test_matrices, &
   test_dense_r => test_dense, test_dense_factor_r => test_dense_factor
 USE test_native_device_complex, ONLY: put_c => put, compare_c => compare, test_vectors_c => test_vectors, &
+  test_sizes_c => test_vector_sizes, test_gmres_c => test_gmres, &
   test_transfers_c => test_vector_transfers, test_matrices_c => test_matrices, test_dense_c => test_dense, &
   test_dense_factor_c => test_dense_factor
 IMPLICIT NONE
@@ -281,6 +296,13 @@ CLASS IS(oft_native_matrix)
     CALL test_dense_factor_c
   CASE(4:7)
     CALL test_misuse(lop,test_id)
+  CASE(8) ! Vectors of different sizes
+    CALL test_sizes_r
+    CALL test_sizes_c
+  CASE(9) ! Iterative solvers
+    CALL test_gmres_r(lop,u)
+    CALL test_gmres_c(lop,u)
+    CALL test_cg(lop)
   END SELECT
 CLASS DEFAULT
   CALL oft_abort('Native matrix required','test_native_device',__FILE__)
@@ -304,7 +326,7 @@ TYPE(oft_vector_ptr) :: list(2)
 TYPE(oft_cvector_ptr) :: clist(2)
 smax=MERGE(3,0,oft_env%use_gpu)
 c=[(0.7d0,0.2d0),(-0.4d0,0.1d0)]
-DO iop=1,8
+DO iop=1,10
   DO ix=0,smax
     DO iy=0,smax
       CALL u%new(x); CALL u%new(xr); CALL u%new(y); CALL u%new(yr)
@@ -337,11 +359,15 @@ DO iop=1,8
         CASE(8)
           s2=list(1)%f%mdot(clist,2)
           s(k)=SUM(s2)
+        CASE(9)
+          CALL clist(1)%f%add((0.d0,0.d0),c(2),list(1)%f)
+        CASE(10)
+          CALL clist(1)%f%add((0.d0,0.d0),c(2),list(1)%f,c(1),list(2)%f)
         END SELECT
       END DO
       WRITE(msg,'(A,3I2)')'mixed vector operation',iop,ix,iy
       CALL check(close_to(REAL(s(1),r8),REAL(s(2),r8)).AND.close_to(AIMAG(s(1)),AIMAG(s(2))),TRIM(msg)//' (result)')
-      CALL compare_c(x,xr,TRIM(msg))
+      CALL compare_c(x,xr,TRIM(msg),rounding=oft_env%use_gpu.AND.ANY(iop==[1,2,3,9,10])) ! See `rounded`
       CALL compare_r(y,yr,TRIM(msg))
       CALL x%delete; CALL xr%delete; CALL y%delete; CALL yr%delete
       DEALLOCATE(x,xr,y,yr)
@@ -555,10 +581,12 @@ END SUBROUTINE test_restart
 ! Stand-alone local vectors
 SUBROUTINE test_local_vectors
 INTEGER(i4) :: i
+INTEGER(i8) :: nbytes
 TYPE(oft_seam), TARGET :: seam
 TYPE(oft_native_vector), TARGET :: vec
 REAL(r8), POINTER, CONTIGUOUS :: vd(:),v0(:)
 seam%full=.TRUE.
+nbytes=oft_dev_stats%bytes_alloc
 DO i=1,3
   CALL native_vector_setup_local(vec,10*i,seam)
   CALL check((vec%n==10*i).AND.(vec%nslice==10*i).AND.(vec%ng==10*i).AND.(SIZE(vec%v)==10*i),'size of local vector')
@@ -568,7 +596,7 @@ DO i=1,3
     CALL vec%borrow_device(vd,OFT_ACCESS_READWRITE)
     CALL k_scale_r(vec%n,2.d0,vd)
     CALL vec%release_device(vd,OFT_ACCESS_READWRITE)
-    CALL check(oft_dev_stats%bytes_alloc==80*i,'device memory of local vector')
+    CALL check(oft_dev_stats%bytes_alloc==nbytes+80*i,'device memory of local vector')
     CALL oft_dev_reset_stats
     CALL vec%stitch(1)
     CALL check_transfers(0,0,'stitch of local vector')
@@ -579,7 +607,7 @@ v0=>vec%v
 CALL native_vector_setup_local(vec,30,seam)
 CALL check(ASSOCIATED(v0,vec%v),'storage of local vector with the same size')
 CALL vec%delete
-CALL check(oft_dev_stats%bytes_alloc==0,'device memory of deleted local vector')
+CALL check(oft_dev_stats%bytes_alloc==nbytes,'device memory of deleted local vector')
 END SUBROUTINE test_local_vectors
 ! Full local values and submatrices follow changes of the matrix
 SUBROUTINE test_full(source)
@@ -841,6 +869,79 @@ oft_env%gpu_min_size=limit
 CALL x%delete; CALL y%delete
 DEALLOCATE(x,y)
 END SUBROUTINE test_min_size
+! Conjugate gradients with a matrix that uses the device, see `test_gmres`
+SUBROUTINE test_cg(source)
+CLASS(oft_native_matrix), INTENT(inout) :: source
+INTEGER(i4) :: i,k,ipre,irun
+INTEGER(i8) :: ntrans(2,2)
+CHARACTER(LEN=40) :: msg
+CLASS(oft_vector), POINTER :: x,xr,g,g0
+CLASS(oft_matrix), POINTER :: a
+REAL(r8), POINTER, CONTIGUOUS :: vs(:),va(:)
+TYPE(oft_native_cg_solver) :: solver
+CALL u%new(xr); CALL u%new(g0); CALL u%new(g)
+CALL put_r(g0,g,1,0)
+CALL g%delete
+DEALLOCATE(g)
+CALL native_matrix_share(source,a)
+CALL source%borrow_vals(vs,OFT_ACCESS_READ)
+SELECT TYPE(a)
+CLASS IS(oft_native_matrix)
+  CALL a%borrow_vals(va,OFT_ACCESS_WRITE)
+  DO i=1,source%nr ! Remove the null space of the Laplacian
+    DO k=source%kr(i),source%kr(i+1)-1
+      va(k)=vs(k)*MERGE(1.01d0,1.d0,source%lc(k)==i)
+    END DO
+  END DO
+  CALL a%release_vals(va,OFT_ACCESS_WRITE)
+  CALL source%release_vals(vs,OFT_ACCESS_READ)
+  CALL a%assemble(xr)
+  DO ipre=0,2
+    WRITE(msg,'(A,I2)')'CG, preconditioner',ipre
+    DO irun=0,MERGE(3,0,oft_env%use_gpu) ! Host, device, and 8 and 35 iterations on the device
+      IF((irun>1).AND.(oft_env%nprocs>1))EXIT
+      a%offload=(irun>0)
+      solver%A=>a
+      NULLIFY(solver%pre)
+      IF(ipre==1)ALLOCATE(oft_diag_scale::solver%pre)
+      IF(ipre==2)ALLOCATE(oft_identity_inv::solver%pre)
+      IF(ipre>0)solver%pre%A=>a
+      solver%its=4000; solver%atol=0.d0; solver%rtol=1.d-12
+      IF(irun>1)THEN
+        solver%its=MERGE(8,35,irun==2); solver%rtol=0.d0
+      END IF
+      CALL u%new(x); CALL u%new(g) ! Not on the device yet
+      CALL g0%borrow_local(va,OFT_ACCESS_READ)
+      CALL g%restore_local(va)
+      CALL g0%release_local(va,OFT_ACCESS_READ,.FALSE.)
+      CALL x%set(0.d0)
+      CALL oft_dev_reset_stats
+      CALL solver%apply(x,g)
+      SELECT CASE(irun)
+      CASE(0)
+        CALL check(solver%cits>0.AND.solver%cits<4000,TRIM(msg)//' on the host')
+        CALL check_transfers(0,0,TRIM(msg)//' without transfers')
+        CALL xr%copy(x)
+      CASE(1)
+        CALL check(solver%cits>0.AND.solver%cits<4000,TRIM(msg)//' on the device')
+        CALL near_check(x,xr,1.d-9,TRIM(msg)//' solution')
+      CASE DEFAULT
+        ntrans(:,irun-1)=[oft_dev_stats%nupload,oft_dev_stats%ndownload]
+      END SELECT
+      CALL solver%delete
+      CALL x%delete; CALL g%delete
+      DEALLOCATE(x,g)
+    END DO
+    IF((.NOT.oft_env%use_gpu).OR.(oft_env%nprocs>1))CYCLE
+    CALL check(ALL(ntrans(:,1)==ntrans(:,2)),TRIM(msg)//' without transfers between iterations')
+    CALL check((ntrans(1,2)<=8).AND.(ntrans(2,2)<=1),TRIM(msg)//' with few transfers')
+    IF(ANY(ntrans(:,1)/=ntrans(:,2)).OR.(ntrans(1,2)>8))WRITE(*,*)'Transfers: ',ntrans
+  END DO
+END SELECT
+CALL a%delete
+CALL xr%delete; CALL g0%delete
+DEALLOCATE(a,xr,g0)
+END SUBROUTINE test_cg
 ! Misuse that must stop the run
 SUBROUTINE test_misuse(source,test_id)
 CLASS(oft_native_matrix), INTENT(inout) :: source

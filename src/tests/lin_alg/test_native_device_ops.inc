@@ -2,12 +2,12 @@
 ! (`VT`: value type, `VCLS`, `VNAT`, `VPTR`: vector types, `MCLS`, `MNAT`, `DNAT`: matrix types)
 IMPLICIT NONE
 PRIVATE
-INTEGER(i4), PARAMETER :: nvec_ops = 36 ! Number of vector operations
+INTEGER(i4), PARAMETER :: nvec_ops = 40 ! Number of vector operations
 INTEGER(i4), PARAMETER :: nmat_ops = 14 ! Number of CRS matrix operations without offload
 INTEGER(i4), PARAMETER :: nmat_dev = 3 ! Number of CRS matrix operations with offload
 INTEGER(i4), PARAMETER :: ndense_ops = 14 ! Number of dense matrix operations without offload
 INTEGER(i4), PARAMETER :: ndense_dev = 3 ! Number of dense matrix operations with offload
-PUBLIC put, compare, test_vectors, test_vector_transfers, test_matrices, test_dense, test_dense_factor
+PUBLIC put, compare, test_vectors, test_vector_sizes, test_vector_transfers, test_gmres, near_check, test_matrices, test_dense, test_dense_factor
 CONTAINS
 ! Value from a real number
 ELEMENTAL FUNCTION val(x) RESULT(v)
@@ -113,8 +113,8 @@ CLASS(VCLS), POINTER, INTENT(inout) :: x,y,z
 VT, INTENT(out) :: s
 CHARACTER(LEN=*), INTENT(out) :: name
 INTEGER(i4) :: i
-VT :: s2(2),c(2)
-TYPE(VPTR) :: list(2)
+VT :: s2(2),c(2),s19(19),c19(19)
+TYPE(VPTR) :: list(2),list19(19)
 VT, POINTER :: vals(:)
 VT, POINTER, CONTIGUOUS :: bvals(:)
 NULLIFY(vals,bvals)
@@ -122,6 +122,10 @@ s=0.d0
 c=[val(0.7d0),val(-0.4d0)]
 list(1)%f=>y
 list(2)%f=>z
+DO i=1,19 ! More vectors than one device kernel uses
+  list19(i)%f=>list(1+MOD(i,2))%f
+  c19(i)=val(0.1d0*i-1.d0)
+END DO
 SELECT CASE(iop)
 CASE(1)
   name='set'
@@ -269,13 +273,36 @@ CASE(36)
   CALL x%add(c(2),c(1),list(1)%f)
   CALL list(1)%f%delete
   DEALLOCATE(list(1)%f)
+CASE(37)
+  name='replacement by one scaled vector'
+  s=0.d0
+  CALL x%add(s,c(2),y)
+CASE(38)
+  name='replacement by two scaled vectors'
+  s=0.d0
+  CALL x%add(s,c(2),y,c(1),z)
+CASE(39)
+  name='maxpy of 19 vectors'
+  CALL x%maxpy(c19,list19,19)
+CASE(40)
+  name='mdot of 19 vectors'
+  s19=x%mdot(list19,19)
+  s=SUM([(REAL(i,r8)*s19(i),i=1,19)])
 END SELECT
 IF(ASSOCIATED(vals))DEALLOCATE(vals)
 END SUBROUTINE vec_op
+! Does an operation compute vector values on the device? These can differ in rounding, as compilers combine
+! multiplications and additions differently for the host and the device
+FUNCTION rounded(iop) RESULT(dev)
+INTEGER(i4), INTENT(in) :: iop
+LOGICAL :: dev
+dev=oft_env%use_gpu.AND.ANY(iop==[3,4,5,6,7,9,36,37,38,39])
+END FUNCTION rounded
 ! All vector operations, for each state of the vector and its arguments
 SUBROUTINE test_vectors(template)
 CLASS(oft_vector), INTENT(in) :: template
 INTEGER(i4) :: iop,ix,iy,smax
+INTEGER(i8) :: nbytes
 VT :: s,sref
 CHARACTER(LEN=80) :: name
 CHARACTER(LEN=20) :: states
@@ -283,6 +310,7 @@ CLASS(VCLS), POINTER :: x,y,z,xr,yr,zr
 VT, POINTER, CONTIGUOUS :: v1(:),v2(:)
 VT, POINTER :: r2(:)
 NULLIFY(r2)
+nbytes=oft_dev_stats%bytes_alloc-INT(template%stitch_info%dev_own%nbytes,i8) ! Seams keep their weights
 smax=MERGE(3,0,oft_env%use_gpu)
 DO iop=1,nvec_ops
   DO ix=0,smax
@@ -311,8 +339,9 @@ DO iop=1,nvec_ops
 #ifdef TEST_COMPLEX
       CALL check(close_to(AIMAG(s),AIMAG(sref)),PREFIX//TRIM(name)//TRIM(states)//' (result)')
 #endif
-      CALL compare(x,xr,PREFIX//TRIM(name)//TRIM(states)//' (vector)')
+      CALL compare(x,xr,PREFIX//TRIM(name)//TRIM(states)//' (vector)',rounding=rounded(iop))
       CALL compare(y,yr,PREFIX//TRIM(name)//TRIM(states)//' (argument)')
+      CALL compare(z,zr,PREFIX//TRIM(name)//TRIM(states)//' (second argument)')
       CALL x%delete; CALL y%delete; CALL z%delete
       CALL xr%delete; CALL yr%delete; CALL zr%delete
       DEALLOCATE(x,y,z,xr,yr,zr)
@@ -320,12 +349,90 @@ DO iop=1,nvec_ops
   END DO
 END DO
 DEALLOCATE(r2)
-CALL check(oft_dev_stats%bytes_alloc==0,PREFIX//'device memory of deleted vectors')
+CALL check(oft_dev_stats%bytes_alloc==nbytes+INT(template%stitch_info%dev_own%nbytes,i8), &
+  PREFIX//'device memory of deleted vectors')
 END SUBROUTINE test_vectors
+! Whole-vector operations for sizes at which device kernels divide the work differently, from empty vectors to the
+! size of a 3D MUG example, with and without entries owned by others
+SUBROUTINE test_vector_sizes
+INTEGER(i4), PARAMETER :: sizes(13) = [0,1,2,3,17,255,257,1001,16383,16384,16385,50000,350001]
+INTEGER(i4), PARAMETER :: ops(19) = [1,3,4,5,6,7,8,9,10,11,12,13,14,15,36,37,38,39,40]
+INTEGER(i4) :: i,j,k,ic,iop,n,nshared,state(2)
+VT :: s,sref
+CHARACTER(LEN=80) :: name
+CHARACTER(LEN=40) :: msg
+TYPE(oft_seam), TARGET :: seam
+TYPE(VPTR) :: v(6)
+seam%full=.TRUE.
+DO i=1,SIZE(sizes)
+  n=sizes(i)
+  DO nshared=0,MIN(n,1)*(n+2)/3,MAX(1,(n+2)/3)
+    !---Every third entry is a copy of one owned by another process
+    IF(nshared>0)THEN
+      ALLOCATE(seam%lbe(nshared),seam%leo(nshared))
+      seam%lbe=[(3*j-2,j=1,nshared)]
+      seam%leo=.FALSE.
+      IF(n>3)seam%leo(2)=.TRUE.
+    END IF
+    DO k=1,SIZE(ops)
+      iop=ops(k)
+      DO ic=1,MERGE(3,1,oft_env%use_gpu)
+        SELECT CASE(ic) ! State of the vector and of its arguments (see `put`)
+        CASE(1)
+          state=0
+        CASE(2)
+          state=[1,3]
+        CASE(3)
+          state=[3,1]
+        END SELECT
+        IF((ic==1).AND.oft_env%use_gpu.AND.(n>1001))CYCLE ! Host only
+        DO j=1,6
+          ALLOCATE(VNAT::v(j)%f)
+          SELECT TYPE(this=>v(j)%f)
+          CLASS IS(VNAT)
+            CALL setup_local(this,n,seam)
+          END SELECT
+        END DO
+        CALL put(v(1)%f,v(4)%f,1,state(1)); CALL put(v(2)%f,v(5)%f,2,state(2)); CALL put(v(3)%f,v(6)%f,3,state(2))
+        !---Shared entries only matter for sums, as they are not synchronized by these operations
+        seam%nbe=nshared
+        CALL vec_op(iop,v(1)%f,v(2)%f,v(3)%f,s,name)
+        CALL vec_op(iop,v(4)%f,v(5)%f,v(6)%f,sref,name)
+        seam%nbe=0
+        WRITE(msg,'(A,I7,A,I6,A,I2)')', size',n,' (',nshared,') states',ic
+        CALL check(is_number(ABS(s)).AND.(ABS(s-sref)<=1.d-12*MAX(ABS(sref),1.d0)),PREFIX//TRIM(name)//TRIM(msg)//' (result)')
+        CALL compare(v(1)%f,v(4)%f,PREFIX//TRIM(name)//TRIM(msg)//' (vector)',rounding=rounded(iop))
+        CALL compare(v(2)%f,v(5)%f,PREFIX//TRIM(name)//TRIM(msg)//' (argument)')
+        DO j=1,6
+          CALL v(j)%f%delete
+          DEALLOCATE(v(j)%f)
+        END DO
+      END DO
+    END DO
+    CALL destory_seam(seam)
+  END DO
+END DO
+CALL check(oft_dev_stats%bytes_alloc==0,PREFIX//'device memory of deleted vectors and weights')
+END SUBROUTINE test_vector_sizes
+! Setup a stand-alone vector
+SUBROUTINE setup_local(vec,n,seam)
+CLASS(VNAT), INTENT(inout) :: vec
+INTEGER(i4), INTENT(in) :: n
+TYPE(oft_seam), TARGET, INTENT(inout) :: seam
+ALLOCATE(vec%v(n))
+vec%n=n
+vec%ng=n
+vec%nslice=n
+vec%stitch_info=>seam
+END SUBROUTINE setup_local
 ! Values are only moved when they are needed
 SUBROUTINE test_vector_transfers(template)
 CLASS(oft_vector), INTENT(in) :: template
 CLASS(VCLS), POINTER :: x,r
+INTEGER(i4) :: i,iop
+VT :: s
+CHARACTER(LEN=80) :: name
+CLASS(VCLS), POINTER :: y,z
 VT, POINTER, CONTIGUOUS :: vd(:),vals(:)
 CALL template%new(x); CALL template%new(r)
 CALL put(x,r,1,0)
@@ -343,9 +450,24 @@ CLASS IS(VNAT)
   CALL check(.NOT.ASSOCIATED(vd),PREFIX//'released pointer')
   CALL check_transfers(0,0,PREFIX//'write access on the device')
   CALL x%set(val(1.d0))
-  CALL check_transfers(0,0,PREFIX//'set of stale values')
+  CALL check_transfers(0,0,PREFIX//'set of values on the device')
   CALL this%borrow_device(vd,OFT_ACCESS_READ)
   CALL this%release_device(vd,OFT_ACCESS_READ)
+  CALL check_transfers(0,0,PREFIX//'use on the device after set')
+  CALL x%borrow_local(vals,OFT_ACCESS_READ)
+  CALL check(same(vals,[(val(1.d0),i=1,x%n)]),PREFIX//'values set on the device')
+  CALL x%release_local(vals,OFT_ACCESS_READ,.FALSE.)
+  CALL check_transfers(0,1,PREFIX//'use on the host after set')
+  CALL x%set(val(2.d0)) ! Changes both copies
+  CALL x%borrow_local(vals,OFT_ACCESS_READ)
+  CALL check(same(vals,[(val(2.d0),i=1,x%n)]),PREFIX//'values set on both sides')
+  CALL x%release_local(vals,OFT_ACCESS_READ,.FALSE.)
+  CALL this%borrow_device(vd,OFT_ACCESS_READ)
+  CALL this%release_device(vd,OFT_ACCESS_READ)
+  CALL check_transfers(0,0,PREFIX//'set of values on both sides')
+  CALL x%borrow_local(vals,OFT_ACCESS_WRITE)
+  vals=val(1.d0)
+  CALL x%release_local(vals,OFT_ACCESS_WRITE,.FALSE.)
   CALL this%borrow_device(vd,OFT_ACCESS_READWRITE)
   CALL k_scale(x%n,2.d0,vd)
   CALL this%release_device(vd,OFT_ACCESS_READWRITE)
@@ -362,10 +484,178 @@ CALL check_transfers(0,0,PREFIX//'copy to stale values')
 CALL put(x,r,1,1)
 CALL oft_dev_reset_stats
 CALL x%stitch(0)
-CALL check_transfers(0,MERGE(0,1,x%stitch_info%skip.OR.(x%stitch_info%nbe==0)),PREFIX//'stitch')
-CALL x%delete; CALL r%delete
-DEALLOCATE(x,r)
+CALL check_transfers(0,MERGE(1,0,oft_stitch_active(x%stitch_info)),PREFIX//'stitch')
+!---Operations run where fewer values have to be moved
+CALL template%new(y); CALL template%new(z)
+s=x%dot(x) ! Ownership weights are moved once
+CALL put(x,r,1,1)
+s=x%dot(x)
+CALL oft_dev_reset_stats
+DO iop=3,15
+  !---All on the device
+  CALL put(x,r,1,1); CALL put(y,r,2,1); CALL put(z,r,3,1)
+  CALL oft_dev_reset_stats
+  CALL vec_op(iop,x,y,z,s,name)
+  CALL check_transfers(0,0,PREFIX//TRIM(name)//' of vectors on the device')
+  !---All on the host, and only the device copy of the first vector stale
+  DO i=0,3,3
+    CALL put(x,r,1,i); CALL put(y,r,2,0); CALL put(z,r,3,0)
+    CALL oft_dev_reset_stats
+    CALL vec_op(iop,x,y,z,s,name)
+    CALL check_transfers(0,0,PREFIX//TRIM(name)//' of vectors on the host')
+  END DO
+  !---One of two vectors on the device: the other is moved there once
+  IF(ANY(iop==[4,6,7,10]))THEN
+    CALL put(x,r,1,1); CALL put(y,r,2,0)
+    CALL oft_dev_reset_stats
+    CALL vec_op(iop,x,y,z,s,name)
+    CALL vec_op(iop,x,y,z,s,name)
+    CALL check_transfers(1,0,PREFIX//TRIM(name)//' of vectors on both sides')
+  END IF
+  !---One of three vectors on the device: it is moved to the host
+  IF(ANY(iop==[5,9,11]))THEN
+    CALL put(x,r,1,1); CALL put(y,r,2,0); CALL put(z,r,3,0)
+    CALL oft_dev_reset_stats
+    CALL vec_op(iop,x,y,z,s,name)
+    CALL vec_op(iop,x,y,z,s,name)
+    CALL check_transfers(0,1,PREFIX//TRIM(name)//' of vectors mostly on the host')
+  END IF
+END DO
+!---Values that are replaced are not moved
+CALL put(x,r,1,1); CALL put(y,r,2,0); CALL put(z,r,3,1)
+CALL oft_dev_reset_stats
+s=0.d0
+CALL x%add(s,val(1.d0),y)
+CALL check_transfers(0,0,PREFIX//'replacement by a vector on the host')
+CALL y%add(s,val(1.d0),z)
+CALL check_transfers(0,0,PREFIX//'replacement by a vector on the device')
+!---Small vectors stay on the host
+CALL put(x,r,1,1); CALL put(y,r,2,1)
+i=oft_env%gpu_min_size
+oft_env%gpu_min_size=x%n+1
+CALL oft_dev_reset_stats
+CALL x%add(val(1.d0),val(1.d0),y)
+CALL check_transfers(0,2,PREFIX//'add of vectors below the size limit')
+oft_env%gpu_min_size=i
+CALL x%delete; CALL r%delete; CALL y%delete; CALL z%delete
+DEALLOCATE(x,r,y,z)
 END SUBROUTINE test_vector_transfers
+! GMRES with a matrix that uses the device: same solution as on the host, and no transfers of vectors between
+! iterations
+SUBROUTINE test_gmres(source,template)
+CLASS(oft_native_matrix), INTENT(inout) :: source
+CLASS(oft_vector), INTENT(inout) :: template
+INTEGER(i4) :: i,k,ipre
+INTEGER(i8) :: ntrans(2,2),nbytes
+CHARACTER(LEN=40) :: msg
+CLASS(VCLS), POINTER :: x,xr,g,g0
+CLASS(MCLS), POINTER :: a
+REAL(r8), POINTER, CONTIGUOUS :: vs(:)
+VT, POINTER, CONTIGUOUS :: va(:)
+TYPE(GMRES) :: solver
+CALL template%new(x); CALL template%new(xr); CALL template%new(g); CALL template%new(g0)
+CALL fill(g0,1)
+CALL native_matrix_share(source,a)
+CALL source%borrow_vals(vs,OFT_ACCESS_READ)
+SELECT TYPE(a)
+CLASS IS(MNAT)
+  CALL a%borrow_vals(va,OFT_ACCESS_WRITE)
+  DO i=1,source%nr ! Remove the null space of the Laplacian
+    DO k=source%kr(i),source%kr(i+1)-1
+#ifdef TEST_COMPLEX
+      va(k)=CMPLX(vs(k),0.1d0*vs(k),c8)
+#else
+      va(k)=vs(k)
+#endif
+      IF(source%lc(k)==i)va(k)=1.01d0*va(k)
+    END DO
+  END DO
+  CALL a%release_vals(va,OFT_ACCESS_WRITE)
+END SELECT
+CALL source%release_vals(vs,OFT_ACCESS_READ)
+CALL a%assemble(x)
+solver%A=>a
+solver%nrits=10
+DO ipre=0,NPRE
+  WRITE(msg,'(A,I2)')'GMRES, preconditioner',ipre
+  !---Reference
+  CALL set_offload(.FALSE.)
+  CALL set_pre
+  solver%its=4000; solver%atol=0.d0; solver%rtol=1.d-12
+  nbytes=oft_dev_stats%bytes_alloc
+  CALL oft_dev_reset_stats
+  CALL xr%set(val(0.d0)); CALL g%copy(g0)
+  CALL solver%apply(xr,g)
+  CALL check(solver%cits>0,PREFIX//TRIM(msg)//' on the host')
+  CALL check(oft_dev_stats%bytes_alloc==nbytes,PREFIX//TRIM(msg)//' without use of the device')
+  CALL check_transfers(0,0,PREFIX//TRIM(msg)//' without transfers')
+  CALL solver%delete
+  IF(oft_env%use_gpu)THEN
+    CALL set_offload(.TRUE.)
+    CALL set_pre
+    CALL x%set(val(0.d0)); CALL g%copy(g0)
+    CALL solver%apply(x,g)
+    CALL check(solver%cits>0,PREFIX//TRIM(msg)//' on the device')
+    CALL near_check(x,xr,1.d-9,PREFIX//TRIM(msg)//' solution')
+    CALL solver%delete
+    IF(oft_env%nprocs==1)THEN
+      !---Same transfers for 8 and 35 iterations, which include restarts
+      solver%rtol=0.d0
+      DO i=1,2
+        CALL set_pre
+        solver%its=MERGE(8,35,i==1)
+        CALL x%set(val(0.d0)); CALL g%copy(g0)
+        CALL oft_dev_reset_stats
+        CALL solver%apply(x,g)
+        ntrans(:,i)=[oft_dev_stats%nupload,oft_dev_stats%ndownload]
+        CALL solver%delete
+      END DO
+      CALL check(ALL(ntrans(:,1)==ntrans(:,2)),PREFIX//TRIM(msg)//' without transfers between iterations')
+      CALL check((ntrans(1,2)<=8).AND.(ntrans(2,2)<=1),PREFIX//TRIM(msg)//' with few transfers')
+      IF(ANY(ntrans(:,1)/=ntrans(:,2)).OR.(ntrans(1,2)>8))WRITE(*,*)'Transfers: ',ntrans
+    END IF
+  END IF
+END DO
+CALL a%delete
+CALL x%delete; CALL xr%delete; CALL g%delete; CALL g0%delete
+DEALLOCATE(a,x,xr,g,g0)
+CONTAINS
+! Use device for products?
+SUBROUTINE set_offload(offload)
+LOGICAL, INTENT(in) :: offload
+SELECT TYPE(a)
+CLASS IS(MNAT)
+  a%offload=offload
+END SELECT
+END SUBROUTINE set_offload
+! Attach a new preconditioner: none (0), diagonal (1) or identity (2)
+SUBROUTINE set_pre
+NULLIFY(solver%pre)
+solver%A=>a
+SELECT CASE(ipre)
+CASE(1)
+  ALLOCATE(DIAGPRE::solver%pre)
+  solver%pre%A=>a
+#ifndef TEST_COMPLEX
+CASE(2)
+  ALLOCATE(oft_identity_inv::solver%pre)
+  solver%pre%A=>a
+#endif
+END SELECT
+END SUBROUTINE set_pre
+END SUBROUTINE test_gmres
+! Compare host values of two vectors with a tolerance relative to the largest value
+SUBROUTINE near_check(x,r,tol,msg)
+CLASS(VCLS), INTENT(inout) :: x,r
+REAL(r8), INTENT(in) :: tol
+CHARACTER(LEN=*), INTENT(in) :: msg
+VT, POINTER, CONTIGUOUS :: v1(:),v2(:)
+CALL x%borrow_local(v1,OFT_ACCESS_READ)
+CALL r%borrow_local(v2,OFT_ACCESS_READ)
+CALL check(is_number(MAXVAL(ABS(v1-v2))).AND.(MAXVAL(ABS(v1-v2))<=tol*MAXVAL(ABS(v2))),msg)
+CALL x%release_local(v1,OFT_ACCESS_READ,.FALSE.)
+CALL r%release_local(v2,OFT_ACCESS_READ,.FALSE.)
+END SUBROUTINE near_check
 ! Give matrix values to `a` and its reference, and leave the copies of `a` in one of 4 states (see `put`)
 SUBROUTINE put_mat(a,r,state)
 CLASS(MCLS), POINTER, INTENT(inout) :: a,r
@@ -546,7 +836,6 @@ DO iop=1,nops
       SELECT TYPE(a)
       CLASS IS(MNAT)
         a%offload=(iop>nmat_ops)
-        IF(oft_env%nprocs==1)a%force_local=.TRUE. ! Stitching has no effect, but moves the result to the host
       END SELECT
       CALL mat_op(iop,a,x,y,name)
       !---Assembly from several threads moves the values once
@@ -554,9 +843,9 @@ DO iop=1,nops
       !---Old values of the result are not needed
       IF((iop<=2).AND.(im/=1).AND.(oft_env%nprocs==1))CALL check_transfers(0,MERGE(1,0,iv==1), &
         PREFIX//TRIM(name)//' (transfers)')
-      !---Stale device values are updated once, vectors without a device copy are not tracked
+      !---Values are moved to the device once
       IF((iop==15.OR.iop==16).AND.(oft_env%nprocs==1))THEN
-        nup=MERGE(1,0,im==0.OR.im==3)+MERGE(1,0,iv==3)
+        nup=MERGE(1,0,im==0.OR.im==3)+MERGE(1,0,iv==0.OR.iv==3)
         CALL check_transfers(nup,0,PREFIX//TRIM(name)//' (transfers)')
         CALL mat_op(iop,a,x,y,name)
         CALL check_transfers(0,0,PREFIX//TRIM(name)//' (repeated transfers)')
