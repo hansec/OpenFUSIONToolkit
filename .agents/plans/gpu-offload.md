@@ -307,6 +307,16 @@ WP 0.1 provides `none` and `shadow`. Limits of the module that later packages mu
   Only `shadow` needs a separate device address.
 - The Python `OFT_env` cannot turn offload on yet.
 
+`shadow` finds missing transfers but does not run the `map` and `target update` statements themselves.
+Two additions are planned:
+
+- Filling stale copies with NaN moves from the C code of `shadow` to `oft_device.F90`, as a debug option
+  for every backend, so runs on a real GPU can use it too.
+- LLVM can offload to the host CPU on Linux with separate memory (its host plugin uses its own `malloc`
+  and `memcpy`), which would check the OpenMP statements without a GPU. It does not fill stale data,
+  host addresses stay valid in device code, and it runs one team. Whether it works from Fortran is being
+  tested with the ROCm compilers. `shadow` stays for macOS and GCC, where this is not available.
+
 ### 3.4 OpenMP versus library, by area
 
 | Area | Choice | Reason |
@@ -559,7 +569,7 @@ This is the "matvec and LU on the GPU, GMRES on the CPU" step.
 | WP | Task | Files | HW | Size | Needs |
 |---|---|---|---|---|---|
 | 1.1a | State tracking in every API function of the native types (3.1), conversion of direct uses and the new functions for them (3.6). No device kernels; tested with `shadow` | `native_la.F90`, `oft_device.F90`, files listed in 3.6 | H | L | 0.1 |
-| 1.1b | OpenMP memory directives in `oft_device`; CSR SpMV for real and complex, with the vendor library and with OpenMP, timed against each other on the MUG and ThinCurr matrices | `oft_device.F90`, `native_la.F90`, `native_kernels*` | H, then N/A | M | 1.1a |
+| 1.1b | OpenMP memory directives in `oft_device`; stale-data fill for every backend; CSR SpMV for real and complex, with the vendor library and with OpenMP, timed against each other on the MUG and ThinCurr matrices | `oft_device.F90`, `native_la.F90`, `native_kernels*` | H, then N/A | M | 1.1a |
 | 1.2 | Dense matvec, single and multi-RHS | `native_la.F90` dense types, bridge | H, then N/A | S | 1.1b |
 | 1.3 | Dense Cholesky, LU and inverse; use in ThinCurr direct time-dependent and frequency solvers | `oft_lu.F90`, `thin_wall_solvers.F90` | H, then N/A | M | 1.2 |
 | 1.4 | `oft_lusolver` package `cudss`: analysis once per pattern, refactorization on `refactor`, FP32 with refinement, multi-RHS | `oft_lu.F90`, `cudss_bridge.c`, `cmake/FindCUDSS.cmake` | N | M | 0.1 |
