@@ -1,18 +1,19 @@
 # GPU offload plan for OFT
 
-Status, 26 December 2026: **WP 0.3 (CPU baselines) and the NVIDIA part of WP 0.2 (compiler probe)
-are done. The first CPU improvements (C1, C2) and the NVHPC fixes (WP 0.5) are in open PRs, tested on
-three machines. No GPU code has been written yet.** Surveyed at commit `c6cae5d5`; line numbers refer
+Status, 26 December 2026: **WPs 0.1 (groundwork), 0.2 (compiler probes, NVIDIA and AMD) and 0.3 (CPU
+baselines) are done. WP 0.1 is on a branch, without a PR yet. The first CPU improvements (C1, C2) and
+the NVHPC fixes (WP 0.5) are in open PRs, tested on three machines. No OFT kernel runs on a GPU
+yet.** Surveyed at commit `c6cae5d5`; line numbers refer
 to that commit.
 
 | PR | Content | State |
 |---|---|---|
 | [557][R17] | Correct the SuperLU ILUTP iteration counts in two tests, and run them in CI | Open, CI passes |
 | [558][R18] | WP 0.5: CPU tests pass with NVHPC | Open, CI passes |
-| [560][R19] | C1: ThinCurr Q2, Q3 and Q5 | Open |
-| [561][R20] | C2: MUG Q1 and Q7 | Open |
+| [560][R19] | C1: ThinCurr Q2, Q3 and Q5 | Open, CI passes |
+| [561][R20] | C2: MUG Q1 and Q7 | Open, CI passes |
 | [549][R16] | Threaded assembly without `ordered` regions (Q9) | Draft, conflicts with `main` |
-| [457][R11] | Quadrature cache for `xmhd.F90` (Q8) | Open |
+| [457][R11] | Quadrature cache for `xmhd.F90` (Q8) | Open, conflicts with `main` |
 
 The survey was done by reading source and vendor documentation. It has since been revised using
 the measurements in [the Stage 0 results][R15] (32 cores of one CPU socket, one A100).
@@ -251,6 +252,17 @@ clear error if `nvidia` is used without NVHPC or `amd` without amdflang. LTO is 
 both. At run time, offload is enabled through `oft_env`, with a minimum size below which work
 stays on the CPU. Each MPI rank picks a device from its node-local rank.
 
+WP 0.1 provides `none` and `shadow`. Limits of the module that later packages must handle:
+
+- Device arrays are 1-D, of kind `i4`, `r8` or `c8`. Matrices with 2-byte columns or `r4` values need
+  more types.
+- A host array has one device array. Shared data, such as a sparsity pattern, must own it.
+- Bring shared arrays up to date before a parallel region starts.
+- The object that holds a device array must keep its address. A copy made with `source=` is
+  recognized by its new address and starts without device data.
+- With OpenMP offload backends, `dev_kernel_ptr` must return the host address.
+- The Python `OFT_env` cannot turn offload on yet.
+
 ### 3.4 OpenMP versus library, by area
 
 | Area | Choice | Reason |
@@ -283,7 +295,12 @@ stays on the CPU. Each MPI rank picks a device from its node-local rank.
    `INTENT(out)` arguments [R1]; `target teams distribute parallel do` does not [R15].
    Do not call `omp_get_device_num()` in a target region (it aborts in 26.9) or name a function
    `on_device` (nvfortran replaces it with its own).
-8. Follow `AGENTS.md` (uppercase keywords, explicit KIND, Doxygen, ASCII). Never edit
+   Do not use array reductions, of fixed or run-time size. amdflang rejects the second and gives wrong
+   results for the first, without an error (section 4). Use several scalar reductions in one
+   kernel, or one kernel per vector.
+8. Do not let a kernel fall back to the CPU inside a CPU parallel region; choose the CPU code path
+   before the kernel is reached. AMD's OpenMP runtime can crash there (section 4).
+9. Follow `AGENTS.md` (uppercase keywords, explicit KIND, Doxygen, ASCII). Never edit
    `src/ext_libs/`.
 
 ## 4. Compilers
@@ -291,7 +308,7 @@ stays on the CPU. Each MPI rank picks a device from its node-local rank.
 | Compiler | Role | Status |
 |---|---|---|
 | NVHPC 26.9 | Reference for NVIDIA | Every construct this plan uses passed on the A100, including offload from a library loaded by Python [R15]. With PR 558, OFT's CPU tests pass with and without MPI, with LTO off, except for the known failures in WP 0.5. Not supported for packages. |
-| amdflang (ROCm) | Reference for AMD | Not probed yet. Based on LLVM Flang, which lists some device-pointer clauses as partial [R2]. |
+| amdflang 24.0.0git (ROCm 10.2.0) | Reference for AMD | On `gfx1151`, 12 of the 13 required probes and all 6 informational ones pass, including rocBLAS, rocSOLVER and offload from a library loaded by Python. The exception is array reductions (below). OFT's CPU tests give the same results as with GCC except for two tests (below), with LTO off and small build fixes. |
 
 **Offload is supported only with the vendor compilers.** GCC and upstream LLVM Flang stay fully
 supported for CPU builds and for `none` and `shadow`, but their offload is neither tested nor
@@ -320,6 +337,25 @@ around the ones that affected OFT:
   `-O2` [R15]. Allocate the array first. A simple text search of the physics, linear algebra and FE
   code found none.
 
+- A `critical` region whose first statement assigns a polymorphic pointer takes its lock twice and
+  hangs (26.5 and 26.9). PR 558 moves such statements out of the region in `tracing.F90`.
+
+Defects found with amdflang 24.0.0git:
+
+- **Array reductions in GPU kernels.** With a size known only at run time, compilation stops with "not
+  yet implemented". With a fixed size it compiles, but results were wrong at every size tried from
+  16,000 iterations up, typically by 0.02-3%, without an error. The same loop in C is correct with
+  `amdclang`. Scalar reductions were correct up to 3,000,000 iterations.
+- **`target teams` on the CPU.** The program crashes if one such kernel runs on the CPU outside a
+  parallel region and another then runs inside one. A 15-line C program does the same. Kernels that
+  run on the GPU are not affected. `shadow` is: `test_device_coherence[2]` crashes. With
+  `KMP_HOT_TEAMS_MAX_LEVEL=0` it passes.
+
+OFT needs these build changes for amdflang, which are not in a PR yet: link `libatomic`; link the
+math library in the CMake check for single-precision SuperLU_DIST, which otherwise turns it off;
+and give ScaLAPACK the C flags for LLVM that `build_libs.py` already sets for GCC. Build the libraries
+with the compiler name `flang`, not `amdflang`, and with `--hdf5_cmake_build`.
+
 The development Mac has gfortran 16 without offload targets and Flang 23, and no GPU usable by
 OpenMP. It can run `none` and `shadow`; real GPU work needs another host.
 
@@ -338,14 +374,15 @@ Intel support would start at Data Center GPU Max. Do not add workarounds for old
 About the AMD APU:
 
 - ROCm 10.2 lists `gfx1151` as supported on Ubuntu 24.04 and 26.04 [R12], with minimum kernel
-  versions [R13]. I found no official statement on rocSOLVER, rocSPARSE or OpenMP offload for
-  this target, so WP 0.2 must check each one.
+  versions [R13]. OpenMP offload, rocBLAS and rocSOLVER passed the probes on it. rocSPARSE is
+  installed but not tested.
 - Double precision runs at 1/32 of the single-precision rate, about 0.4 TFLOPS [R14].
   Arithmetic-heavy FP64 work (LU, pair integrals, FE kernels) will look much slower than on an
   Instinct GPU. Memory-bound work (SpMV, vector operations) is less affected.
-- CPU and GPU share physical memory. Transfer costs are not representative, and if the runtime
-  maps without copying, missing transfers stay hidden. Check coherence with `shadow` and the
-  A100, never with this APU alone.
+- CPU and GPU share physical memory, so transfer costs are not representative. The runtime does copy
+  mapped data, because XNACK is off: a control program confirmed that the GPU sees the old value when
+  a transfer is left out. Repeat that control with each test run, and still check coherence with
+  `shadow` and the A100.
 - Do not apply the speedup gates to it, or tune for it. Describe Instinct GPUs as "expected to
   work, untested" until someone runs on one.
 
@@ -371,8 +408,11 @@ each stage, fixing whatever fails on the APU. Gates apply to the A100 only.
 for at least one NVIDIA compiler; baselines show the share of time in SpMV, LU factor, LU
 solve, residual, Jacobian and vector operations; and the NVHPC build passes the CPU tests.
 
-**Progress:** 0.3 is done, except gyro_gravitational. 0.2 is done for NVHPC; amdflang on the AMD
-host remains. 0.5 is done in PR 558. Results, probes and benchmark scripts are on the branch given in [R15]. That branch
+**Progress:** 0.1 is done, on the fork branch `claude/gpu-device-module`. With GCC on all three
+machines, and with NVHPC on the Linux baseline host, no existing test changed and the new device tests
+pass with `none` and `shadow`. No CI job builds `shadow` yet. The `gpu` marker from 0.4 is included; the
+skill is not started. 0.2 is done for NVHPC and amdflang. 0.3 is done, except
+gyro_gravitational. 0.5 is done in PR 558. Results, probes and benchmark scripts are on the branch given in [R15]. That branch
 also turns off CUDA in the SuiteSparse build, which NVHPC builds need; it can go to `main` on its
 own.
 
@@ -380,7 +420,7 @@ own.
 failures that remain with NVHPC:
 
 - `test_gmres_schwarz_cell[additive]` takes 105 iterations, and 96-104 are accepted. The count depends
-  on rounding: GCC gives 107, 103 and 106 with 1, 2 and 4 threads.
+  on rounding: GCC gives 107, 103 and 106 with 1, 2 and 4 threads, and amdflang 107, 94 and 94.
 - `test_ILU_mpi4[1]` and `test_ILU_mpi4_nlocal2[1]` take 60 and 65 iterations instead of 57 and 58
   with every compiler and host tried. The references were measured with a different METIS build,
   which partitions the mesh differently. PR 557 corrects them.
@@ -668,7 +708,8 @@ Problems found on `main` along the way, not fixed yet:
 |---|---|
 | Fortran compiler defects | Constructs probed on NVHPC [R15]; simple constructs only (3.5). With one compiler per vendor there is no second one to compare with, so check GPU results against the CPU and `shadow`, and test two NVHPC releases when a defect is suspected |
 | OFT itself fails with NVHPC, in CPU code | Fixed for the CPU tests by PR 558. New code can hit the same defects (section 4), and there is no NVHPC CI, so rerun these tests for each stage. NVHPC is the only supported route to NVIDIA GPUs, so report barriers early (section 4) |
-| Offload fails from `liboftpy` | Works with NVHPC in a small test library; recheck with OFT, and with amdflang |
+| Offload fails from `liboftpy` | Works with NVHPC and amdflang in a small test library; recheck with OFT |
+| A compiler gives wrong GPU results without an error | Happened with amdflang array reductions. Compare every new kernel with the CPU at realistic sizes, not only at test-mesh sizes |
 | Stale data bugs | `shadow` backend, mixed-access tests, opt-in per object |
 | No good GPU replacement for ILU in MUG | Study early and on the CPU (3.1); if none works, reconsider Stage 3 before building it |
 | PR 457 changes in review or lands late | Stages 0-3 do not depend on it, but the 2x whole-step gate on Spheromak_tilt does |
