@@ -7,7 +7,7 @@ INTEGER(i4), PARAMETER :: nmat_ops = 14 ! Number of CRS matrix operations withou
 INTEGER(i4), PARAMETER :: nmat_dev = 3 ! Number of CRS matrix operations with offload
 INTEGER(i4), PARAMETER :: ndense_ops = 14 ! Number of dense matrix operations without offload
 INTEGER(i4), PARAMETER :: ndense_dev = 3 ! Number of dense matrix operations with offload
-PUBLIC put, compare, test_vectors, test_vector_transfers, test_matrices, test_dense
+PUBLIC put, compare, test_vectors, test_vector_transfers, test_matrices, test_dense, test_dense_factor
 CONTAINS
 ! Value from a real number
 ELEMENTAL FUNCTION val(x) RESULT(v)
@@ -574,9 +574,10 @@ END DO
 CALL check(oft_dev_stats%bytes_alloc==nbytes,PREFIX//'device memory of deleted matrices')
 END SUBROUTINE test_matrices
 ! Values of a dense matrix, see `put_mat`
-SUBROUTINE put_dense(a,r,state)
+SUBROUTINE put_dense(a,r,state,source)
 TYPE(DNAT), TARGET, INTENT(inout) :: a,r
 INTEGER(i4), INTENT(in) :: state
+VT, OPTIONAL, INTENT(in) :: source(:,:) ! Values to use
 INTEGER(i4) :: i,j
 VT, POINTER, CONTIGUOUS :: vals(:,:),rvals(:,:),vd(:,:)
 CALL r%borrow_vals(rvals,OFT_ACCESS_WRITE)
@@ -585,6 +586,7 @@ DO j=1,r%nc
     rvals(i,j)=val(1.d0+COS(0.21d0*i+0.13d0*j))
   END DO
 END DO
+IF(PRESENT(source))rvals=source
 CALL a%borrow_vals(vals,OFT_ACCESS_WRITE)
 vals=rvals*MERGE(0.5d0,1.d0,state==1)
 IF(state==3)vals=0.d0
@@ -795,3 +797,97 @@ END DO
 CALL rowvec%delete; CALL colvec%delete
 CALL check(oft_dev_stats%bytes_alloc==0,PREFIX//'device memory of deleted dense matrices')
 END SUBROUTINE test_dense
+! Inverse (real) or LU solution (complex) of a dense matrix, on the host and on the device, for each state of its
+! copies. Then remove the device copy, which must keep the current values
+SUBROUTINE test_dense_factor()
+INTEGER(i4), PARAMETER :: n=30,nrhs=2
+INTEGER(i4) :: i,j,im,idev,ierr,nmove(2)
+CHARACTER(LEN=60) :: msg
+VT :: s(n,n),x(n,nrhs),b(n,nrhs)
+VT, POINTER, CONTIGUOUS :: vals(:,:),vv(:),vw(:)
+TYPE(DNAT), TARGET :: a,r
+TYPE(oft_seam), TARGET :: seam
+TYPE(oft_native_vector) :: vec
+CLASS(VCLS), POINTER :: v,vr,w,wr
+DO j=1,n
+  DO i=1,n
+#ifdef TEST_COMPLEX
+    s(i,j)=CMPLX(SIN(1.3d0*i+0.7d0*j*j),COS(0.3d0*i*j),c8)
+    IF(MOD(i,n)+1==j)s(i,j)=s(i,j)+3.d0 ! Needs row exchanges
+#else
+    s(i,j)=EXP(-0.05d0*ABS(i-j))
+#endif
+  END DO
+END DO
+a%nr=n; a%nc=n; r%nr=n; r%nc=n
+ALLOCATE(a%M(n,n),r%M(n,n))
+seam%full=.TRUE.
+CALL native_vector_setup_local(vec,n,seam)
+CALL vec%new(v); CALL vec%new(vr); CALL vec%new(w); CALL vec%new(wr)
+CALL put(v,vr,1,0)
+DO idev=0,MERGE(2,0,oft_env%use_gpu) ! On the host, on the device, and on the host as the matrix is too small
+  a%offload=(idev>0)
+  oft_env%gpu_min_size=MERGE(n+1,0,idev==2)
+  DO im=0,MERGE(3,0,oft_env%use_gpu)
+    WRITE(msg,'(2A,2I2)')PREFIX,'dense factorization',idev,im
+    CALL put_dense(a,r,im,s)
+    CALL oft_dev_reset_stats
+#ifdef TEST_COMPLEX
+    DO j=1,nrhs
+      b(:,j)=[(val(COS(1.d0*i*j)),i=1,n)]
+    END DO
+    x=b
+    CALL native_dense_lu_solve(a,nrhs,x,ierr)
+    CALL check(ierr==0,TRIM(msg)//' (error)')
+#else
+    CALL native_dense_cholesky_inv(a,ierr)
+    CALL check(ierr==0,TRIM(msg)//' (error)')
+#endif
+    !---Only stale values are moved, to the side where the work is done
+    nmove=0
+    IF((idev==1).AND.((im==0).OR.(im==3)))nmove(1)=1
+    IF((idev/=1).AND.(im==1))nmove(2)=1
+    CALL check_transfers(nmove(1),nmove(2),TRIM(msg))
+#ifdef TEST_COMPLEX
+    CALL check(MAXVAL(ABS(MATMUL(s,x)-b))<=1.d-11*MAXVAL(ABS(b)),TRIM(msg)//' (solution)')
+    CALL a%delete_device
+#else
+    !---Product with the inverse, where it was computed
+    CALL a%apply(v,w)
+    CALL r%apply(w,wr)
+    DO i=1,3 ! With and without a device copy
+      CALL a%borrow_vals(vals,OFT_ACCESS_READ)
+      x=MATMUL(MATMUL(s,vals),s(:,1:nrhs))-s(:,1:nrhs)
+      CALL check(MAXVAL(ABS(x))<=1.d-11,TRIM(msg)//' (inverse)')
+      CALL a%release_vals(vals,OFT_ACCESS_READ)
+      IF(i==2)CALL a%delete_device
+    END DO
+    CALL v%borrow_local(vv,OFT_ACCESS_READ)
+    CALL wr%borrow_local(vw,OFT_ACCESS_READ)
+    CALL check(MAXVAL(ABS(vw-vv))<=1.d-11*MAXVAL(ABS(vv)),TRIM(msg)//' (product)')
+    CALL v%release_local(vv,OFT_ACCESS_READ,.FALSE.)
+    CALL wr%release_local(vw,OFT_ACCESS_READ,.FALSE.)
+#endif
+    CALL check(ASSOCIATED(a%M),TRIM(msg)//' (matrix kept)')
+    CALL a%delete_device ! Without a device copy
+  END DO
+END DO
+!---Matrices that cannot be factored
+DO idev=0,MERGE(1,0,oft_env%use_gpu)
+  a%offload=(idev==1)
+#ifdef TEST_COMPLEX
+  s=(0.d0,0.d0)
+  CALL put_dense(a,r,0,s)
+  CALL native_dense_lu_solve(a,nrhs,x,ierr)
+#else
+  CALL put_dense(a,r,0,-s)
+  CALL native_dense_cholesky_inv(a,ierr)
+#endif
+  CALL check(ierr/=0,PREFIX//'dense factorization of singular or indefinite matrix')
+  CALL a%delete_device
+END DO
+CALL v%delete; CALL vr%delete; CALL w%delete; CALL wr%delete; CALL vec%delete
+DEALLOCATE(v,vr,w,wr)
+CALL a%delete; CALL r%delete
+CALL check(oft_dev_stats%bytes_alloc==0,PREFIX//'device memory of factored dense matrices')
+END SUBROUTINE test_dense_factor

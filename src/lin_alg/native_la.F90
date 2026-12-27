@@ -405,7 +405,7 @@ end type oft_native_submatrix
 !> Native dense matrix implementation
 !---------------------------------------------------------------------------------
 type, public, extends(oft_matrix) :: oft_native_dense_matrix
-  LOGICAL :: offload = .FALSE. !< Run products on the GPU, if enabled and `nr` is large enough (see @ref oft_device::oft_dev_use "oft_dev_use")?
+  LOGICAL :: offload = .FALSE. !< Run products and factorizations on the GPU, if enabled and `nr` is large enough (see @ref oft_device::oft_dev_use "oft_dev_use")?
   real(r8), pointer, CONTIGUOUS, DIMENSION(:,:) :: M => NULL() !< Matrix values
   TYPE(oft_dev_array), PRIVATE :: dev_M !< Device copy of `M`
 contains
@@ -443,12 +443,14 @@ contains
   PROCEDURE :: sync_host => dense_mat_sync_host
   !> Record that `M` was changed directly
   PROCEDURE :: host_changed => dense_mat_host_changed
+  !> Remove the device copy, before `M` is deallocated or repointed directly
+  PROCEDURE :: delete_device => dense_mat_delete_device
 end type oft_native_dense_matrix
 !---------------------------------------------------------------------------------
 !> Native dense complex matrix implementation
 !---------------------------------------------------------------------------------
 type, public, extends(oft_cmatrix) :: oft_native_dense_cmatrix
-  LOGICAL :: offload = .FALSE. !< Run products on the GPU, if enabled and `nr` is large enough (see @ref oft_device::oft_dev_use "oft_dev_use")?
+  LOGICAL :: offload = .FALSE. !< Run products and factorizations on the GPU, if enabled and `nr` is large enough (see @ref oft_device::oft_dev_use "oft_dev_use")?
   complex(c8), pointer, CONTIGUOUS, DIMENSION(:,:) :: M => NULL() !< Matrix values
   TYPE(oft_dev_array), PRIVATE :: dev_M !< Device copy of `M`
 contains
@@ -486,6 +488,8 @@ contains
   PROCEDURE :: sync_host => dense_cmat_sync_host
   !> Record that `M` was changed directly
   PROCEDURE :: host_changed => dense_cmat_host_changed
+  !> Remove the device copy, before `M` is deallocated or repointed directly
+  PROCEDURE :: delete_device => dense_cmat_delete_device
 end type oft_native_dense_cmatrix
 INTERFACE
 !------------------------------------------------------------------------------
@@ -5287,6 +5291,17 @@ CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
 CALL oft_dev_host_changed(self%dev_M)
 END SUBROUTINE dense_mat_host_changed
 !---------------------------------------------------------------------------------
+!> Remove the device copy, keeping current values on the host
+!!
+!! Needed before code that uses `M` directly deallocates it or points it at another array. For matrices that
+!! do not own `M`, use this in place of `delete`, which deallocates it.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_mat_delete_device(self)
+CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
+CALL oft_dev_to_host(self%dev_M)
+CALL oft_dev_delete(self%dev_M)
+END SUBROUTINE dense_mat_delete_device
+!---------------------------------------------------------------------------------
 !> Delete matrix
 !---------------------------------------------------------------------------------
 subroutine dense_mat_delete(self)
@@ -5795,6 +5810,17 @@ SUBROUTINE dense_cmat_host_changed(self)
 CLASS(oft_native_dense_cmatrix), INTENT(inout) :: self !< Matrix object
 CALL oft_dev_host_changed(self%dev_M)
 END SUBROUTINE dense_cmat_host_changed
+!---------------------------------------------------------------------------------
+!> Remove the device copy, keeping current values on the host
+!!
+!! Needed before code that uses `M` directly deallocates it or points it at another array. For matrices that
+!! do not own `M`, use this in place of `delete`, which deallocates it.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_cmat_delete_device(self)
+CLASS(oft_native_dense_cmatrix), INTENT(inout) :: self !< Matrix object
+CALL oft_dev_to_host(self%dev_M)
+CALL oft_dev_delete(self%dev_M)
+END SUBROUTINE dense_cmat_delete_device
 !---------------------------------------------------------------------------------
 !> Delete matrix
 !---------------------------------------------------------------------------------

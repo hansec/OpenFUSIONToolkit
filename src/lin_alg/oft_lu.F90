@@ -37,10 +37,12 @@ USE, INTRINSIC :: iso_c_binding, ONLY: c_bool, c_int, c_int64_t, c_float, c_doub
   c_loc, c_associated
 USE oft_local
 USE oft_base
-USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_graph, OFT_ACCESS_READ, OFT_ACCESS_WRITE
+USE oft_device, ONLY: oft_dev_use
+USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_graph, OFT_ACCESS_READ, OFT_ACCESS_WRITE, OFT_ACCESS_READWRITE
 USE oft_solver_base, ONLY: oft_solver
 USE oft_native_la, ONLY: oft_native_matrix, oft_native_submatrix, native_matrix_cast, native_pattern_diag, &
-  native_pattern_ilu_sched
+  native_pattern_ilu_sched, oft_native_dense_matrix, oft_native_dense_cmatrix
+USE oft_gpu_lib, ONLY: gpu_chol_factor, gpu_chol_inverse, gpu_lu_factor, gpu_lu_solve, gpu_lib_error
 USE oft_native_kernels, ONLY: nk_ilu0_factor, nk_ilu0_solve, nk_ilu0_sched_values, &
   native_ilu_sched, native_ilu_sched_build, native_ilu_sched_free, native_ilu_sched_stats, &
   native_ilu_sched_active
@@ -77,7 +79,7 @@ IMPLICIT NONE
 #define DEF_LU_PACK "none"
 #endif
 PRIVATE
-PUBLIC lapack_matinv, lapack_cholesky
+PUBLIC lapack_matinv, lapack_cholesky, native_dense_cholesky_inv, native_dense_lu_solve
 !------------------------------------------------------------------------------
 !> Native ILU(0) preconditioner information object
 !!
@@ -4411,4 +4413,74 @@ IF(oft_env%pm)THEN
   WRITE(*,*)'  Time = ',elapsed_time
 END IF
 END SUBROUTINE lapack_cholesky_real4
+!---------------------------------------------------------------------------------
+!> Invert a symmetric positive-definite dense matrix in place
+!!
+!! Runs on the GPU if `mat%offload` is set and offload is enabled for matrices of this size (see
+!! @ref oft_device::oft_dev_use "oft_dev_use"), and leaves the inverse there. Otherwise uses
+!! @ref lapack_cholesky.
+!---------------------------------------------------------------------------------
+SUBROUTINE native_dense_cholesky_inv(mat,error)
+CLASS(oft_native_dense_matrix), INTENT(inout) :: mat !< Matrix, replaced by its full inverse (only the upper triangle is used)
+INTEGER(i4), INTENT(out) :: error !< Error flag
+REAL(r8) :: elapsed_time
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: vals
+TYPE(oft_timer) :: stimer
+DEBUG_STACK_PUSH
+IF(mat%nr/=mat%nc)CALL oft_abort('Matrix is not square','native_dense_cholesky_inv',__FILE__)
+IF(mat%offload.AND.(mat%nr>0).AND.oft_dev_use(mat%nr))THEN
+  IF(oft_env%pm)THEN
+    WRITE(*,*)'Inverting real matrix (GPU)'
+    CALL stimer%tick
+  END IF
+  CALL mat%borrow_device(vals,OFT_ACCESS_READWRITE)
+  CALL gpu_chol_factor(mat%nr,vals,error)
+  IF(error==0)CALL gpu_chol_inverse(mat%nr,vals,error)
+  CALL mat%release_device(vals,OFT_ACCESS_READWRITE)
+  IF(error/=0)CALL oft_warn('Cholesky inverse on GPU: '//TRIM(gpu_lib_error(error)))
+  IF(oft_env%pm)THEN
+    elapsed_time=stimer%tock()
+    WRITE(*,*)'  Time = ',elapsed_time
+  END IF
+ELSE
+  CALL mat%borrow_vals(vals,OFT_ACCESS_READWRITE)
+  CALL lapack_cholesky(mat%nr,vals,error)
+  CALL mat%release_vals(vals,OFT_ACCESS_READWRITE)
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE native_dense_cholesky_inv
+!---------------------------------------------------------------------------------
+!> Factor a complex dense matrix in place, and solve with the factors
+!!
+!! LU is also used for complex symmetric matrices, as it is faster than the symmetric factorization in
+!! threaded LAPACK libraries. Runs on the GPU under the same conditions as @ref native_dense_cholesky_inv.
+!---------------------------------------------------------------------------------
+SUBROUTINE native_dense_lu_solve(mat,nrhs,x,error)
+CLASS(oft_native_dense_cmatrix), INTENT(inout) :: mat !< Matrix, replaced by its LU factors (row exchanges are not returned)
+INTEGER(i4), INTENT(in) :: nrhs !< Number of right hand sides
+COMPLEX(c8), INTENT(inout) :: x(mat%nr,nrhs) !< Right hand sides, replaced by the solutions [mat%nr,nrhs]
+INTEGER(i4), INTENT(out) :: error !< Error flag
+INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: ipiv
+INTEGER(i8), ALLOCATABLE, DIMENSION(:) :: ipiv8
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: vals
+DEBUG_STACK_PUSH
+IF(mat%nr/=mat%nc)CALL oft_abort('Matrix is not square','native_dense_lu_solve',__FILE__)
+IF(mat%offload.AND.(mat%nr>0).AND.oft_dev_use(mat%nr))THEN
+  ALLOCATE(ipiv8(mat%nr))
+  CALL mat%borrow_device(vals,OFT_ACCESS_READWRITE)
+  CALL gpu_lu_factor(mat%nr,vals,ipiv8,error)
+  IF(error==0)CALL gpu_lu_solve(mat%nr,nrhs,vals,ipiv8,x,error)
+  CALL mat%release_device(vals,OFT_ACCESS_READWRITE)
+  IF(error/=0)CALL oft_warn('LU solve on GPU: '//TRIM(gpu_lib_error(error)))
+  DEALLOCATE(ipiv8)
+ELSE
+  ALLOCATE(ipiv(mat%nr))
+  CALL mat%borrow_vals(vals,OFT_ACCESS_READWRITE)
+  CALL zgetrf(mat%nr,mat%nr,vals,mat%nr,ipiv,error)
+  IF(error==0)CALL zgetrs('N',mat%nr,nrhs,vals,mat%nr,ipiv,x,mat%nr,error)
+  CALL mat%release_vals(vals,OFT_ACCESS_READWRITE)
+  DEALLOCATE(ipiv)
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE native_dense_lu_solve
 END MODULE oft_lu

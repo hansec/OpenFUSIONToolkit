@@ -156,6 +156,7 @@ USE oft_la_base
 USE oft_native_la
 USE oft_stitching, ONLY: oft_seam
 USE test_native_device_checks
+USE oft_lu, ONLY: native_dense_cholesky_inv
 USE test_native_device_kernels, ONLY: k_scale => k_scale_r, k_copy => k_copy_r
 #define VT REAL(r8)
 #define VCLS oft_vector
@@ -183,6 +184,7 @@ USE oft_la_base
 USE oft_native_la
 USE oft_stitching, ONLY: oft_seam
 USE test_native_device_checks
+USE oft_lu, ONLY: native_dense_lu_solve
 USE test_native_device_kernels, ONLY: k_scale => k_scale_c, k_copy => k_copy_c
 #define TEST_COMPLEX
 #define VT COMPLEX(c8)
@@ -215,9 +217,10 @@ USE test_native_device_checks
 USE test_native_device_kernels, ONLY: k_scale_r, k_copy_r, pattern_matches
 USE test_native_device_real, ONLY: put_r => put, compare_r => compare, test_vectors_r => test_vectors, &
   test_transfers_r => test_vector_transfers, test_matrices_r => test_matrices, &
-  test_dense_r => test_dense
+  test_dense_r => test_dense, test_dense_factor_r => test_dense_factor
 USE test_native_device_complex, ONLY: put_c => put, compare_c => compare, test_vectors_c => test_vectors, &
-  test_transfers_c => test_vector_transfers, test_matrices_c => test_matrices, test_dense_c => test_dense
+  test_transfers_c => test_vector_transfers, test_matrices_c => test_matrices, test_dense_c => test_dense, &
+  test_dense_factor_c => test_dense_factor
 IMPLICIT NONE
 INTEGER(i4) :: io_unit,ierr
 INTEGER(i4) :: test_id = 1
@@ -274,6 +277,8 @@ CLASS IS(oft_native_matrix)
     CALL test_dense_r
     CALL test_dense_c
     CALL test_mixed_dense
+    CALL test_dense_factor_r
+    CALL test_dense_factor_c
   CASE(4:7)
     CALL test_misuse(lop,test_id)
   END SELECT
