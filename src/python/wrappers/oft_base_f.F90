@@ -15,9 +15,10 @@
 !! @ingroup doxy_oft_python
 !---------------------------------------------------------------------------------
 MODULE oft_base_f
-USE iso_c_binding, ONLY: c_int, c_double, c_char, c_loc, c_null_char, c_ptr, &
+USE iso_c_binding, ONLY: c_int, c_int64_t, c_double, c_char, c_loc, c_null_char, c_ptr, &
     c_f_pointer, c_bool, c_null_ptr, c_funptr, c_associated, c_f_procpointer
 USE oft_base
+USE oft_device, ONLY: oft_dev_stats
 USE oft_mesh_type, ONLY: oft_bmesh, oft_mesh, bmesh_findcell, mesh_findcell
 USE oft_mesh_native, ONLY: r_mem, lc_mem, reg_mem
 USE multigrid, ONLY: multigrid_mesh
@@ -108,6 +109,13 @@ SUBROUTINE oftpy_set_debug(debug_level) BIND(C,NAME="oftpy_set_debug")
 INTEGER(c_int), VALUE, INTENT(in) :: debug_level !< New value for debug level (must be in range [0,3])
 oft_env%debug=debug_level
 END SUBROUTINE oftpy_set_debug
+!---------------------------------------------------------------------------------
+!> Get GPU memory in use for copies of OFT arrays, and amounts of data moved (all zero without offload)
+!---------------------------------------------------------------------------------
+SUBROUTINE oftpy_get_gpu_stats(stats) BIND(C,NAME="oftpy_get_gpu_stats")
+INTEGER(c_int64_t), INTENT(out) :: stats(3) !< Bytes currently allocated, moved to the GPU, and moved from the GPU [3]
+stats=[oft_dev_stats%bytes_alloc,oft_dev_stats%bytes_upload,oft_dev_stats%bytes_download]
+END SUBROUTINE oftpy_get_gpu_stats
 !---------------------------------------------------------------------------------
 !> Set the number of OpenMP threads to use
 !---------------------------------------------------------------------------------

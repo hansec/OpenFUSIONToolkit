@@ -14,7 +14,7 @@ from thincurr_testing import mp_run, mu0, test_dir, oft_testing
 from test_ThinCurr_junctions import ring, write_pair
 from OpenFUSIONToolkit.io import write_oft_xml
 from OpenFUSIONToolkit.ThinCurr.coils import ThinCurr_Vcoil, ThinCurr_XML
-from OpenFUSIONToolkit._interface import oftpy_dump_cov
+from OpenFUSIONToolkit._interface import oftpy_dump_cov, oftpy_get_gpu_stats
 
 FREQ = 5.E3
 NEIGS = 12
@@ -38,6 +38,13 @@ def run_steps(tw_model, voltages, timestep_cn, basepath):
     return np.array(currents)
 
 
+def gpu_stats():
+    '''GPU memory in use by OFT, and data moved to and from the GPU, in bytes'''
+    stats = np.zeros((3,), dtype=np.int64)
+    oftpy_get_gpu_stats(stats)
+    return stats
+
+
 def run_direct(mesh_file, xml_file, use_gpu, mp_q):
     '''Matrices of a model with its direct eigenmodes and frequency responses, and the inductance matrix reduced with
     HODLR compression, using one product for all vectors (reduced model) and one product for each vector. With an
@@ -48,7 +55,7 @@ def run_direct(mesh_file, xml_file, use_gpu, mp_q):
         from OpenFUSIONToolkit import OFT_env
         from OpenFUSIONToolkit.ThinCurr import ThinCurr
         myOFT = OFT_env(nthreads=-1, use_gpu=use_gpu)
-        result = {}
+        result = {'use_gpu': use_gpu}
         basepath = 'direct_td_{0}'.format('gpu' if use_gpu else 'cpu')
         for use_hodlr in (False, True):
             tw_model = ThinCurr(myOFT)
@@ -72,12 +79,18 @@ def run_direct(mesh_file, xml_file, use_gpu, mp_q):
                 result['L'] = np.array(tw_model.Lmat)
                 result['R'] = tw_model.Rmat.toarray()
                 result['eigs'] = tw_model.get_eigs(NEIGS, direct=True)
+                result['gpu_stats'] = [gpu_stats()]
                 result['driver'] = rng.standard_normal((2, tw_model.nelems))
-                result['fr'] = [tw_model.compute_freq_response(vdriver=result['driver'], freq=FREQ, fr_limit=fr_limit,
-                                                               direct=True) for fr_limit in range(3)]
+                result['fr'] = []
+                for fr_limit in range(3):
+                    result['fr'].append(tw_model.compute_freq_response(vdriver=result['driver'], freq=FREQ,
+                                                                       fr_limit=fr_limit, direct=True))
+                    result['gpu_stats'].append(gpu_stats())
                 result['voltages'] = rng.standard_normal((2, tw_model.nelems))
-                result['td'] = [run_steps(tw_model, result['voltages'], timestep_cn, basepath)
-                                for timestep_cn in (True, False, True)]
+                result['td'] = []
+                for timestep_cn in (True, False, True):
+                    result['td'].append(run_steps(tw_model, result['voltages'], timestep_cn, basepath))
+                    result['gpu_stats'].append(gpu_stats())
                 # The matrix is shared with Python, so it must still be there and unchanged
                 result['L_after'] = np.array(tw_model.Lmat)
     except BaseException as e:
@@ -161,6 +174,20 @@ def test_direct_td(direct_results, irun):
         rhs += step*DT*((1.0 - weight)*volts[0, :] + weight*volts[1, :])
         expected = np.linalg.solve(L + implicit*step*DT*R, rhs)
         assert np.linalg.norm(currents[i+1]-expected) < 1.E-10*np.linalg.norm(expected)
+
+
+@pytest.mark.coverage
+def test_direct_gpu_memory(direct_results):
+    '''Each frequency-response and time-dependent run uses the GPU only if offload is enabled, and leaves no memory
+    allocated there'''
+    stats, nbytes = np.array(direct_results['gpu_stats']), direct_results['L'].nbytes
+    assert np.all(stats[:, 0] == 0)
+    uploads = np.diff(stats[:, 1])
+    if direct_results['use_gpu']:
+        # At least one dense matrix for each frequency response (complex), and two for each time-dependent run
+        assert np.all(uploads >= 2*nbytes)
+    else:
+        assert np.all(stats == 0)
 
 
 @pytest.mark.coverage

@@ -117,6 +117,10 @@ oftpy_get_slens = ctypes_subroutine(oftpy_lib.oftpy_get_slens,
 oftpy_set_debug = ctypes_subroutine(oftpy_lib.oftpy_set_debug,
     [c_int])
 
+# oftpy_get_gpu_stats(stats)
+oftpy_get_gpu_stats = ctypes_subroutine(oftpy_lib.oftpy_get_gpu_stats,
+    [ctypes_numpy_array(numpy.int64,1)])
+
 # oftpy_set_nthreads(nthreads)
 oftpy_set_nthreads = ctypes_subroutine(oftpy_lib.oftpy_set_nthreads,
     [c_int])
