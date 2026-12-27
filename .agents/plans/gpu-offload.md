@@ -35,9 +35,10 @@ Statements marked *(estimate)* or *(inferred)* have not been measured.
    examples the linear solve takes 60-86% of a time step and the residual 14-36%. The whole
    inner GMRES with block-Jacobi can stay on the GPU between two transfers per outer iteration,
    but moving only the solver cannot make Spheromak_tilt 2x faster than the best CPU setup. So
-   WPs 4.1, 4.2 and 5.1 run beside Stage 3 instead of after it. ILU(0) needs a replacement,
-   and finding one starts early (WP 3.1). **Build Stages 4 and 5 on [PR 457][R11]**, which
-   already restructures the 3D residual and Jacobian into GPU-shaped kernels.
+   WPs 4.1, 4.2 and 5.1 run beside Stage 3 instead of after it. The GPU
+   preconditioner uses full LU in its blocks (D14); ILU stays on the CPU. **Build Stages 4 and 5
+   on [PR 457][R11]**, which already restructures the 3D residual and Jacobian into GPU-shaped
+   kernels.
 5. **Target NVIDIA first, on an A100, and AMD second.** NVIDIA has the only sparse LU found
    (cuDSS) with a documented fixed-pattern refactorization that needs no CPU-computed factors.
    AMD work aims at correct results on the available consumer APU; its speed there says little
@@ -316,7 +317,7 @@ WP 0.1 provides `none` and `shadow`. Limits of the module that later packages mu
 | Dense Cholesky, LU, inverse | Vendor LAPACK | Not worth writing |
 | Sparse LU, NVIDIA | cuDSS | Refactorization, FP32/FP64, real and complex |
 | Sparse LU, AMD | STRUMPACK or SuperLU_DIST GPU build | rocSOLVER refactorization needs factors computed elsewhere first |
-| ILU(0) | Do not port; replace (WP 3.1) | Sequential dependencies |
+| ILU(0) | Stays on the CPU; GPU blocks use full LU (D14) | Sequential dependencies |
 | HODLR matvec and preconditioner | OpenMP over packed blocks; MAGMA batched only if clearly faster | Avoids a new dependency |
 | ACA+ compression | Stay on CPU | Sequential pivoting per block |
 | ThinCurr pair integrals | OpenMP | Bespoke arithmetic, very parallel |
@@ -561,7 +562,7 @@ This is the "matvec and LU on the GPU, GMRES on the CPU" step.
 | 1.2 | Dense matvec, single and multi-RHS | `native_la.F90` dense types, bridge | H, then N/A | S | 1.1b |
 | 1.3 | Dense Cholesky, LU and inverse; use in ThinCurr direct time-dependent and frequency solvers | `oft_lu.F90`, `thin_wall_solvers.F90` | H, then N/A | M | 1.2 |
 | 1.4 | `oft_lusolver` package `cudss`: analysis once per pattern, refactorization on `refactor`, FP32 with refinement, multi-RHS | `oft_lu.F90`, `cudss_bridge.c`, `cmake/FindCUDSS.cmake` | N | M | 0.1 |
-| 1.5 | AMD sparse LU: allow GPU builds of STRUMPACK, compare with SuperLU_DIST | `FindOFT_STRUMPACK.cmake`, `build_libs.py`, bridges | A | M | 3.1; only if it picks LU |
+| 1.5 | AMD sparse LU: allow GPU builds of STRUMPACK, compare with SuperLU_DIST | `FindOFT_STRUMPACK.cmake`, `build_libs.py`, bridges | A | M | 1.4 |
 
 Why host vectors are acceptable here *(estimate)*: a product moves 16 bytes per row over the
 bus, while an FP64 CSR product with 4-byte columns reads about 12 bytes per nonzero from
@@ -619,20 +620,22 @@ but its full benefit needs the residual on the GPU as well (WP 5.1).
 
 | WP | Task | Files | HW | Size | Needs |
 |---|---|---|---|---|---|
-| 3.1 | Study: a replacement for ILU(0) in the MUG smoother. Convergence can be tested on the CPU now. | results file, then a PR | H, then N | M | 0.3 |
+| 3.1 | **Deferred (D14).** Study: smoothers other than LU to replace ILU(0) in MUG | results file, then a PR | H, then N | M | 0.3 |
 | 3.2 | Vector operations on the device, including `mdot` and `maxpy` on contiguous blocks | `native_la.F90`, `native_kernels*` | H, then N/A | M | 1.1b |
-| 3.3 | Resident preconditioner: inner GMRES and block-Jacobi with device gather/scatter and the smoother from 3.1 | `native_solvers.F90`, `oft_lu.F90` | N, A | L | 3.1, 3.2 |
+| 3.3 | Resident preconditioner: inner GMRES and block-Jacobi with device gather/scatter and LU in each block | `native_solvers.F90`, `oft_lu.F90` | N, A | L | 1.4, 3.2 |
 | 3.4 | Device pack/unpack in stitching; optional GPU-aware MPI | `oft_scatter.F90`, `oft_stitching.F90` | N, 2+ GPUs (cluster) | L | 3.2 |
 | 3.5 | Multigrid transfer operators | `native_solvers.F90`, `fem/` | N, A | M | 3.2 |
 
 With 3.3, an outer iteration moves one vector to the GPU and one back, however many inner
 iterations it does. The residual can stay on the CPU while 3.3 is developed.
 
-WP 3.1 compares polynomial or Jacobi smoothing, sparse LU per field in FP64 and FP32, smaller
-overlapping blocks, and vendor ILU triangular solves, on Spheromak_tilt and slab_recon. Judge
-by estimated GPU solve time, not iteration count. LU may not be viable at p = 3: the PR 457
-report needed more than 8 GB and 10 minutes to factor one 86,000-row coupled block with SuperLU.
-Per-field blocks are smaller, but check memory first.
+**LU instead of ILU.** The 3D examples use ILU(0) in their blocks today, so WP 3.3 changes the
+preconditioner as well as where it runs. Before starting 3.3, measure with `cudss` on the blocks of
+Spheromak_tilt and slab_recon: factor size, factor and solve time, and outer iterations. Memory is the
+main risk at p = 3: the PR 457 report needed more than 8 GB and 10 minutes to factor one 86,000-row
+coupled block with SuperLU. Per-field blocks are smaller. If they still do not fit, try FP32 factors and
+smaller blocks before returning to WP 3.1, which would compare polynomial or Jacobi smoothing and
+vendor ILU solves.
 
 3.4 must keep the sorted summation order used where three or more ranks share an entry, so
 results stay reproducible.
@@ -701,12 +704,11 @@ multi-GPU ThinCurr.
                       \---> C3       ThinCurr Q4
 0.5 (558)                           before any GPU test of OFT with NVHPC
 0.1 -> 1.1a -> 1.1b -> 1.2 -> 1.3   ThinCurr direct (after C1)
-  |     \---> 3.2 -> 3.3            MUG solver (3.3 also needs 3.1)
+  |     \---> 3.2 -> 3.3            MUG solver (3.3 also needs 1.4)
   |            \---> 3.4, 3.5
-  |--> 1.4 (NVIDIA)                 sparse LU; used by 3.3 if 3.1 picks LU
-  |    1.5 (AMD)                    only if 3.1 picks LU
+  |--> 1.4 (NVIDIA)                 sparse LU; used by 3.3
+  |     \---> 1.5 (AMD)            sparse LU
   \--> 2.3 -> 2.4                   ThinCurr HODLR
-0.3 -> 3.1                          smoother study, CPU only at first
 2.1 -> 2.2, 2.6                     (2.5 needs 2.2 and 2.3)
 PR 457 -> 4.1 -> 4.2 -> 4.3 -> 4.4  start beside Stage 3 (4.2 also needs 0.1)
                   \---> 5.1 -> 5.3 -> 5.4
@@ -715,8 +717,7 @@ PR 457 -> 4.1 -> 4.2 -> 4.3 -> 4.4  start beside Stage 3 (4.2 also needs 0.1)
 ```
 
 After 0.1, up to four agents can work without touching the same files: 1.1a (`native_la`), 1.4
-(`oft_lu`), 2.1 (`thin_wall`) and 4.1 (`xmhd`, FE layer, once PR 457 is merged). 3.1 needs no
-source changes at first and can start after 0.3. 1.1a also converts lines in
+(`oft_lu`), 2.1 (`thin_wall`) and 4.1 (`xmhd`, FE layer, once PR 457 is merged). 1.1a also converts lines in
 `oft_lu.F90`, `mugtok_td.F90` and the ThinCurr files (3.6); do `oft_lu.F90` before 1.4 starts or after it
 merges, and the ThinCurr files before 2.1 and 2.3 start. 1.3 follows 1.4 because both edit that file;
 2.3 can run beside 2.1.
@@ -826,7 +827,7 @@ Problems found on `main` along the way, not fixed yet:
 | Offload fails from `liboftpy` | Works with NVHPC and amdflang in a small test library; recheck with OFT |
 | A compiler gives wrong GPU results without an error | Happened with amdflang array reductions. Compare every new kernel with the CPU at realistic sizes, not only at test-mesh sizes |
 | Stale data bugs | `shadow` backend, mixed-access tests, opt-in per object, and the compiler check for direct uses (3.6) |
-| No good GPU replacement for ILU in MUG | Study early and on the CPU (3.1); if none works, reconsider Stage 3 before building it |
+| Full LU of MUG blocks is too large or too slow at p = 3 | Measure block factors with `cudss` before starting 3.3; then try FP32, smaller blocks, or WP 3.1 |
 | PR 457 changes in review or lands late | Stages 0-3 do not depend on it, but the 2x whole-step gate on Spheromak_tilt does |
 | PR 549 is delayed or changes | C1 and C2 do not depend on it. The 2D baselines, C3 and WP 4.2 do; ask whether to wait or build on its branch (2.5) |
 | PRs 457 and 549 conflict in `xmhd.F90` | Settle their merge order before WP 4.1 |
@@ -850,13 +851,14 @@ Settled by the maintainer:
 | D11 | CPU changes are tested on the Linux baseline host, macOS and the AMD host (6.1). |
 | D12 | The ThinCurr direct frequency solver uses LU, not the complex symmetric factorization (Q3). |
 | D13 | PR 558 merges before PR 549, which is then updated for both `main` and 558. 549 replaces the empty `ordered` region that 558 adds. |
+| D14 | Full LU matters more than ILU. GPU work starts with LU solves (`cudss`) and general dense and sparse linear algebra. ILU on the GPU, and the study of smoothers to replace it (WP 3.1), are deferred. |
 
 Still open; the recommendation applies unless changed:
 
 | # | Question | Recommendation |
 |---|---|---|
 | D3 | Does ThinCurr or MUG lead? | ThinCurr direct (1.1-1.3) and `cudss` (1.4) in parallel |
-| D4 | May the MUG examples change smoother if WP 3.1 finds a better one? | Yes, as an option; keep ILU as the default |
+| D4 | May the MUG examples use LU blocks if WP 3.3 shows they are better? | Yes, as an option; keep ILU as the default on the CPU |
 | D6 | Are the revised gate values acceptable? | Use as written (Stages 1, 2, 3 and 5 changed after the baselines), and update the CPU numbers after C1, C2 and PR 549 |
 | D8 | May WPs 4.1, 4.2 and 5.1 start beside Stage 3? | Yes, once PR 457 is merged |
 
