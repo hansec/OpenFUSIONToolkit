@@ -672,16 +672,22 @@ were combined. NVHPC 26.9, GCC 13.3, OpenBLAS 0.3.33, cuDSS 1.0.0. Another user'
 - The NVHPC runtime keeps freed GPU memory for its own use, so a cuDSS factorization that needs 13 GB failed after OFT
   had freed 31 GB. OFT now returns arrays of 64 MiB or more to the GPU when they are freed (about 20 ms each).
 
-*ThinCurr direct solvers.* The gate is met. Ports example (21,971 unknowns), one A100, combined code:
+*ThinCurr direct solvers.* The gate is met. Ports example (21,971 unknowns), one A100, branch `claude/gpu-stage1`:
 
-| Run | CPU, 32 threads (Stage 0) | CPU, 4 threads | GPU, 4 CPU threads |
+| Run | CPU, 32 threads | GPU, 4 CPU threads | GPU, 32 CPU threads |
 |---|---|---|---|
-| 200 time steps | 38.7 s | 118.6 s | 6.1 s |
-| One direct frequency solve | 109.5 s, with the inverse used before C1 | 165.9 s | 6.4 s |
+| 200 time steps, matrix filled on one thread | 39.7 s | 6.0 s | 6.1 s |
+| 200 time steps, matrix filled with threads | 38.6 s | 3.8 s | **3.3 s** (11.6x) |
+| One direct frequency solve | 33.2 s | 6.4 s | 6.7 s (5x) |
 
-- Runs on this branch with 32 threads, CPU and GPU, are queued.
-- Of the 6.0 s in a build with timers, filling the matrix on one CPU thread takes 2.85 s, factor plus inverse 1.2 s, the
-  products with vector transfers 1.15 s, uploads 0.55 s, and the rest 0.3 s. Threading the fill is the next step.
+- Time steps are medians of 3 runs on the GPU and 2 on the CPU. Most frequency solves were timed once. Another user's
+  30-core job ran on the other cores.
+- Filling the matrix `L + dt*R` with threads takes 0.15 s instead of 2.8 s with NVHPC and 32 threads. The old array
+  assignment made nvfortran copy L through a temporary of the same size, and one thread touched every new page.
+  GCC makes no such copy, and gains 9x.
+- Of the 3.4 s in a build with timers, factor plus inverse takes about 1.2 s, the products with vector transfers 1.15 s,
+  uploads 0.67 s, cleanup 0.20 s and the fill 0.15 s.
+- The frequency solver still fills its matrix on one thread.
 - GPU memory: at most 7.8 GB. If the matrices do not fit, the run stops; it does not continue on the CPU.
 - Results differ from the CPU by 8e-13 (currents), 1e-12 (sensors) and 2e-15 (frequency response).
 - Not tested: factorizations and products above 46,340 rows, where only the allocation was checked. The Cholesky
