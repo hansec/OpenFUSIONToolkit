@@ -747,7 +747,8 @@ which is not OFT code.
 ### Stage 3: MUG linear solver on the GPU
 
 This stage addresses the largest part of MUG's run time. It can be built without Stages 4 and 5,
-but its full benefit needs the residual on the GPU as well (WP 5.1).
+but its full benefit needs the residual on the GPU as well (WP 5.1). It comes before Stage 2 (D3).
+WP 3.2 and the measurements and design for 3.3 started on 27 December 2026.
 
 | WP | Task | Files | HW | Size | Needs |
 |---|---|---|---|---|---|
@@ -985,12 +986,12 @@ Settled by the maintainer:
 | D14 | Full LU matters more than ILU. GPU work starts with LU solves (`cudss`) and general dense and sparse linear algebra. ILU on the GPU, and the study of smoothers to replace it (WP 3.1), are deferred. |
 | D15 | Use vendor libraries for sparse and dense products. For sparse products, time them against an OpenMP kernel on OFT's matrices before fixing the default. |
 | D16 | After cuDSS, add GPU builds of STRUMPACK for all vendors, on one GPU and without SLATE. Compare with SuperLU_DIST 9.4.0 first, with MAGMA allowed in that comparison only. No other library is added to the build without the maintainer's permission. |
+| D3 | After Stage 1, the MUG linear solver (3.2, then 3.3) comes before Stage 2, to stay within the linear algebra. Integration and assembly, including ThinCurr's L, come later. |
 
 Still open; the recommendation applies unless changed:
 
 | # | Question | Recommendation |
 |---|---|---|
-| D3 | Does ThinCurr or MUG lead? | ThinCurr direct (1.1-1.3) and `cudss` (1.4) in parallel |
 | D4 | May the MUG examples use LU blocks if WP 3.3 shows they are better? | Yes, as an option; keep ILU as the default on the CPU |
 | D6 | Are the revised gate values acceptable? | Use as written (Stages 1, 2, 3 and 5 changed after the baselines), and update the CPU numbers after C1, C2 and PR 549 |
 | D17 | Which sparse LU packages get GPU builds, after the comparison in 1.5? | `cudss` only on NVIDIA. Decide on STRUMPACK's GPU build for AMD after timing it there next to SuperLU_DIST and the rocSOLVER route |
