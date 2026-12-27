@@ -13,10 +13,12 @@
 !! place. Backends without OpenMP offload (`shadow`) run the same loops on the host.
 !!
 !! Real, complex and mixed real/complex versions are generated from
-!! `native_kernels_dev.inc`, as described in `native_kernels.F90`. The module to use is
-!! @ref oft_native_kernels_dev.
+!! `native_kernels_dev.inc` (products), `native_kernels_dev_vec.inc` and
+!! `native_kernels_dev_upd.inc` (vectors), as described in `native_kernels.F90`. The module to
+!! use is @ref oft_native_kernels_dev.
 !!
-!! @warning These modules must only use @ref oft_local, see @ref oft_device_kernels
+!! @warning These modules must only use @ref oft_local, see @ref oft_device_kernels. Procedures
+!! without a target region may use others.
 !!
 !! @authors Chris Hansen
 !! @date December 2026
@@ -28,11 +30,15 @@ MODULE oft_native_kernels_dev_rr
 #define KB REAL(r8)
 #define KR REAL(r8)
 #define KRZERO 0.d0
+#define KBPTR native_rvals_ptr
+#define KCONJ(a) a
 #include "native_kernels_dev.inc"
 #undef KA
 #undef KB
 #undef KR
 #undef KRZERO
+#undef KBPTR
+#undef KCONJ
 END MODULE oft_native_kernels_dev_rr
 !> Device products with real matrix and complex vectors
 MODULE oft_native_kernels_dev_rc
@@ -40,11 +46,15 @@ MODULE oft_native_kernels_dev_rc
 #define KB COMPLEX(c8)
 #define KR COMPLEX(c8)
 #define KRZERO (0.d0,0.d0)
+#define KBPTR native_cvals_ptr
+#define KCONJ(a) a
 #include "native_kernels_dev.inc"
 #undef KA
 #undef KB
 #undef KR
 #undef KRZERO
+#undef KBPTR
+#undef KCONJ
 END MODULE oft_native_kernels_dev_rc
 !> Device products with complex matrix and real source vector
 MODULE oft_native_kernels_dev_cr
@@ -52,11 +62,15 @@ MODULE oft_native_kernels_dev_cr
 #define KB REAL(r8)
 #define KR COMPLEX(c8)
 #define KRZERO (0.d0,0.d0)
+#define KBPTR native_rvals_ptr
+#define KCONJ(a) CONJG(a)
 #include "native_kernels_dev.inc"
 #undef KA
 #undef KB
 #undef KR
 #undef KRZERO
+#undef KBPTR
+#undef KCONJ
 END MODULE oft_native_kernels_dev_cr
 !> Device products with complex matrix and complex vectors
 MODULE oft_native_kernels_dev_cc
@@ -64,12 +78,86 @@ MODULE oft_native_kernels_dev_cc
 #define KB COMPLEX(c8)
 #define KR COMPLEX(c8)
 #define KRZERO (0.d0,0.d0)
+#define KBPTR native_cvals_ptr
+#define KCONJ(a) CONJG(a)
 #include "native_kernels_dev.inc"
 #undef KA
 #undef KB
 #undef KR
 #undef KRZERO
+#undef KBPTR
+#undef KCONJ
 END MODULE oft_native_kernels_dev_cc
+!> Device kernels for real vectors
+MODULE oft_native_kernels_dev_vec_r8
+#define KT REAL(r8)
+#define KZERO 0.d0
+#define KPTR native_rvals_ptr
+#define KIM(a) 0.d0
+#define KMAKE(ar,ai) (ar)
+#include "native_kernels_dev_vec.inc"
+#undef KT
+#undef KZERO
+#undef KPTR
+#undef KIM
+#undef KMAKE
+END MODULE oft_native_kernels_dev_vec_r8
+!> Device kernels for complex vectors
+MODULE oft_native_kernels_dev_vec_c8
+#define KT COMPLEX(c8)
+#define KZERO (0.d0,0.d0)
+#define KPTR native_cvals_ptr
+#define KIM(a) AIMAG(a)
+#define KMAKE(ar,ai) CMPLX(ar,ai,c8)
+#include "native_kernels_dev_vec.inc"
+#undef KT
+#undef KZERO
+#undef KPTR
+#undef KIM
+#undef KMAKE
+END MODULE oft_native_kernels_dev_vec_c8
+!> Device updates of real vectors
+MODULE oft_native_kernels_dev_upd_rr
+#define KY REAL(r8)
+#define KX REAL(r8)
+#define KTOY(a) a
+#define KIM(a) 0.d0
+#define KMAKE(ar,ai) (ar)
+#include "native_kernels_dev_upd.inc"
+#undef KY
+#undef KX
+#undef KTOY
+#undef KIM
+#undef KMAKE
+END MODULE oft_native_kernels_dev_upd_rr
+!> Device updates of complex vectors with real vectors
+MODULE oft_native_kernels_dev_upd_cr
+#define KY COMPLEX(c8)
+#define KX REAL(r8)
+#define KTOY(a) CMPLX(a,0.d0,c8)
+#define KIM(a) AIMAG(a)
+#define KMAKE(ar,ai) CMPLX(ar,ai,c8)
+#include "native_kernels_dev_upd.inc"
+#undef KY
+#undef KX
+#undef KTOY
+#undef KIM
+#undef KMAKE
+END MODULE oft_native_kernels_dev_upd_cr
+!> Device updates of complex vectors
+MODULE oft_native_kernels_dev_upd_cc
+#define KY COMPLEX(c8)
+#define KX COMPLEX(c8)
+#define KTOY(a) a
+#define KIM(a) AIMAG(a)
+#define KMAKE(ar,ai) CMPLX(ar,ai,c8)
+#include "native_kernels_dev_upd.inc"
+#undef KY
+#undef KX
+#undef KTOY
+#undef KIM
+#undef KMAKE
+END MODULE oft_native_kernels_dev_upd_cc
 !---------------------------------------------------------------------------------
 !> Device kernels for real dense matrices
 !---------------------------------------------------------------------------------
@@ -184,6 +272,11 @@ USE oft_native_kernels_dev_rr
 USE oft_native_kernels_dev_rc
 USE oft_native_kernels_dev_cr
 USE oft_native_kernels_dev_cc
+USE oft_native_kernels_dev_vec_r8
+USE oft_native_kernels_dev_vec_c8
+USE oft_native_kernels_dev_upd_rr
+USE oft_native_kernels_dev_upd_cr
+USE oft_native_kernels_dev_upd_cc
 USE oft_native_kernels_dev_dense_r8
 USE oft_native_kernels_dev_dense_c8
 IMPLICIT NONE
