@@ -23,8 +23,16 @@
 !! Vectors, matrices and patterns hold the device copies of their arrays and record which copy
 !! is current (see @ref oft_device). Every procedure in this module keeps that record up to
 !! date, so code that uses vectors and matrices only through their methods does not have to know
-!! where the values are. Device copies are created by the first `borrow_device`, so nothing
-!! changes for objects that are never used on the device.
+!! where the values are. Device copies are created by the first `borrow_device`, or the first
+!! product with a matrix that uses the GPU (`offload`), so nothing changes for objects that are
+!! never used on the device.
+!!
+!! Vector operations (`add`, `mult`, `scale`, `copy`, `maxpy`, `dot`, `mdot`, `norm`, `sum`) run on
+!! the side where fewer of the vectors they read have to be moved to, and on the device if both
+!! are equal. They are never moved to the device if all values are only on the host. Vectors
+!! with less than `oft_env%gpu_min_size` entries stay on the host. `set` changes every copy that
+!! is current. Random values, single blocks and values shared between processes (`stitch`) are
+!! processed on the host. See @ref native_dev_choice.
 !!
 !! Other code gets values with
 !! - `borrow_local`/`release_local` (vectors) and `borrow_vals`/`release_vals` (matrices) on the host,
@@ -45,9 +53,9 @@ USE, INTRINSIC :: iso_c_binding, ONLY: c_int, c_int8_t
 USE oft_local
 USE oft_base
 USE oft_device, ONLY: oft_dev_array, oft_dev_create, oft_dev_delete, oft_dev_get, oft_dev_to_device, &
-  oft_dev_to_host, oft_dev_device_changed, oft_dev_host_changed, oft_dev_use
+  oft_dev_to_host, oft_dev_device_changed, oft_dev_host_changed, oft_dev_use, oft_dev_current
 USE oft_sort, ONLY: search_array, sort_array
-USE oft_stitching, ONLY: oft_seam, oft_global_stitch, oft_stitch_check, seam_free_plan, &
+USE oft_stitching, ONLY: oft_seam, oft_global_stitch, oft_stitch_active, oft_stitch_check, seam_free_plan, &
   seam_build_own
 USE oft_io
 USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, oft_cvector, oft_cvector_ptr, &
@@ -524,6 +532,25 @@ INTERFACE native_put_vals
   MODULE PROCEDURE native_put_cvals
 END INTERFACE native_put_vals
 !---------------------------------------------------------------------------------
+!> Transfers needed to run a vector operation on the device or on the host
+!!
+!! Every vector that is read by the operation is added with @ref native_dev_reads, then
+!! @ref native_dev_choice selects the side where fewer vectors have to be moved. Vectors that are only
+!! written do not matter, as their values are not needed.
+!---------------------------------------------------------------------------------
+TYPE :: native_dev_votes
+  LOGICAL :: native = .TRUE. !< All vectors are native vectors?
+  INTEGER(i4) :: nup = 0 !< Number of vectors that are not current on the device
+  INTEGER(i4) :: ndown = 0 !< Number of vectors that are not current on the host
+END TYPE native_dev_votes
+!---------------------------------------------------------------------------------
+!> Add a vector that is read by an operation to the choice between host and device
+!---------------------------------------------------------------------------------
+INTERFACE native_dev_reads
+  MODULE PROCEDURE native_dev_reads_rvec
+  MODULE PROCEDURE native_dev_reads_cvec
+END INTERFACE native_dev_reads
+!---------------------------------------------------------------------------------
 !> Compute product of a CSR matrix with a vector on the device
 !---------------------------------------------------------------------------------
 INTERFACE mat_apply_dev
@@ -596,13 +623,15 @@ end FUNCTION native_vector_cast
 !! seam has shared entries, `w` holds the 0/1 ownership weight of each of the `nw=n`
 !! local entries (built on first use with `seam_build_own`, which must happen outside
 !! of OpenMP parallel regions); otherwise `nw=0` and every entry is owned. The result
-!! can always be passed to the `nk_owned_*` kernels.
+!! can always be passed to the `nk_owned_*` kernels, or `nkd_owned_*` with `device=.TRUE.`. The
+!! weights stay on the device after their first use there.
 !---------------------------------------------------------------------------------
-FUNCTION native_seam_owned(seam,n,nw,w) RESULT(active)
-TYPE(oft_seam), INTENT(inout) :: seam !< Seam structure
+FUNCTION native_seam_owned(seam,n,nw,w,device) RESULT(active)
+TYPE(oft_seam), TARGET, INTENT(inout) :: seam !< Seam structure
 INTEGER(i4), INTENT(in) :: n !< Number of local entries
 INTEGER(i4), INTENT(out) :: nw !< Number of weights (`n` or 0)
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, INTENT(out) :: w(:) !< Ownership weight of each entry [nw]
+LOGICAL, INTENT(in) :: device !< Get weights for device kernels?
 LOGICAL :: active !< Perform reduction?
 active=(.NOT.seam%skip)
 nw=0
@@ -610,19 +639,29 @@ w=>native_no_own
 IF(active.AND.(seam%nbe>0))THEN
   IF(seam%nown/=n)CALL seam_build_own(seam,n)
   nw=n
-  w=>seam%own
+  IF(device)THEN
+    !$omp critical (native_dev_create)
+    IF(.NOT.seam%dev_own%enabled)CALL oft_dev_create(seam%dev_own,seam%own)
+    !$omp end critical (native_dev_create)
+    CALL oft_dev_to_device(seam%dev_own)
+    CALL oft_dev_get(seam%dev_own,w)
+  ELSE
+    w=>seam%own
+  END IF
 END IF
 END FUNCTION native_seam_owned
 !---------------------------------------------------------------------------------
 !> Get a contiguous pointer to the local values of a real vector
 !!
-!! Native vectors are accessed in place, other vectors are copied with `get_local`.
+!! Native vectors are accessed in place, other vectors are copied with `get_local`. With
+!! `device=.TRUE.` native vectors get a device copy if they have none, which they keep. Copied
+!! values are not on the device, so kernels have to map them.
 !---------------------------------------------------------------------------------
 FUNCTION native_get_rvals(a,vals,overwrite,device) RESULT(copied)
 CLASS(oft_vector), TARGET, INTENT(inout) :: a !< Vector
 REAL(r8), POINTER, CONTIGUOUS, INTENT(out) :: vals(:) !< Local values
 LOGICAL, OPTIONAL, INTENT(in) :: overwrite !< All values will be set, so current values are not needed (optional)
-LOGICAL, OPTIONAL, INTENT(in) :: device !< Get values for device kernels? Arrays without a device copy have to be mapped (optional)
+LOGICAL, OPTIONAL, INTENT(in) :: device !< Get values for device kernels? (optional)
 LOGICAL :: copied !< Values were copied (deallocate when done)?
 LOGICAL :: sync,use_dev
 SELECT TYPE(a)
@@ -630,8 +669,11 @@ CLASS IS(oft_native_vector)
   sync=.TRUE.
   IF(PRESENT(overwrite))sync=(.NOT.overwrite)
   use_dev=.FALSE.
-  IF(PRESENT(device))use_dev=device.AND.a%dev_v%enabled
+  IF(PRESENT(device))use_dev=device
   IF(use_dev)THEN
+    !$omp critical (native_dev_create)
+    IF(.NOT.a%dev_v%enabled)CALL oft_dev_create(a%dev_v,a%v)
+    !$omp end critical (native_dev_create)
     IF(sync)CALL oft_dev_to_device(a%dev_v)
     CALL oft_dev_get(a%dev_v,vals)
   ELSE
@@ -648,13 +690,15 @@ END FUNCTION native_get_rvals
 !---------------------------------------------------------------------------------
 !> Get a contiguous pointer to the local values of a complex vector
 !!
-!! Native vectors are accessed in place, other vectors are copied with `get_local`.
+!! Native vectors are accessed in place, other vectors are copied with `get_local`. With
+!! `device=.TRUE.` native vectors get a device copy if they have none, which they keep. Copied
+!! values are not on the device, so kernels have to map them.
 !---------------------------------------------------------------------------------
 FUNCTION native_get_cvals(a,vals,overwrite,device) RESULT(copied)
 CLASS(oft_cvector), TARGET, INTENT(inout) :: a !< Vector
 COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(out) :: vals(:) !< Local values
 LOGICAL, OPTIONAL, INTENT(in) :: overwrite !< All values will be set, so current values are not needed (optional)
-LOGICAL, OPTIONAL, INTENT(in) :: device !< Get values for device kernels? Arrays without a device copy have to be mapped (optional)
+LOGICAL, OPTIONAL, INTENT(in) :: device !< Get values for device kernels? (optional)
 LOGICAL :: copied !< Values were copied (deallocate when done)?
 LOGICAL :: sync,use_dev
 SELECT TYPE(a)
@@ -662,8 +706,11 @@ CLASS IS(oft_native_cvector)
   sync=.TRUE.
   IF(PRESENT(overwrite))sync=(.NOT.overwrite)
   use_dev=.FALSE.
-  IF(PRESENT(device))use_dev=device.AND.a%dev_v%enabled
+  IF(PRESENT(device))use_dev=device
   IF(use_dev)THEN
+    !$omp critical (native_dev_create)
+    IF(.NOT.a%dev_v%enabled)CALL oft_dev_create(a%dev_v,a%v)
+    !$omp end critical (native_dev_create)
     IF(sync)CALL oft_dev_to_device(a%dev_v)
     CALL oft_dev_get(a%dev_v,vals)
   ELSE
@@ -677,6 +724,62 @@ CLASS DEFAULT
   copied=.TRUE.
 END SELECT
 END FUNCTION native_get_cvals
+!---------------------------------------------------------------------------------
+!> Add a real vector that is read by an operation to the choice between host and device
+!---------------------------------------------------------------------------------
+SUBROUTINE native_dev_reads_rvec(votes,a)
+TYPE(native_dev_votes), INTENT(inout) :: votes !< Transfers needed by operation
+CLASS(oft_vector), INTENT(in) :: a !< Vector that is read
+LOGICAL :: on_host,on_device
+IF(.NOT.oft_env%use_gpu)RETURN
+SELECT TYPE(a)
+CLASS IS(oft_native_vector)
+  CALL oft_dev_current(a%dev_v,on_host,on_device)
+  IF(.NOT.on_device)votes%nup=votes%nup+1
+  IF(.NOT.on_host)votes%ndown=votes%ndown+1
+CLASS DEFAULT
+  votes%native=.FALSE.
+END SELECT
+END SUBROUTINE native_dev_reads_rvec
+!---------------------------------------------------------------------------------
+!> Add a complex vector that is read by an operation to the choice between host and device
+!---------------------------------------------------------------------------------
+SUBROUTINE native_dev_reads_cvec(votes,a)
+TYPE(native_dev_votes), INTENT(inout) :: votes !< Transfers needed by operation
+CLASS(oft_cvector), INTENT(in) :: a !< Vector that is read
+LOGICAL :: on_host,on_device
+IF(.NOT.oft_env%use_gpu)RETURN
+SELECT TYPE(a)
+CLASS IS(oft_native_cvector)
+  CALL oft_dev_current(a%dev_v,on_host,on_device)
+  IF(.NOT.on_device)votes%nup=votes%nup+1
+  IF(.NOT.on_host)votes%ndown=votes%ndown+1
+CLASS DEFAULT
+  votes%native=.FALSE.
+END SELECT
+END SUBROUTINE native_dev_reads_cvec
+!---------------------------------------------------------------------------------
+!> Should a vector operation run on the device?
+!!
+!! The side where fewer of the vectors to read have to be moved is used, and the device if both
+!! need the same number, as the vectors are current on both sides afterwards. Values that are only
+!! on the host are thus not moved to the device for an operation unless it also reads a vector that
+!! is only on the device. This way
+!! - nothing changes for vectors that are not used with device kernels, as long as no matrix or
+!!   caller puts vectors on the device,
+!! - iterations of a solver whose matrix and preconditioner use the device stay there,
+!! - a single vector that is changed on the host in every iteration is moved once per iteration,
+!!   and does not pull the others back.
+!!
+!! Always `.FALSE.` without GPU offload, below `oft_env%gpu_min_size` entries, or if a vector is
+!! not a native vector.
+!---------------------------------------------------------------------------------
+FUNCTION native_dev_choice(votes,n) RESULT(use_dev)
+TYPE(native_dev_votes), INTENT(in) :: votes !< Transfers needed by operation
+INTEGER(i4), INTENT(in) :: n !< Number of local entries
+LOGICAL :: use_dev !< Run on the device?
+use_dev=votes%native.AND.(n>0).AND.(votes%nup<=votes%ndown).AND.oft_dev_use(n)
+END FUNCTION native_dev_choice
 !---------------------------------------------------------------------------------
 !> Finish writing values obtained with @ref native_get_rvals
 !!
@@ -900,7 +1003,8 @@ class(oft_native_vector), intent(inout) :: self !< Vector object
 real(r8), intent(in) :: alpha !< Updated vector value
 integer(i4), optional, intent(in) :: iblock !< Vector sub-block to act on
 logical, optional, intent(in) :: random !< Set to random number, if true alpha is ignored (optional)
-logical :: random_flag
+logical :: random_flag,on_host,on_device
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
 INTEGER(i4) :: i1,i2
 DEBUG_STACK_PUSH
 random_flag=.FALSE.
@@ -923,8 +1027,17 @@ ELSE
     CALL oft_dev_host_changed(self%dev_v)
     CALL self%stitch(0)
   ELSE
-    CALL nk_set(self%n,alpha,self%v)
-    CALL oft_dev_host_changed(self%dev_v)
+    !---Set all copies that are current, so the next use needs no transfer on either side
+    CALL oft_dev_current(self%dev_v,on_host,on_device)
+    on_device=on_device.AND.(self%n>0).AND.oft_dev_use(self%n)
+    IF(on_device)THEN
+      CALL oft_dev_get(self%dev_v,vals)
+      CALL nkd_set(self%n,alpha,vals)
+    END IF
+    IF(on_host.OR.(.NOT.on_device))THEN
+      CALL nk_set(self%n,alpha,self%v)
+      IF(.NOT.on_device)CALL oft_dev_host_changed(self%dev_v)
+    END IF
   END IF
 END IF
 DEBUG_STACK_POP
@@ -1106,22 +1219,40 @@ real(r8), intent(in) :: alpha !< Scale of first vector
 class(oft_vector), target, intent(inout) :: a !< First vector to add
 real(r8), optional, intent(in) :: beta !< Scale of second vector (optional)
 class(oft_vector), target, optional, intent(inout) :: b !< Second vector to add (optional)
-LOGICAL :: copied(2)
+LOGICAL :: copied(3),use_dev,two
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp,btmp
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
 IF(self%n/=a%n)CALL oft_abort('First source does not match destination size.','vec_add_vec',__FILE__)
-copied(1)=native_get_vals(a,atmp)
-if(present(beta).AND.present(b))then ! Add two vectors to the source
+two=PRESENT(beta).AND.PRESENT(b)
+IF(two)THEN
   IF(self%n/=b%n)CALL oft_abort('Second source does not match destination size.','vec_add_vec',__FILE__)
-  copied(2)=native_get_vals(b,btmp)
-  CALL nk_axpbypcz(self%n,gamma,alpha,atmp,beta,btmp,self%v)
+END IF
+!---Current values are not needed if they are replaced
+IF(gamma/=0.d0)CALL native_dev_reads(votes,self)
+CALL native_dev_reads(votes,a)
+IF(two)CALL native_dev_reads(votes,b)
+use_dev=native_dev_choice(votes,self%n)
+copied(1)=native_get_vals(a,atmp,device=use_dev)
+IF(two)copied(2)=native_get_vals(b,btmp,device=use_dev)
+copied(3)=native_get_vals(self,vals,overwrite=(gamma==0.d0),device=use_dev)
+IF(two)THEN ! Add two vectors to the source
+  IF(use_dev)THEN
+    CALL nkd_axpbypcz(self%n,gamma,alpha,atmp,beta,btmp,vals)
+  ELSE
+    CALL nk_axpbypcz(self%n,gamma,alpha,atmp,beta,btmp,vals)
+  END IF
   IF(copied(2))DEALLOCATE(btmp)
-else ! Add one vector to the source
-  CALL nk_axpby(self%n,gamma,alpha,atmp,self%v)
-end if
+ELSE ! Add one vector to the source
+  IF(use_dev)THEN
+    CALL nkd_axpby(self%n,gamma,alpha,atmp,vals)
+  ELSE
+    CALL nk_axpby(self%n,gamma,alpha,atmp,vals)
+  END IF
+END IF
 IF(copied(1))DEALLOCATE(atmp)
-CALL oft_dev_host_changed(self%dev_v)
+CALL native_put_vals(self,vals,copied(3),device=use_dev)
 DEBUG_STACK_POP
 end subroutine vec_add
 !---------------------------------------------------------------------------------
@@ -1133,21 +1264,34 @@ subroutine vec_mult(self,a,div_flag)
 class(oft_native_vector), intent(inout) :: self !< Vector object
 class(oft_vector), target, intent(inout) :: a !< vector for multiplication
 logical, optional, intent(in) :: div_flag !< Divide instead of multiply?
-LOGICAL :: div,copied
+LOGICAL :: div,copied(2),use_dev
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
 div=.FALSE.
 if(present(div_flag))div=div_flag
 IF(self%n/=a%n)CALL oft_abort('Vector sizes do not match.','vec_mult_vec',__FILE__)
-copied=native_get_vals(a,atmp)
-if(div)then
-  CALL nk_div(self%n,atmp,self%v)
-else
-  CALL nk_mult(self%n,atmp,self%v)
-end if
-IF(copied)DEALLOCATE(atmp)
-CALL oft_dev_host_changed(self%dev_v)
+CALL native_dev_reads(votes,self)
+CALL native_dev_reads(votes,a)
+use_dev=native_dev_choice(votes,self%n)
+copied(1)=native_get_vals(a,atmp,device=use_dev)
+copied(2)=native_get_vals(self,vals,device=use_dev)
+IF(use_dev)THEN
+  IF(div)THEN
+    CALL nkd_div(self%n,atmp,vals)
+  ELSE
+    CALL nkd_mult(self%n,atmp,vals)
+  END IF
+ELSE
+  IF(div)THEN
+    CALL nk_div(self%n,atmp,vals)
+  ELSE
+    CALL nk_mult(self%n,atmp,vals)
+  END IF
+END IF
+IF(copied(1))DEALLOCATE(atmp)
+CALL native_put_vals(self,vals,copied(2),device=use_dev)
 DEBUG_STACK_POP
 end subroutine vec_mult
 !---------------------------------------------------------------------------------
@@ -1156,10 +1300,19 @@ end subroutine vec_mult
 subroutine vec_scale(self,alpha)
 class(oft_native_vector), intent(inout) :: self !< Vector object
 real(r8), intent(in) :: alpha !< Scale factor
+LOGICAL :: copied,use_dev
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
-CALL nk_scale(self%n,alpha,self%v)
-CALL oft_dev_host_changed(self%dev_v)
+CALL native_dev_reads(votes,self)
+use_dev=native_dev_choice(votes,self%n)
+copied=native_get_vals(self,vals,device=use_dev)
+IF(use_dev)THEN
+  CALL nkd_scale(self%n,alpha,vals)
+ELSE
+  CALL nk_scale(self%n,alpha,vals)
+END IF
+CALL native_put_vals(self,vals,copied,device=use_dev)
 DEBUG_STACK_POP
 end subroutine vec_scale
 !---------------------------------------------------------------------------------
@@ -1171,14 +1324,27 @@ class(oft_vector), target, intent(inout) :: a !< Second vector for dot product
 real(r8) :: dot !< \f$ \sum_i self_i a_i \f$
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
+LOGICAL :: copied,use_dev
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
 select type(this=>a)
   class is(oft_native_vector)
     if(self%n/=this%n)call oft_abort('Vector lengths do not match.','vec_dot_vec',__FILE__)
-    CALL oft_dev_to_host(this%dev_v)
+    CALL native_dev_reads(votes,self)
+    CALL native_dev_reads(votes,this)
+    use_dev=native_dev_choice(votes,self%n)
     dot=0.d0
-    IF(native_seam_owned(self%stitch_info,self%n,nw,w))dot=nk_owned_dot(self%n,self%v,this%v,nw,w)
+    IF(native_seam_owned(self%stitch_info,self%n,nw,w,use_dev))THEN
+      copied=native_get_vals(self,vals,device=use_dev)
+      copied=native_get_vals(this,atmp,device=use_dev)
+      IF(use_dev)THEN
+        dot=nkd_owned_dot(self%n,vals,atmp,nw,w)
+      ELSE
+        dot=nk_owned_dot(self%n,vals,atmp,nw,w)
+      END IF
+    END IF
     IF(.NOT.self%stitch_info%full)dot=oft_mpi_sum(dot)
   class default
     CALL oft_abort('"a" is not a native vector.','vec_dot_vec',__FILE__)
@@ -1194,14 +1360,27 @@ class(oft_cvector), target, intent(inout) :: a !< Second vector for dot product
 complex(c8) :: dot !< \f$ \sum_i self_i a_i \f$
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
+LOGICAL :: copied,use_dev
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
 select type(this=>a)
   class is(oft_native_cvector)
     if(self%n/=this%n)call oft_abort('Vector lengths do not match.','vec_dot_cvec',__FILE__)
-    CALL oft_dev_to_host(this%dev_v)
+    CALL native_dev_reads(votes,self)
+    CALL native_dev_reads(votes,this)
+    use_dev=native_dev_choice(votes,self%n)
     dot=(0.d0,0.d0)
-    IF(native_seam_owned(self%stitch_info,self%n,nw,w))dot=nk_owned_dot(self%n,self%v,this%v,nw,w)
+    IF(native_seam_owned(self%stitch_info,self%n,nw,w,use_dev))THEN
+      copied=native_get_vals(self,vals,device=use_dev)
+      copied=native_get_vals(this,atmp,device=use_dev)
+      IF(use_dev)THEN
+        dot=nkd_owned_dot(self%n,vals,atmp,nw,w)
+      ELSE
+        dot=nk_owned_dot(self%n,vals,atmp,nw,w)
+      END IF
+    END IF
     IF(.NOT.self%stitch_info%full)dot=oft_mpi_sum(dot)
   class default
     CALL oft_abort('"a" is not a native vector.','vec_dot_cvec',__FILE__)
@@ -1224,18 +1403,31 @@ INTEGER(i4), INTENT(in) :: n !< Length of vector array
 TYPE(oft_vector_ptr), INTENT(inout) :: a(n) !< Array of vectors for dot product [n]
 REAL(r8) :: dots(n) !< \f$ \sum_i self_i a(j)_i \f$
 INTEGER(i4) :: k,nw
-LOGICAL :: copied(n)
+LOGICAL :: copied(n),self_copied,use_dev
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 TYPE(native_rvals_ptr) :: vals(n)
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: svals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
+CALL native_dev_reads(votes,self)
 DO k=1,n
   IF(self%n/=a(k)%f%n)CALL oft_abort('Vector lengths do not match.','vec_mdot_vec',__FILE__)
-  copied(k)=native_get_rvals(a(k)%f,vals(k)%v) ! Non-native vectors are copied
+  CALL native_dev_reads(votes,a(k)%f)
+END DO
+use_dev=native_dev_choice(votes,self%n)
+DO k=1,n
+  copied(k)=native_get_rvals(a(k)%f,vals(k)%v,device=use_dev) ! Non-native vectors are copied
 END DO
 dots=0.d0
 IF(n>0)THEN
-  IF(native_seam_owned(self%stitch_info,self%n,nw,w))CALL nk_owned_mdot(self%n,n,self%v,vals,nw,w,dots)
+  IF(native_seam_owned(self%stitch_info,self%n,nw,w,use_dev))THEN
+    self_copied=native_get_vals(self,svals,device=use_dev)
+    IF(use_dev)THEN
+      CALL nkd_owned_mdot(self%n,n,svals,vals,nw,w,dots)
+    ELSE
+      CALL nk_owned_mdot(self%n,n,svals,vals,nw,w,dots)
+    END IF
+  END IF
   IF(.NOT.self%stitch_info%full)dots=oft_mpi_sum(dots,n)
 END IF
 DO k=1,n
@@ -1254,18 +1446,31 @@ INTEGER(i4), INTENT(in) :: n !< Length of vector array
 TYPE(oft_cvector_ptr), INTENT(inout) :: a(n) !< Array of vectors for dot product [n]
 COMPLEX(c8) :: dots(n) !< \f$ \sum_i self_i a(j)_i \f$
 INTEGER(i4) :: k,nw
-LOGICAL :: copied(n)
+LOGICAL :: copied(n),self_copied,use_dev
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 TYPE(native_cvals_ptr) :: vals(n)
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: svals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
+CALL native_dev_reads(votes,self)
 DO k=1,n
   IF(self%n/=a(k)%f%n)CALL oft_abort('Vector lengths do not match.','vec_mdot_cvec',__FILE__)
-  copied(k)=native_get_cvals(a(k)%f,vals(k)%v) ! Non-native vectors are copied
+  CALL native_dev_reads(votes,a(k)%f)
+END DO
+use_dev=native_dev_choice(votes,self%n)
+DO k=1,n
+  copied(k)=native_get_cvals(a(k)%f,vals(k)%v,device=use_dev) ! Non-native vectors are copied
 END DO
 dots=(0.d0,0.d0)
 IF(n>0)THEN
-  IF(native_seam_owned(self%stitch_info,self%n,nw,w))CALL nk_owned_mdot(self%n,n,self%v,vals,nw,w,dots)
+  IF(native_seam_owned(self%stitch_info,self%n,nw,w,use_dev))THEN
+    self_copied=native_get_vals(self,svals,device=use_dev)
+    IF(use_dev)THEN
+      CALL nkd_owned_mdot(self%n,n,svals,vals,nw,w,dots)
+    ELSE
+      CALL nk_owned_mdot(self%n,n,svals,vals,nw,w,dots)
+    END IF
+  END IF
   IF(.NOT.self%stitch_info%full)dots=oft_mpi_sum(dots,n)
 END IF
 DO k=1,n
@@ -1281,10 +1486,21 @@ class(oft_native_vector), intent(inout) :: self !< Vector object
 real(r8) :: sum !< Sum of vector elements
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
+LOGICAL :: copied,use_dev
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
+CALL native_dev_reads(votes,self)
+use_dev=native_dev_choice(votes,self%n)
 sum=0.d0
-IF(native_seam_owned(self%stitch_info,self%n,nw,w))sum=nk_owned_sum(self%n,self%v,nw,w)
+IF(native_seam_owned(self%stitch_info,self%n,nw,w,use_dev))THEN
+  copied=native_get_vals(self,vals,device=use_dev)
+  IF(use_dev)THEN
+    sum=nkd_owned_sum(self%n,vals,nw,w)
+  ELSE
+    sum=nk_owned_sum(self%n,vals,nw,w)
+  END IF
+END IF
 IF(.NOT.self%stitch_info%full)sum=oft_mpi_sum(sum)
 DEBUG_STACK_POP
 end function vec_sum
@@ -1297,17 +1513,34 @@ integer(i4), intent(in) :: itype !< Type of norm (1-> 1-norm, 2-> 2-norm, 3-> In
 real(r8) :: norm !< Specified norm of vector
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
+LOGICAL :: copied,use_dev
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
+CALL native_dev_reads(votes,self)
+use_dev=native_dev_choice(votes,self%n)
 SELECT CASE(itype)
   CASE(1)
     norm=0.d0
-    IF(native_seam_owned(self%stitch_info,self%n,nw,w))norm=nk_owned_norm1(self%n,self%v,nw,w)
+    IF(native_seam_owned(self%stitch_info,self%n,nw,w,use_dev))THEN
+      copied=native_get_vals(self,vals,device=use_dev)
+      IF(use_dev)THEN
+        norm=nkd_owned_norm1(self%n,vals,nw,w)
+      ELSE
+        norm=nk_owned_norm1(self%n,vals,nw,w)
+      END IF
+    END IF
     IF(.NOT.self%stitch_info%full)norm=oft_mpi_sum(norm)
   CASE(2)
     norm=SQRT(clamp_nonneg(self%dot(self))) ! Clamp negative round-off (safety net, NaN preserved)
   CASE(3)
-    norm=oft_mpi_max(nk_norm_inf(self%n,self%v))
+    copied=native_get_vals(self,vals,device=use_dev)
+    IF(use_dev)THEN
+      norm=nkd_norm_inf(self%n,vals)
+    ELSE
+      norm=nk_norm_inf(self%n,vals)
+    END IF
+    norm=oft_mpi_max(norm)
   CASE DEFAULT
     CALL oft_abort("Invalid norm type","vec_norm",__FILE__)
 END SELECT
@@ -1320,8 +1553,8 @@ subroutine vec_stitch(self,up_method)
 class(oft_native_vector), intent(inout) :: self !< Vector object
 integer(i4), intent(in) :: up_method !< Type of stitching to perform
 DEBUG_STACK_PUSH
-!---Values only change, and are only needed on the host, if there are shared values
-IF(self%stitch_info%skip.OR.(self%stitch_info%nbe==0))THEN
+!---Values only change, and are only needed on the host, if there are linked values
+IF(.NOT.oft_stitch_active(self%stitch_info))THEN
   DEBUG_STACK_POP
   RETURN
 END IF
@@ -1555,13 +1788,24 @@ SUBROUTINE vec_copy(self,a)
 CLASS(oft_native_vector), INTENT(inout) :: self !< Vector object
 CLASS(oft_vector), TARGET, INTENT(inout) :: a !< Source vector
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
+LOGICAL :: copied(2)
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
 IF(self%n/=a%n)CALL oft_abort('Source does not match destination size.','vec_copy',__FILE__)
-NULLIFY(atmp)
-CALL a%borrow_local(atmp,OFT_ACCESS_READ)
-CALL nk_copy(self%n,atmp,self%v)
-CALL a%release_local(atmp,OFT_ACCESS_READ,.FALSE.)
-CALL oft_dev_host_changed(self%dev_v)
+CALL native_dev_reads(votes,a)
+IF(native_dev_choice(votes,self%n))THEN
+  copied(1)=native_get_vals(a,atmp,device=.TRUE.)
+  copied(2)=native_get_vals(self,vals,overwrite=.TRUE.,device=.TRUE.)
+  CALL nkd_copy(self%n,atmp,vals)
+  CALL native_put_vals(self,vals,copied(2),device=.TRUE.)
+ELSE
+  NULLIFY(atmp)
+  CALL a%borrow_local(atmp,OFT_ACCESS_READ)
+  CALL nk_copy(self%n,atmp,self%v)
+  CALL a%release_local(atmp,OFT_ACCESS_READ,.FALSE.)
+  CALL oft_dev_host_changed(self%dev_v)
+END IF
 DEBUG_STACK_POP
 END SUBROUTINE vec_copy
 !---------------------------------------------------------------------------------
@@ -1582,19 +1826,30 @@ INTEGER(i4), INTENT(in) :: n !< Number of vectors
 REAL(r8), INTENT(in) :: alpha(n) !< Scale factors [n]
 TYPE(oft_vector_ptr), INTENT(inout) :: a(n) !< Vectors to add [n]
 INTEGER(i4) :: k
-LOGICAL :: copied(n)
+LOGICAL :: copied(n),self_copied,use_dev
 TYPE(native_rvals_ptr) :: vals(n)
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: svals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
+CALL native_dev_reads(votes,self)
 DO k=1,n
   IF(self%n/=a(k)%f%n)CALL oft_abort('Vector lengths do not match.','vec_maxpy',__FILE__)
-  copied(k)=native_get_rvals(a(k)%f,vals(k)%v) ! Non-native vectors are copied
+  CALL native_dev_reads(votes,a(k)%f)
 END DO
-CALL nk_maxpy(self%n,n,alpha,vals,self%v)
+use_dev=native_dev_choice(votes,self%n)
+DO k=1,n
+  copied(k)=native_get_rvals(a(k)%f,vals(k)%v,device=use_dev) ! Non-native vectors are copied
+END DO
+self_copied=native_get_vals(self,svals,device=use_dev)
+IF(use_dev)THEN
+  CALL nkd_maxpy(self%n,n,alpha,vals,svals)
+ELSE
+  CALL nk_maxpy(self%n,n,alpha,vals,svals)
+END IF
 DO k=1,n
   IF(copied(k))DEALLOCATE(vals(k)%v)
 END DO
-CALL oft_dev_host_changed(self%dev_v)
+CALL native_put_vals(self,svals,self_copied,device=use_dev)
 DEBUG_STACK_POP
 END SUBROUTINE vec_maxpy
 !---------------------------------------------------------------------------------
@@ -1928,7 +2183,8 @@ class(oft_native_cvector), intent(inout) :: self !< Vector object
 complex(c8), intent(in) :: alpha !< Updated vector value
 integer(i4), optional, intent(in) :: iblock !< Vector sub-block to act on
 logical, optional, intent(in) :: random !< Set to random number, if true alpha is ignored (optional)
-logical :: random_flag
+logical :: random_flag,on_host,on_device
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
 INTEGER(i4) :: i1,i2
 DEBUG_STACK_PUSH
 random_flag=.FALSE.
@@ -1951,8 +2207,17 @@ ELSE
     CALL oft_dev_host_changed(self%dev_v)
     CALL self%stitch(0)
   ELSE
-    CALL nk_set(self%n,alpha,self%v)
-    CALL oft_dev_host_changed(self%dev_v)
+    !---Set all copies that are current, so the next use needs no transfer on either side
+    CALL oft_dev_current(self%dev_v,on_host,on_device)
+    on_device=on_device.AND.(self%n>0).AND.oft_dev_use(self%n)
+    IF(on_device)THEN
+      CALL oft_dev_get(self%dev_v,vals)
+      CALL nkd_set(self%n,alpha,vals)
+    END IF
+    IF(on_host.OR.(.NOT.on_device))THEN
+      CALL nk_set(self%n,alpha,self%v)
+      IF(.NOT.on_device)CALL oft_dev_host_changed(self%dev_v)
+    END IF
   END IF
 END IF
 DEBUG_STACK_POP
@@ -2134,22 +2399,40 @@ complex(c8), intent(in) :: alpha !< Scale of first vector
 class(oft_vector), target, intent(inout) :: a !< First vector to add
 complex(c8), optional, intent(in) :: beta !< Scale of second vector (optional)
 class(oft_vector), target, optional, intent(inout) :: b !< Second vector to add (optional)
-LOGICAL :: copied(2)
+LOGICAL :: copied(3),use_dev,two
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp,btmp
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
 IF(self%n/=a%n)CALL oft_abort('First source does not match destination size.','cvec_add_vec',__FILE__)
-copied(1)=native_get_vals(a,atmp)
-if(present(beta).AND.present(b))then ! Add two vectors to the source
+two=PRESENT(beta).AND.PRESENT(b)
+IF(two)THEN
   IF(self%n/=b%n)CALL oft_abort('Second source does not match destination size.','cvec_add_vec',__FILE__)
-  copied(2)=native_get_vals(b,btmp)
-  CALL nk_axpbypcz(self%n,gamma,alpha,atmp,beta,btmp,self%v)
+END IF
+!---Current values are not needed if they are replaced
+IF(gamma/=(0.d0,0.d0))CALL native_dev_reads(votes,self)
+CALL native_dev_reads(votes,a)
+IF(two)CALL native_dev_reads(votes,b)
+use_dev=native_dev_choice(votes,self%n)
+copied(1)=native_get_vals(a,atmp,device=use_dev)
+IF(two)copied(2)=native_get_vals(b,btmp,device=use_dev)
+copied(3)=native_get_vals(self,vals,overwrite=(gamma==(0.d0,0.d0)),device=use_dev)
+IF(two)THEN ! Add two vectors to the source
+  IF(use_dev)THEN
+    CALL nkd_axpbypcz(self%n,gamma,alpha,atmp,beta,btmp,vals)
+  ELSE
+    CALL nk_axpbypcz(self%n,gamma,alpha,atmp,beta,btmp,vals)
+  END IF
   IF(copied(2))DEALLOCATE(btmp)
-else ! Add one vector to the source
-  CALL nk_axpby(self%n,gamma,alpha,atmp,self%v)
-end if
+ELSE ! Add one vector to the source
+  IF(use_dev)THEN
+    CALL nkd_axpby(self%n,gamma,alpha,atmp,vals)
+  ELSE
+    CALL nk_axpby(self%n,gamma,alpha,atmp,vals)
+  END IF
+END IF
 IF(copied(1))DEALLOCATE(atmp)
-CALL oft_dev_host_changed(self%dev_v)
+CALL native_put_vals(self,vals,copied(3),device=use_dev)
 DEBUG_STACK_POP
 end subroutine cvec_add_vec
 !---------------------------------------------------------------------------------
@@ -2164,22 +2447,40 @@ complex(c8), intent(in) :: alpha !< Scale of first vector
 class(oft_cvector), target, intent(inout) :: a !< First vector to add
 complex(c8), optional, intent(in) :: beta !< Scale of second vector (optional)
 class(oft_cvector), target, optional, intent(inout) :: b !< Second vector to add (optional)
-LOGICAL :: copied(2)
+LOGICAL :: copied(3),use_dev,two
 COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp,btmp
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
 IF(self%n/=a%n)CALL oft_abort('First source does not match destination size.','cvec_add_cvec',__FILE__)
-copied(1)=native_get_vals(a,atmp)
-if(present(beta).AND.present(b))then ! Add two vectors to the source
+two=PRESENT(beta).AND.PRESENT(b)
+IF(two)THEN
   IF(self%n/=b%n)CALL oft_abort('Second source does not match destination size.','cvec_add_cvec',__FILE__)
-  copied(2)=native_get_vals(b,btmp)
-  CALL nk_axpbypcz(self%n,gamma,alpha,atmp,beta,btmp,self%v)
+END IF
+!---Current values are not needed if they are replaced
+IF(gamma/=(0.d0,0.d0))CALL native_dev_reads(votes,self)
+CALL native_dev_reads(votes,a)
+IF(two)CALL native_dev_reads(votes,b)
+use_dev=native_dev_choice(votes,self%n)
+copied(1)=native_get_vals(a,atmp,device=use_dev)
+IF(two)copied(2)=native_get_vals(b,btmp,device=use_dev)
+copied(3)=native_get_vals(self,vals,overwrite=(gamma==(0.d0,0.d0)),device=use_dev)
+IF(two)THEN ! Add two vectors to the source
+  IF(use_dev)THEN
+    CALL nkd_axpbypcz(self%n,gamma,alpha,atmp,beta,btmp,vals)
+  ELSE
+    CALL nk_axpbypcz(self%n,gamma,alpha,atmp,beta,btmp,vals)
+  END IF
   IF(copied(2))DEALLOCATE(btmp)
-else ! Add one vector to the source
-  CALL nk_axpby(self%n,gamma,alpha,atmp,self%v)
-end if
+ELSE ! Add one vector to the source
+  IF(use_dev)THEN
+    CALL nkd_axpby(self%n,gamma,alpha,atmp,vals)
+  ELSE
+    CALL nk_axpby(self%n,gamma,alpha,atmp,vals)
+  END IF
+END IF
 IF(copied(1))DEALLOCATE(atmp)
-CALL oft_dev_host_changed(self%dev_v)
+CALL native_put_vals(self,vals,copied(3),device=use_dev)
 DEBUG_STACK_POP
 end subroutine cvec_add_cvec
 !---------------------------------------------------------------------------------
@@ -2191,21 +2492,34 @@ subroutine cvec_mult_vec(self,a,div_flag)
 class(oft_native_cvector), intent(inout) :: self !< Vector object
 class(oft_vector), target, intent(inout) :: a !< vector for multiplication
 logical, optional, intent(in) :: div_flag !< Divide instead of multiply?
-LOGICAL :: div,copied
+LOGICAL :: div,copied(2),use_dev
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
 div=.FALSE.
 if(present(div_flag))div=div_flag
 IF(self%n/=a%n)CALL oft_abort('Vector sizes do not match.','cvec_mult_vec',__FILE__)
-copied=native_get_vals(a,atmp)
-if(div)then
-  CALL nk_div(self%n,atmp,self%v)
-else
-  CALL nk_mult(self%n,atmp,self%v)
-end if
-IF(copied)DEALLOCATE(atmp)
-CALL oft_dev_host_changed(self%dev_v)
+CALL native_dev_reads(votes,self)
+CALL native_dev_reads(votes,a)
+use_dev=native_dev_choice(votes,self%n)
+copied(1)=native_get_vals(a,atmp,device=use_dev)
+copied(2)=native_get_vals(self,vals,device=use_dev)
+IF(use_dev)THEN
+  IF(div)THEN
+    CALL nkd_div(self%n,atmp,vals)
+  ELSE
+    CALL nkd_mult(self%n,atmp,vals)
+  END IF
+ELSE
+  IF(div)THEN
+    CALL nk_div(self%n,atmp,vals)
+  ELSE
+    CALL nk_mult(self%n,atmp,vals)
+  END IF
+END IF
+IF(copied(1))DEALLOCATE(atmp)
+CALL native_put_vals(self,vals,copied(2),device=use_dev)
 DEBUG_STACK_POP
 end subroutine cvec_mult_vec
 !---------------------------------------------------------------------------------
@@ -2217,21 +2531,34 @@ subroutine cvec_mult_cvec(self,a,div_flag)
 class(oft_native_cvector), intent(inout) :: self !< Vector object
 class(oft_cvector), target, intent(inout) :: a !< vector for multiplication
 logical, optional, intent(in) :: div_flag !< Divide instead of multiply?
-LOGICAL :: div,copied
+LOGICAL :: div,copied(2),use_dev
 COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
 div=.FALSE.
 if(present(div_flag))div=div_flag
 IF(self%n/=a%n)CALL oft_abort('Vector sizes do not match.','cvec_mult_cvec',__FILE__)
-copied=native_get_vals(a,atmp)
-if(div)then
-  CALL nk_div(self%n,atmp,self%v)
-else
-  CALL nk_mult(self%n,atmp,self%v)
-end if
-IF(copied)DEALLOCATE(atmp)
-CALL oft_dev_host_changed(self%dev_v)
+CALL native_dev_reads(votes,self)
+CALL native_dev_reads(votes,a)
+use_dev=native_dev_choice(votes,self%n)
+copied(1)=native_get_vals(a,atmp,device=use_dev)
+copied(2)=native_get_vals(self,vals,device=use_dev)
+IF(use_dev)THEN
+  IF(div)THEN
+    CALL nkd_div(self%n,atmp,vals)
+  ELSE
+    CALL nkd_mult(self%n,atmp,vals)
+  END IF
+ELSE
+  IF(div)THEN
+    CALL nk_div(self%n,atmp,vals)
+  ELSE
+    CALL nk_mult(self%n,atmp,vals)
+  END IF
+END IF
+IF(copied(1))DEALLOCATE(atmp)
+CALL native_put_vals(self,vals,copied(2),device=use_dev)
 DEBUG_STACK_POP
 end subroutine cvec_mult_cvec
 !---------------------------------------------------------------------------------
@@ -2240,10 +2567,19 @@ end subroutine cvec_mult_cvec
 subroutine cvec_scale(self,alpha)
 class(oft_native_cvector), intent(inout) :: self !< Vector object
 complex(c8), intent(in) :: alpha !< Scale factor
+LOGICAL :: copied,use_dev
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
-CALL nk_scale(self%n,alpha,self%v)
-CALL oft_dev_host_changed(self%dev_v)
+CALL native_dev_reads(votes,self)
+use_dev=native_dev_choice(votes,self%n)
+copied=native_get_vals(self,vals,device=use_dev)
+IF(use_dev)THEN
+  CALL nkd_scale(self%n,alpha,vals)
+ELSE
+  CALL nk_scale(self%n,alpha,vals)
+END IF
+CALL native_put_vals(self,vals,copied,device=use_dev)
 DEBUG_STACK_POP
 end subroutine cvec_scale
 !---------------------------------------------------------------------------------
@@ -2255,14 +2591,27 @@ class(oft_vector), target, intent(inout) :: a !< Second vector for dot product
 COMPLEX(c8) :: dot !< \f$ \sum_i \overline{self_i} a_i \f$
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
+LOGICAL :: copied,use_dev
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
 select type(this=>a)
   class is(oft_native_vector)
     if(self%n/=this%n)call oft_abort('Vector lengths do not match.','cvec_dot_vec',__FILE__)
-    CALL oft_dev_to_host(this%dev_v)
+    CALL native_dev_reads(votes,self)
+    CALL native_dev_reads(votes,this)
+    use_dev=native_dev_choice(votes,self%n)
     dot=(0.d0,0.d0)
-    IF(native_seam_owned(self%stitch_info,self%n,nw,w))dot=nk_owned_dot(self%n,self%v,this%v,nw,w)
+    IF(native_seam_owned(self%stitch_info,self%n,nw,w,use_dev))THEN
+      copied=native_get_vals(self,vals,device=use_dev)
+      copied=native_get_vals(this,atmp,device=use_dev)
+      IF(use_dev)THEN
+        dot=nkd_owned_dot(self%n,vals,atmp,nw,w)
+      ELSE
+        dot=nk_owned_dot(self%n,vals,atmp,nw,w)
+      END IF
+    END IF
     IF(.NOT.self%stitch_info%full)dot=oft_mpi_sum(dot)
   class default
     CALL oft_abort('"a" is not a native vector.','cvec_dot_vec',__FILE__)
@@ -2278,14 +2627,27 @@ class(oft_cvector), target, intent(inout) :: a !< Second vector for dot product
 COMPLEX(c8) :: dot !< \f$ \sum_i \overline{self_i} a_i \f$
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
+LOGICAL :: copied,use_dev
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
 select type(this=>a)
   class is(oft_native_cvector)
     IF(self%n/=this%n)CALL oft_abort('Vector lengths do not match.','cvec_dot_cvec',__FILE__)
-    CALL oft_dev_to_host(this%dev_v)
+    CALL native_dev_reads(votes,self)
+    CALL native_dev_reads(votes,this)
+    use_dev=native_dev_choice(votes,self%n)
     dot=(0.d0,0.d0)
-    IF(native_seam_owned(self%stitch_info,self%n,nw,w))dot=nk_owned_dot(self%n,self%v,this%v,nw,w)
+    IF(native_seam_owned(self%stitch_info,self%n,nw,w,use_dev))THEN
+      copied=native_get_vals(self,vals,device=use_dev)
+      copied=native_get_vals(this,atmp,device=use_dev)
+      IF(use_dev)THEN
+        dot=nkd_owned_dot(self%n,vals,atmp,nw,w)
+      ELSE
+        dot=nk_owned_dot(self%n,vals,atmp,nw,w)
+      END IF
+    END IF
     IF(.NOT.self%stitch_info%full)dot=oft_mpi_sum(dot)
   class default
     CALL oft_abort('"a" is not a native vector.','cvec_dot_cvec',__FILE__)
@@ -2303,18 +2665,31 @@ INTEGER(i4), INTENT(in) :: n !< Length of vector array
 TYPE(oft_vector_ptr), INTENT(inout) :: a(n) !< Array of vectors for dot product [n]
 COMPLEX(c8) :: dots(n) !< \f$ \sum_i \overline{self_i} a(j)_i \f$
 INTEGER(i4) :: k,nw
-LOGICAL :: copied(n)
+LOGICAL :: copied(n),self_copied,use_dev
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 TYPE(native_rvals_ptr) :: vals(n)
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: svals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
+CALL native_dev_reads(votes,self)
 DO k=1,n
   IF(self%n/=a(k)%f%n)CALL oft_abort('Vector lengths do not match.','cvec_mdot_vec',__FILE__)
-  copied(k)=native_get_rvals(a(k)%f,vals(k)%v) ! Non-native vectors are copied
+  CALL native_dev_reads(votes,a(k)%f)
+END DO
+use_dev=native_dev_choice(votes,self%n)
+DO k=1,n
+  copied(k)=native_get_rvals(a(k)%f,vals(k)%v,device=use_dev) ! Non-native vectors are copied
 END DO
 dots=(0.d0,0.d0)
 IF(n>0)THEN
-  IF(native_seam_owned(self%stitch_info,self%n,nw,w))CALL nk_owned_mdot(self%n,n,self%v,vals,nw,w,dots)
+  IF(native_seam_owned(self%stitch_info,self%n,nw,w,use_dev))THEN
+    self_copied=native_get_vals(self,svals,device=use_dev)
+    IF(use_dev)THEN
+      CALL nkd_owned_mdot(self%n,n,svals,vals,nw,w,dots)
+    ELSE
+      CALL nk_owned_mdot(self%n,n,svals,vals,nw,w,dots)
+    END IF
+  END IF
   IF(.NOT.self%stitch_info%full)dots=oft_mpi_sum(dots,n)
 END IF
 DO k=1,n
@@ -2333,18 +2708,31 @@ INTEGER(i4), INTENT(in) :: n !< Length of vector array
 TYPE(oft_cvector_ptr), INTENT(inout) :: a(n) !< Array of vectors for dot product [n]
 COMPLEX(c8) :: dots(n) !< \f$ \sum_i \overline{self_i} a(j)_i \f$
 INTEGER(i4) :: k,nw
-LOGICAL :: copied(n)
+LOGICAL :: copied(n),self_copied,use_dev
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
 TYPE(native_cvals_ptr) :: vals(n)
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: svals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
+CALL native_dev_reads(votes,self)
 DO k=1,n
   IF(self%n/=a(k)%f%n)CALL oft_abort('Vector lengths do not match.','cvec_mdot_cvec',__FILE__)
-  copied(k)=native_get_cvals(a(k)%f,vals(k)%v) ! Non-native vectors are copied
+  CALL native_dev_reads(votes,a(k)%f)
+END DO
+use_dev=native_dev_choice(votes,self%n)
+DO k=1,n
+  copied(k)=native_get_cvals(a(k)%f,vals(k)%v,device=use_dev) ! Non-native vectors are copied
 END DO
 dots=(0.d0,0.d0)
 IF(n>0)THEN
-  IF(native_seam_owned(self%stitch_info,self%n,nw,w))CALL nk_owned_mdot(self%n,n,self%v,vals,nw,w,dots)
+  IF(native_seam_owned(self%stitch_info,self%n,nw,w,use_dev))THEN
+    self_copied=native_get_vals(self,svals,device=use_dev)
+    IF(use_dev)THEN
+      CALL nkd_owned_mdot(self%n,n,svals,vals,nw,w,dots)
+    ELSE
+      CALL nk_owned_mdot(self%n,n,svals,vals,nw,w,dots)
+    END IF
+  END IF
   IF(.NOT.self%stitch_info%full)dots=oft_mpi_sum(dots,n)
 END IF
 DO k=1,n
@@ -2360,10 +2748,21 @@ class(oft_native_cvector), intent(inout) :: self !< Vector object
 complex(c8) :: sum !< Sum of vector elements
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
+LOGICAL :: copied,use_dev
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
+CALL native_dev_reads(votes,self)
+use_dev=native_dev_choice(votes,self%n)
 sum=(0.d0,0.d0)
-IF(native_seam_owned(self%stitch_info,self%n,nw,w))sum=nk_owned_sum(self%n,self%v,nw,w)
+IF(native_seam_owned(self%stitch_info,self%n,nw,w,use_dev))THEN
+  copied=native_get_vals(self,vals,device=use_dev)
+  IF(use_dev)THEN
+    sum=nkd_owned_sum(self%n,vals,nw,w)
+  ELSE
+    sum=nk_owned_sum(self%n,vals,nw,w)
+  END IF
+END IF
 IF(.NOT.self%stitch_info%full)sum=oft_mpi_sum(sum)
 DEBUG_STACK_POP
 end function cvec_sum
@@ -2376,17 +2775,34 @@ integer(i4), intent(in) :: itype !< Type of norm (1-> 1-norm, 2-> 2-norm, 3-> In
 REAL(r8) :: norm !< Specified norm of vector
 INTEGER(i4) :: nw
 INTEGER(c_int8_t), POINTER, CONTIGUOUS, DIMENSION(:) :: w
+LOGICAL :: copied,use_dev
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
+CALL native_dev_reads(votes,self)
+use_dev=native_dev_choice(votes,self%n)
 SELECT CASE(itype)
   CASE(1)
     norm=0.d0
-    IF(native_seam_owned(self%stitch_info,self%n,nw,w))norm=nk_owned_norm1(self%n,self%v,nw,w)
+    IF(native_seam_owned(self%stitch_info,self%n,nw,w,use_dev))THEN
+      copied=native_get_vals(self,vals,device=use_dev)
+      IF(use_dev)THEN
+        norm=nkd_owned_norm1(self%n,vals,nw,w)
+      ELSE
+        norm=nk_owned_norm1(self%n,vals,nw,w)
+      END IF
+    END IF
     IF(.NOT.self%stitch_info%full)norm=oft_mpi_sum(norm)
   CASE(2)
     norm=SQRT(clamp_nonneg(REAL(self%dot(self),r8))) ! Clamp negative round-off (safety net, NaN preserved)
   CASE(3)
-    norm=oft_mpi_max(nk_norm_inf(self%n,self%v))
+    copied=native_get_vals(self,vals,device=use_dev)
+    IF(use_dev)THEN
+      norm=nkd_norm_inf(self%n,vals)
+    ELSE
+      norm=nk_norm_inf(self%n,vals)
+    END IF
+    norm=oft_mpi_max(norm)
   CASE DEFAULT
     CALL oft_abort("Invalid norm type","cvec_norm",__FILE__)
 END SELECT
@@ -2399,8 +2815,8 @@ subroutine cvec_stitch(self,up_method)
 class(oft_native_cvector), intent(inout) :: self !< Vector object
 integer(i4), intent(in) :: up_method
 DEBUG_STACK_PUSH
-!---Values only change, and are only needed on the host, if there are shared values
-IF(self%stitch_info%skip.OR.(self%stitch_info%nbe==0))THEN
+!---Values only change, and are only needed on the host, if there are linked values
+IF(.NOT.oft_stitch_active(self%stitch_info))THEN
   DEBUG_STACK_POP
   RETURN
 END IF
@@ -2565,13 +2981,24 @@ SUBROUTINE cvec_copy_vec(self,a)
 CLASS(oft_native_cvector), INTENT(inout) :: self !< Vector object
 CLASS(oft_vector), TARGET, INTENT(inout) :: a !< Source vector
 REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
+LOGICAL :: copied(2)
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
 IF(self%n/=a%n)CALL oft_abort('Source does not match destination size.','cvec_copy_vec',__FILE__)
-NULLIFY(atmp)
-CALL a%borrow_local(atmp,OFT_ACCESS_READ)
-CALL nk_copy(self%n,atmp,self%v)
-CALL a%release_local(atmp,OFT_ACCESS_READ,.FALSE.)
-CALL oft_dev_host_changed(self%dev_v)
+CALL native_dev_reads(votes,a)
+IF(native_dev_choice(votes,self%n))THEN
+  copied(1)=native_get_vals(a,atmp,device=.TRUE.)
+  copied(2)=native_get_vals(self,vals,overwrite=.TRUE.,device=.TRUE.)
+  CALL nkd_copy(self%n,atmp,vals)
+  CALL native_put_vals(self,vals,copied(2),device=.TRUE.)
+ELSE
+  NULLIFY(atmp)
+  CALL a%borrow_local(atmp,OFT_ACCESS_READ)
+  CALL nk_copy(self%n,atmp,self%v)
+  CALL a%release_local(atmp,OFT_ACCESS_READ,.FALSE.)
+  CALL oft_dev_host_changed(self%dev_v)
+END IF
 DEBUG_STACK_POP
 END SUBROUTINE cvec_copy_vec
 !---------------------------------------------------------------------------------
@@ -2583,13 +3010,24 @@ SUBROUTINE cvec_copy_cvec(self,a)
 CLASS(oft_native_cvector), INTENT(inout) :: self !< Vector object
 CLASS(oft_cvector), TARGET, INTENT(inout) :: a !< Source vector
 COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: atmp
+LOGICAL :: copied(2)
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: vals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
 IF(self%n/=a%n)CALL oft_abort('Source does not match destination size.','cvec_copy_cvec',__FILE__)
-NULLIFY(atmp)
-CALL a%borrow_local(atmp,OFT_ACCESS_READ)
-CALL nk_copy(self%n,atmp,self%v)
-CALL a%release_local(atmp,OFT_ACCESS_READ,.FALSE.)
-CALL oft_dev_host_changed(self%dev_v)
+CALL native_dev_reads(votes,a)
+IF(native_dev_choice(votes,self%n))THEN
+  copied(1)=native_get_vals(a,atmp,device=.TRUE.)
+  copied(2)=native_get_vals(self,vals,overwrite=.TRUE.,device=.TRUE.)
+  CALL nkd_copy(self%n,atmp,vals)
+  CALL native_put_vals(self,vals,copied(2),device=.TRUE.)
+ELSE
+  NULLIFY(atmp)
+  CALL a%borrow_local(atmp,OFT_ACCESS_READ)
+  CALL nk_copy(self%n,atmp,self%v)
+  CALL a%release_local(atmp,OFT_ACCESS_READ,.FALSE.)
+  CALL oft_dev_host_changed(self%dev_v)
+END IF
 DEBUG_STACK_POP
 END SUBROUTINE cvec_copy_cvec
 !---------------------------------------------------------------------------------
@@ -2605,19 +3043,30 @@ INTEGER(i4), INTENT(in) :: n !< Number of vectors
 COMPLEX(c8), INTENT(in) :: alpha(n) !< Scale factors [n]
 TYPE(oft_cvector_ptr), INTENT(inout) :: a(n) !< Vectors to add [n]
 INTEGER(i4) :: k
-LOGICAL :: copied(n)
+LOGICAL :: copied(n),self_copied,use_dev
 TYPE(native_cvals_ptr) :: vals(n)
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:) :: svals
+TYPE(native_dev_votes) :: votes
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_v)
+CALL native_dev_reads(votes,self)
 DO k=1,n
   IF(self%n/=a(k)%f%n)CALL oft_abort('Vector lengths do not match.','cvec_maxpy',__FILE__)
-  copied(k)=native_get_cvals(a(k)%f,vals(k)%v) ! Non-native vectors are copied
+  CALL native_dev_reads(votes,a(k)%f)
 END DO
-CALL nk_maxpy(self%n,n,alpha,vals,self%v)
+use_dev=native_dev_choice(votes,self%n)
+DO k=1,n
+  copied(k)=native_get_cvals(a(k)%f,vals(k)%v,device=use_dev) ! Non-native vectors are copied
+END DO
+self_copied=native_get_vals(self,svals,device=use_dev)
+IF(use_dev)THEN
+  CALL nkd_maxpy(self%n,n,alpha,vals,svals)
+ELSE
+  CALL nk_maxpy(self%n,n,alpha,vals,svals)
+END IF
 DO k=1,n
   IF(copied(k))DEALLOCATE(vals(k)%v)
 END DO
-CALL oft_dev_host_changed(self%dev_v)
+CALL native_put_vals(self,svals,self_copied,device=use_dev)
 DEBUG_STACK_POP
 END SUBROUTINE cvec_maxpy
 !---------------------------------------------------------------------------------
