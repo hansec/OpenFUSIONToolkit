@@ -9,8 +9,9 @@
 !!
 !! Mixes host access and device kernels in different orders and checks values, which
 !! copies are current, and the number of transfers. Kernels are written as in the rest of
-!! OFT: OpenMP target regions on explicit-shape array arguments. Results are checked in
-!! test_device.py.
+!! OFT: OpenMP loops on explicit-shape array arguments, which are target regions only with
+!! backends that use OpenMP offload (`OFT_GPU_OFFLOAD`). Target regions that run on the CPU
+!! instead can hang with GCC on macOS. Results are checked in test_device.py.
 !!
 !! @date December 2026
 !! @ingroup testing
@@ -56,7 +57,11 @@ INTEGER(i4), INTENT(in) :: n
 REAL(r8), INTENT(in) :: a
 REAL(r8), INTENT(inout) :: x(n)
 INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
 !$omp target teams distribute parallel do map(tofrom: x)
+#else
+!$omp parallel do
+#endif
 DO i=1,n
   x(i)=a*x(i)
 END DO
@@ -68,7 +73,11 @@ REAL(r8), INTENT(in) :: a
 REAL(r8), INTENT(in) :: x(n)
 REAL(r8), INTENT(out) :: y(n)
 INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
 !$omp target teams distribute parallel do map(to: x) map(from: y)
+#else
+!$omp parallel do
+#endif
 DO i=1,n
   y(i)=a*x(i)
 END DO
@@ -80,7 +89,11 @@ COMPLEX(c8), INTENT(in) :: a
 INTEGER(i4), INTENT(in) :: ind(n)
 COMPLEX(c8), INTENT(inout) :: z(n)
 INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
 !$omp target teams distribute parallel do map(to: ind) map(tofrom: z)
+#else
+!$omp parallel do
+#endif
 DO i=1,n
   z(ind(i))=a*z(ind(i))
 END DO

@@ -38,9 +38,9 @@
 !! module (`target enter data`, `target update` and `target exit data`). The C interface in
 !! `oft_device_bridge.h` is only for backends without OpenMP offload, such as `shadow`.
 !!
-!! @note Different arrays may be used by different OpenMP threads at the same time, but
-!! calls for one array must not overlap. Arrays shared by threads must be made current
-!! before the parallel region.
+!! @note Several OpenMP threads may make the same call for one array at the same time, eg.
+!! when they all read it or add to different entries on the host. Changing an array on the
+!! host and on the device at the same time is not allowed.
 !!
 !! @authors Chris Hansen
 !! @date December 2026
@@ -190,12 +190,12 @@ IF(nbytes>0)THEN
 ELSE ! Local parts of distributed arrays may be empty
   self%dev=C_LOC(dev_empty)
 END IF
-self%enabled=.TRUE.
 self%host_valid=.TRUE.
 self%dev_valid=.FALSE.
 self%nbytes=nbytes
 self%host=host
 self%owner=C_LOC(self)
+self%enabled=.TRUE.
 !$omp atomic
 oft_dev_stats%bytes_alloc=oft_dev_stats%bytes_alloc+INT(nbytes,i8)
 #endif
@@ -299,23 +299,42 @@ IF(.NOT.dev_owned(self))CALL oft_abort( &
   'Object with a device array was copied without calling "oft_dev_reset"',sname,__FILE__)
 END SUBROUTINE dev_check_owner
 !------------------------------------------------------------------------------
+!> Get the state of both copies
+!------------------------------------------------------------------------------
+SUBROUTINE dev_get_state(self,host_valid,dev_valid)
+TYPE(oft_dev_array), INTENT(in) :: self !< Device array
+LOGICAL, INTENT(out) :: host_valid !< Host copy is current
+LOGICAL, INTENT(out) :: dev_valid !< Device copy is current
+!$omp atomic read seq_cst
+host_valid=self%host_valid
+!$omp atomic read seq_cst
+dev_valid=self%dev_valid
+END SUBROUTINE dev_get_state
+!------------------------------------------------------------------------------
 !> Make the device copy current
 !------------------------------------------------------------------------------
 SUBROUTINE oft_dev_to_device(self)
 TYPE(oft_dev_array), TARGET, INTENT(inout) :: self !< Device array
+LOGICAL :: host_valid,dev_valid
 IF(.NOT.self%enabled)RETURN
 #ifdef OFT_GPU
 CALL dev_check_owner(self,'oft_dev_to_device')
-IF(self%dev_valid)RETURN
-IF(self%nbytes>0)THEN
-  IF(oft_dev_upload_c(self%dev,self%host,self%nbytes)/=0)CALL oft_abort( &
-    'Transfer to device failed','oft_dev_to_device',__FILE__)
-  !$omp atomic
-  oft_dev_stats%nupload=oft_dev_stats%nupload+1
-  !$omp atomic
-  oft_dev_stats%bytes_upload=oft_dev_stats%bytes_upload+INT(self%nbytes,i8)
+CALL dev_get_state(self,host_valid,dev_valid)
+IF(dev_valid)RETURN
+!$omp critical (oft_dev_update)
+!---Another thread may have finished the transfer
+CALL dev_get_state(self,host_valid,dev_valid)
+IF(.NOT.dev_valid)THEN
+  IF(self%nbytes>0)THEN
+    IF(oft_dev_upload_c(self%dev,self%host,self%nbytes)/=0)CALL oft_abort( &
+      'Transfer to device failed','oft_dev_to_device',__FILE__)
+    oft_dev_stats%nupload=oft_dev_stats%nupload+1
+    oft_dev_stats%bytes_upload=oft_dev_stats%bytes_upload+INT(self%nbytes,i8)
+  END IF
+  !$omp atomic write seq_cst
+  self%dev_valid=.TRUE.
 END IF
-self%dev_valid=.TRUE.
+!$omp end critical (oft_dev_update)
 #endif
 END SUBROUTINE oft_dev_to_device
 !------------------------------------------------------------------------------
@@ -323,45 +342,73 @@ END SUBROUTINE oft_dev_to_device
 !------------------------------------------------------------------------------
 SUBROUTINE oft_dev_to_host(self)
 TYPE(oft_dev_array), TARGET, INTENT(inout) :: self !< Device array
+LOGICAL :: host_valid,dev_valid
 IF(.NOT.self%enabled)RETURN
 #ifdef OFT_GPU
 CALL dev_check_owner(self,'oft_dev_to_host')
-IF(self%host_valid)RETURN
-IF(self%nbytes>0)THEN
-  IF(oft_dev_download_c(self%host,self%dev,self%nbytes)/=0)CALL oft_abort( &
-    'Transfer from device failed','oft_dev_to_host',__FILE__)
-  !$omp atomic
-  oft_dev_stats%ndownload=oft_dev_stats%ndownload+1
-  !$omp atomic
-  oft_dev_stats%bytes_download=oft_dev_stats%bytes_download+INT(self%nbytes,i8)
+CALL dev_get_state(self,host_valid,dev_valid)
+IF(host_valid)RETURN
+!$omp critical (oft_dev_update)
+!---Another thread may have finished the transfer
+CALL dev_get_state(self,host_valid,dev_valid)
+IF(.NOT.host_valid)THEN
+  IF(self%nbytes>0)THEN
+    IF(oft_dev_download_c(self%host,self%dev,self%nbytes)/=0)CALL oft_abort( &
+      'Transfer from device failed','oft_dev_to_host',__FILE__)
+    oft_dev_stats%ndownload=oft_dev_stats%ndownload+1
+    oft_dev_stats%bytes_download=oft_dev_stats%bytes_download+INT(self%nbytes,i8)
+  END IF
+  !$omp atomic write seq_cst
+  self%host_valid=.TRUE.
 END IF
-self%host_valid=.TRUE.
+!$omp end critical (oft_dev_update)
 #endif
 END SUBROUTINE oft_dev_to_host
 !------------------------------------------------------------------------------
 !> Record that a kernel changed the device copy, which makes the host copy stale
+!!
+!! Returns at once if the host copy is already stale.
 !------------------------------------------------------------------------------
 SUBROUTINE oft_dev_device_changed(self)
 TYPE(oft_dev_array), TARGET, INTENT(inout) :: self !< Device array
+LOGICAL :: host_valid,dev_valid
 IF(.NOT.self%enabled)RETURN
 #ifdef OFT_GPU
 CALL dev_check_owner(self,'oft_dev_device_changed')
+CALL dev_get_state(self,host_valid,dev_valid)
+IF(dev_valid.AND.(.NOT.host_valid))RETURN
+!$omp critical (oft_dev_update)
+CALL dev_get_state(self,host_valid,dev_valid)
+!$omp atomic write seq_cst
 self%dev_valid=.TRUE.
+!$omp atomic write seq_cst
 self%host_valid=.FALSE.
-IF(self%nbytes>0)CALL oft_dev_poison_c(self%host,self%nbytes,0_c_int)
+IF(host_valid.AND.(self%nbytes>0))CALL oft_dev_poison_c(self%host,self%nbytes,0_c_int)
+!$omp end critical (oft_dev_update)
 #endif
 END SUBROUTINE oft_dev_device_changed
 !------------------------------------------------------------------------------
 !> Record that the host copy was changed, which makes the device copy stale
+!!
+!! Returns at once if the device copy is already stale, so it may be called for each of many
+!! small changes (eg. matrix assembly by several threads).
 !------------------------------------------------------------------------------
 SUBROUTINE oft_dev_host_changed(self)
 TYPE(oft_dev_array), TARGET, INTENT(inout) :: self !< Device array
+LOGICAL :: host_valid,dev_valid
 IF(.NOT.self%enabled)RETURN
 #ifdef OFT_GPU
 CALL dev_check_owner(self,'oft_dev_host_changed')
+CALL dev_get_state(self,host_valid,dev_valid)
+IF(host_valid.AND.(.NOT.dev_valid))RETURN
+!$omp critical (oft_dev_update)
+CALL dev_get_state(self,host_valid,dev_valid)
+!$omp atomic write seq_cst
 self%host_valid=.TRUE.
+!$omp atomic write seq_cst
 self%dev_valid=.FALSE.
-IF(self%nbytes>0)CALL oft_dev_poison_c(self%dev,self%nbytes,1_c_int)
+IF(dev_valid.AND.(self%nbytes>0))CALL oft_dev_poison_c(self%dev,self%nbytes,1_c_int)
+!$omp end critical (oft_dev_update)
 #endif
 END SUBROUTINE oft_dev_host_changed
 !------------------------------------------------------------------------------
