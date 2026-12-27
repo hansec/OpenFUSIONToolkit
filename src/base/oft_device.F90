@@ -88,7 +88,7 @@ END MODULE oft_device_kernels
 !! @ingroup doxy_oft_base
 !--------------------------------------------------------------------------------
 MODULE oft_device
-USE, INTRINSIC :: iso_c_binding, ONLY: c_ptr, c_int, c_size_t, c_null_ptr, c_loc, c_associated, &
+USE, INTRINSIC :: iso_c_binding, ONLY: c_ptr, c_int, c_int8_t, c_size_t, c_null_ptr, c_loc, c_associated, &
   c_f_pointer
 USE oft_base
 USE oft_device_kernels, ONLY: oft_dk_fill_stale
@@ -145,6 +145,7 @@ TYPE(oft_dev_counts), PUBLIC, PROTECTED :: oft_dev_stats !< Transfers since the 
 !! one @ref oft_dev_array, stored with the owner of the array.
 !------------------------------------------------------------------------------
 INTERFACE oft_dev_create
+  MODULE PROCEDURE dev_create_i1
   MODULE PROCEDURE dev_create_i4
   MODULE PROCEDURE dev_create_r8
   MODULE PROCEDURE dev_create_c8
@@ -155,6 +156,7 @@ END INTERFACE oft_dev_create
 !! Only valid for arrays with a device copy. Does not move data.
 !------------------------------------------------------------------------------
 INTERFACE oft_dev_get
+  MODULE PROCEDURE dev_get_i1
   MODULE PROCEDURE dev_get_i4
   MODULE PROCEDURE dev_get_r8
   MODULE PROCEDURE dev_get_c8
@@ -213,7 +215,7 @@ END INTERFACE
 INTEGER(c_size_t), PARAMETER :: dev_return_size = 67108864_c_size_t
 #endif
 REAL(r8), TARGET :: dev_empty(1) = 0.d0 !< Address used for arrays without entries
-PUBLIC oft_dev_create, oft_dev_delete, oft_dev_reset, oft_dev_get, oft_dev_use, oft_dev_to_device, &
+PUBLIC oft_dev_create, oft_dev_delete, oft_dev_reset, oft_dev_get, oft_dev_use, oft_dev_current, oft_dev_to_device, &
   oft_dev_to_host, oft_dev_device_changed, oft_dev_host_changed, oft_dev_reset_stats
 CONTAINS
 !------------------------------------------------------------------------------
@@ -383,6 +385,25 @@ oft_dev_stats%bytes_alloc=oft_dev_stats%bytes_alloc+INT(nbytes,i8)
 #endif
 END SUBROUTINE dev_create
 !------------------------------------------------------------------------------
+!> Create the device copy of an array of 1-byte integers
+!!
+!! The size of the array must be a multiple of 4 (see @ref dev_words), so it may have to be
+!! allocated with unused entries at the end.
+!------------------------------------------------------------------------------
+SUBROUTINE dev_create_i1(self,host)
+TYPE(oft_dev_array), TARGET, INTENT(inout) :: self !< Device array
+INTEGER(c_int8_t), POINTER, CONTIGUOUS, INTENT(in) :: host(:) !< Host array
+IF(.NOT.oft_env%use_gpu)RETURN
+IF(.NOT.ASSOCIATED(host))CALL oft_abort('Host array is not allocated','oft_dev_create',__FILE__)
+IF(MOD(SIZE(host,KIND=i8),4_i8)/=0)CALL oft_abort('Size of 1-byte array is not a multiple of 4', &
+  'oft_dev_create',__FILE__)
+IF(SIZE(host,KIND=i8)>0)THEN
+  CALL dev_create(self,C_LOC(host),SIZE(host,KIND=c_size_t))
+ELSE
+  CALL dev_create(self,C_LOC(dev_empty),0_c_size_t)
+END IF
+END SUBROUTINE dev_create_i1
+!------------------------------------------------------------------------------
 !> Create the device copy of an integer array
 !------------------------------------------------------------------------------
 SUBROUTINE dev_create_i4(self,host)
@@ -493,6 +514,20 @@ host_valid=self%host_valid
 dev_valid=self%dev_valid
 END SUBROUTINE dev_get_state
 !------------------------------------------------------------------------------
+!> Find out which copies of an array are current, eg. to choose where to use it
+!!
+!! Arrays without a device copy are only current on the host. At least one copy is always
+!! current.
+!------------------------------------------------------------------------------
+SUBROUTINE oft_dev_current(self,on_host,on_device)
+TYPE(oft_dev_array), INTENT(in) :: self !< Device array
+LOGICAL, INTENT(out) :: on_host !< Host copy is current
+LOGICAL, INTENT(out) :: on_device !< Device copy exists and is current
+on_host=.TRUE.
+on_device=.FALSE.
+IF(self%enabled)CALL dev_get_state(self,on_host,on_device)
+END SUBROUTINE oft_dev_current
+!------------------------------------------------------------------------------
 !> Make the device copy current
 !------------------------------------------------------------------------------
 SUBROUTINE oft_dev_to_device(self)
@@ -601,6 +636,14 @@ IF(.NOT.self%enabled)CALL oft_abort('Array has no device copy','oft_dev_get',__F
 CALL dev_check_owner(self,'oft_dev_get')
 ptr=self%dev
 END FUNCTION dev_kernel_ptr
+!------------------------------------------------------------------------------
+!> Get array of 1-byte integers to pass to device kernels
+!------------------------------------------------------------------------------
+SUBROUTINE dev_get_i1(self,array)
+TYPE(oft_dev_array), TARGET, INTENT(in) :: self !< Device array
+INTEGER(c_int8_t), POINTER, CONTIGUOUS, INTENT(out) :: array(:) !< Array for use in kernels
+CALL C_F_POINTER(dev_kernel_ptr(self),array,[self%nbytes])
+END SUBROUTINE dev_get_i1
 !------------------------------------------------------------------------------
 !> Get integer array to pass to device kernels
 !------------------------------------------------------------------------------
