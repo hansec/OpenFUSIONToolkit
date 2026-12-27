@@ -3,9 +3,10 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-# ThinCurr tests: direct (LAPACK) eigenvalue and frequency-response solvers, and model reduction with a compressed
-# inductance matrix, checked against the L and R matrices of the model
+# ThinCurr tests: direct eigenvalue, frequency-response and time-dependent solvers (LAPACK, or on the GPU), and model
+# reduction with a compressed inductance matrix, checked against the L and R matrices of the model
 import os
+import h5py
 import numpy as np
 import pytest
 import scipy.linalg
@@ -19,17 +20,36 @@ FREQ = 5.E3
 NEIGS = 12
 # More vectors than are processed at once in products with a compressed matrix (64)
 NBASIS = 70
+# Time steps of time-dependent runs, as multiples of `DT`. The inverse is rebuilt when it changes
+DT = 1.E-4
+STEPS = np.r_[1.0, 1.0, 2.0, 2.0, 0.5, 1.0]
 
 
-def run_direct(mesh_file, xml_file, mp_q):
+def run_steps(tw_model, voltages, timestep_cn, basepath):
+    '''Currents after each step of a direct time-dependent run with voltages applied to all elements'''
+    times = np.r_[0.0, np.cumsum(STEPS)]*DT
+    tw_model.setup_io(basepath=basepath)
+    tw_model.run_td(times=times, full_volts=np.hstack((np.r_[0.0, times[-1]][:, np.newaxis], voltages)), direct=True,
+                    timestep_cn=timestep_cn, status_freq=100, plot_freq=1)
+    currents = []
+    for i in range(len(times)):
+        with h5py.File(os.path.join(basepath, 'pThinCurr_{0:04d}.rst'.format(i)), 'r') as fid:
+            currents.append(np.array(fid['U']).ravel())
+    return np.array(currents)
+
+
+def run_direct(mesh_file, xml_file, use_gpu, mp_q):
     '''Matrices of a model with its direct eigenmodes and frequency responses, and the inductance matrix reduced with
-    HODLR compression, using one product for all vectors (reduced model) and one product for each vector'''
+    HODLR compression, using one product for all vectors (reduced model) and one product for each vector. With an
+    uncompressed matrix, also time-dependent runs with both time stepping methods, repeated to check that nothing is
+    left over from an earlier run'''
     result = None
     try:
         from OpenFUSIONToolkit import OFT_env
         from OpenFUSIONToolkit.ThinCurr import ThinCurr
-        myOFT = OFT_env(nthreads=-1)
+        myOFT = OFT_env(nthreads=-1, use_gpu=use_gpu)
         result = {}
+        basepath = 'direct_td_{0}'.format('gpu' if use_gpu else 'cpu')
         for use_hodlr in (False, True):
             tw_model = ThinCurr(myOFT)
             if xml_file is None:
@@ -55,6 +75,11 @@ def run_direct(mesh_file, xml_file, mp_q):
                 result['driver'] = rng.standard_normal((2, tw_model.nelems))
                 result['fr'] = [tw_model.compute_freq_response(vdriver=result['driver'], freq=FREQ, fr_limit=fr_limit,
                                                                direct=True) for fr_limit in range(3)]
+                result['voltages'] = rng.standard_normal((2, tw_model.nelems))
+                result['td'] = [run_steps(tw_model, result['voltages'], timestep_cn, basepath)
+                                for timestep_cn in (True, False, True)]
+                # The matrix is shared with Python, so it must still be there and unchanged
+                result['L_after'] = np.array(tw_model.Lmat)
     except BaseException as e:
         print(e)
         result = None
@@ -62,11 +87,18 @@ def run_direct(mesh_file, xml_file, mp_q):
     mp_q.put(result)
 
 
-@pytest.fixture(scope='module', params=('torus', 'junction'))
+@pytest.fixture(scope='module', params=(('torus', False), ('junction', False),
+                                        pytest.param(('torus', True), marks=pytest.mark.gpu),
+                                        pytest.param(('junction', True), marks=pytest.mark.gpu)),
+                ids=('torus', 'junction', 'torus-gpu', 'junction-gpu'))
 def direct_results(request):
-    '''Results for a closed torus with two holes, and for a flanged ring with a junction, each with a V-coil'''
+    '''Results for a closed torus with two holes, and for a flanged ring with a junction, each with a V-coil, on the CPU
+    and with GPU offload'''
     os.chdir(test_dir)
-    if request.param == 'torus':
+    mesh, use_gpu = request.param
+    if use_gpu:
+        oft_testing.skip_without_gpu()
+    if mesh == 'torus':
         mesh_file, xml_file = 'tw_test-torus.h5', 'oft_in_direct.xml'
         vcoil = ThinCurr_Vcoil(name='VC', resistivity_per_length=1.E-5, radius=1.E-2)
         vcoil.add_circular_subcoil([1.5, 0.5])
@@ -77,7 +109,7 @@ def direct_results(request):
     else:
         files, _ = write_pair(*ring(), 'junction_direct', vcoil=True)
         mesh_file, xml_file = files[0], None
-    result = mp_run(run_direct, (mesh_file, xml_file))
+    result = mp_run(run_direct, (mesh_file, xml_file, use_gpu))
     assert result is not None  # Timeout, crash, or exception
     return result
 
@@ -110,6 +142,25 @@ def test_direct_freq(direct_results, fr_limit):
     x = response[0, :] + 1.0j*response[1, :]
     # Backward error, which does not depend on the conditioning of the matrix
     assert np.linalg.norm(np.dot(A, x)-b) < 1.E-13*np.linalg.norm(A)*np.linalg.norm(x)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize('irun', (0, 1, 2), ids=('cn', 'be', 'cn_repeat'))
+def test_direct_td(direct_results, irun):
+    '''Currents after each step of time-dependent runs in which the time step changes match solutions with the matrices
+    of the model, for Crank-Nicolson and backward Euler time steps'''
+    L, R, currents = direct_results['L'], direct_results['R'], direct_results['td'][irun]
+    assert np.array_equal(L, direct_results['L_after'])
+    # Fraction of each step that uses values at its end
+    implicit = (0.5, 1.0, 0.5)[irun]
+    volts, times = direct_results['voltages'], np.r_[0.0, np.cumsum(STEPS)]
+    expected = np.zeros(L.shape[0])
+    for i, step in enumerate(STEPS):
+        weight = ((1.0 - implicit)*times[i] + implicit*times[i+1])/times[-1]
+        rhs = np.dot(L, expected) - (1.0 - implicit)*step*DT*np.dot(R, expected)
+        rhs += step*DT*((1.0 - weight)*volts[0, :] + weight*volts[1, :])
+        expected = np.linalg.solve(L + implicit*step*DT*R, rhs)
+        assert np.linalg.norm(currents[i+1]-expected) < 1.E-10*np.linalg.norm(expected)
 
 
 @pytest.mark.coverage

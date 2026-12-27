@@ -760,6 +760,10 @@ class ThinCurr():
         @param fr_limit Frequency limit for calculation (0: none, 1: inductive, 2: resistive)
         @param direct Use direct solver?
         @result Real/Imaginary eddy current response
+
+        @note With `direct=True`, matrices are factored on a GPU if offload is
+          enabled (see `use_gpu` in @ref OpenFUSIONToolkit._core.OFT_env "OFT_env"). One complex matrix of size `(nelems,nelems)`
+          must fit in GPU memory.
         '''
         if fdriver is not None:
             if vdriver is not None:
@@ -803,6 +807,10 @@ class ThinCurr():
         @note Output files (.rst, floops.hist, jumpers.hist) are written to the directory
           specified by setup_io(basepath=...). By default they are written to the current
           working directory.
+
+        @note With `direct=True`, matrices are factored and applied on a GPU if offload is
+          enabled (see `use_gpu` in @ref OpenFUSIONToolkit._core.OFT_env "OFT_env"). Two real matrices of size `(nelems,nelems)`
+          must fit in GPU memory.
         '''
         vec_ic = numpy.zeros((self.nelems,), dtype=numpy.float64)
         if coil_currs is None:

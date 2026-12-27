@@ -12,6 +12,7 @@ import pathlib
 import subprocess
 import numpy as np
 import h5py
+import pytest
 test_dir = os.path.abspath(os.path.dirname(__file__))
 sys.path.append(os.path.abspath(os.path.join(test_dir, '..', '..')))
 import oft_testing
@@ -26,6 +27,9 @@ from OpenFUSIONToolkit.ThinCurr.sensor import save_sensors, circular_flux_loop
 THINCURR_RUN_TYPES = ('td', 'eig', 'fr', 'td_mirnov')
 _oft_env_singleton = None
 
+# Solvers for runs that also support the GPU: iterative, direct (LAPACK), and direct with GPU offload
+DIRECT_FLAGS_GPU = ('F', 'T', pytest.param('GPU', marks=pytest.mark.gpu))
+
 # Circular coils, defined by radius and height in the XML file ('xml') or the mesh file ('mesh'), or converted from
 # point lists by OFT_ThinCurr_mesh_tool ('converted')
 circular_coil_defs = {
@@ -39,7 +43,7 @@ def mp_run(target,args,timeout=180):
     return oft_testing.mp_run(target,args,test_dir,timeout=timeout)
 
 
-def _setup_model(meshfile,jumper_start,nsplit=0):
+def _setup_model(meshfile,jumper_start,nsplit=0,use_gpu=False):
     '''Create a ThinCurr model from `meshfile` and `oft_in.xml` (if present)
 
     With no mesh file, the model is the dummy plate (a single active node), so only the filaments defined in
@@ -47,7 +51,7 @@ def _setup_model(meshfile,jumper_start,nsplit=0):
     '''
     from OpenFUSIONToolkit import OFT_env
     from OpenFUSIONToolkit.ThinCurr import ThinCurr
-    myOFT = OFT_env(nthreads=-1)
+    myOFT = OFT_env(nthreads=-1,use_gpu=use_gpu)
     tw_model = ThinCurr(myOFT)
     if meshfile is None:
         from OpenFUSIONToolkit.ThinCurr.meshing import build_ThinCurr_dummy
@@ -92,7 +96,7 @@ def run_td(meshfile,direct_flag,use_aca,floops,curr_waveform,volt_waveform,lin_t
     '''Time-dependent run recording flux loop signals, optionally checking a reduced model and the output folder'''
     result = True
     try:
-        tw_model = _setup_model(meshfile,jumper_start)
+        tw_model = _setup_model(meshfile,jumper_start,use_gpu=(direct_flag == 'GPU'))
         tw_model.setup_io(basepath=basepath)
         if floops is not None:
             _, _, sensor_obj = tw_model.compute_Msensor('floops.loc')
@@ -111,7 +115,7 @@ def run_td(meshfile,direct_flag,use_aca,floops,curr_waveform,volt_waveform,lin_t
         tw_model.compute_Rmat()
         rst_before = set(glob.glob('pThinCurr_*.rst'))
         hist_before = os.path.exists('floops.hist')
-        tw_model.run_td(2.E-5,200,direct=(direct_flag == 'T'),lin_tol=lin_tol,coil_currs=curr_waveform,coil_volts=volt_waveform,sensor_obj=sensor_obj)
+        tw_model.run_td(2.E-5,200,direct=(direct_flag != 'F'),lin_tol=lin_tol,coil_currs=curr_waveform,coil_volts=volt_waveform,sensor_obj=sensor_obj)
         tw_model.plot_td(200,sensor_obj=sensor_obj)
         if basepath is not None:
             # Output files must be written to basepath, not the working directory
@@ -132,7 +136,7 @@ def run_td(meshfile,direct_flag,use_aca,floops,curr_waveform,volt_waveform,lin_t
                     result = False
         if run_reduced:
             # A reduced model built from the 30 slowest modes must reproduce the 10 slowest decay rates
-            eig_vals, eig_vecs = tw_model.get_eigs(30,direct=(direct_flag == 'T'))
+            eig_vals, eig_vecs = tw_model.get_eigs(30,direct=(direct_flag != 'F'))
             tw_reduced = tw_model.build_reduced_model(eig_vecs, compute_B=True, sensor_obj=sensor_obj, filename='tCurr_reduced.h5')
             eig_vals_r, _ = tw_reduced.get_eigs()
             if np.linalg.norm(eig_vals_r[:10]-eig_vals[:10])/np.linalg.norm(eig_vals[:10]) > 1.E-2:
@@ -178,7 +182,7 @@ def run_eig(meshfile,direct_flag,use_aca,jumper_start,mp_q):
 def run_fr(meshfile,direct_flag,use_aca,freq,fr_limit,floops,jumper_start,hodlr_opts,mp_q):
     '''Flux loop response to the first I-coil driven at `freq`, written to `thincurr_fr.dat`'''
     try:
-        tw_model = _setup_model(meshfile,jumper_start,nsplit=1)
+        tw_model = _setup_model(meshfile,jumper_start,nsplit=1,use_gpu=(direct_flag == 'GPU'))
         tw_model.setup_io()
         if floops is not None:
             Msensor, Msc, _ = tw_model.compute_Msensor('floops.loc')
@@ -191,7 +195,7 @@ def run_fr(meshfile,direct_flag,use_aca,freq,fr_limit,floops,jumper_start,hodlr_
         driver_current = 1.0/mu0
         driver = np.zeros((2,tw_model.nelems))
         driver[0,:] = Mcoil[0,:]*driver_current
-        result = tw_model.compute_freq_response(driver,fr_limit=fr_limit,freq=freq,direct=(direct_flag == 'T'))
+        result = tw_model.compute_freq_response(driver,fr_limit=fr_limit,freq=freq,direct=(direct_flag != 'F'))
         # Sensor signals from wall currents plus the direct (in-phase) coil coupling
         probe_signals = np.dot(result,Msensor)
         probe_signals[0,:] += np.dot(np.r_[driver_current],Msc)
@@ -241,7 +245,10 @@ def ThinCurr_setup(meshfile,run_type,direct_flag,freq=0.0,fr_limit=0,eta=10.0,us
     response), or 'td_mirnov' (time-dependent run recording the sensors in 'floops.loc' to the history file).
     Coils are given as (R, Z) circles, either as polygons or as exact circles (`circular`). With `convert_xml`,
     coils and resistivity are moved from the XML file into the mesh file by OFT_ThinCurr_mesh_tool.
+    `direct_flag` selects the solver, see `DIRECT_FLAGS_GPU` ('GPU' is for 'td' and 'fr' only).
     '''
+    if direct_flag == 'GPU':
+        oft_testing.skip_without_gpu()
     if run_type not in THINCURR_RUN_TYPES:
         raise ValueError("Unknown ThinCurr run type '{0}' (expected one of {1})".format(run_type, ', '.join(THINCURR_RUN_TYPES)))
     nPhi = 180

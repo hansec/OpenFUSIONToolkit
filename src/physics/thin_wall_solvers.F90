@@ -18,8 +18,8 @@ USE oft_base
 USE oft_sort, ONLY: sort_array
 USE oft_io, ONLY: oft_bin_file, hdf5_add_string_attribute
 !
-USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, oft_cvector, oft_matrix, oft_graph
-USE oft_lu, ONLY: oft_lusolver, lapack_cholesky
+USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, oft_cvector, oft_matrix, oft_graph, OFT_ACCESS_READ, OFT_ACCESS_WRITE
+USE oft_lu, ONLY: oft_lusolver, native_dense_cholesky_inv, native_dense_lu_solve
 USE oft_native_la, ONLY: oft_native_dense_matrix, oft_native_dense_cmatrix
 USE oft_deriv_matrices, ONLY: oft_sum_matrix, oft_sum_cmatrix
 USE oft_solver_base, ONLY: oft_solver
@@ -283,7 +283,8 @@ INTEGER(i4), INTENT(in) :: fr_limit !< Frequency limit for calculation (0: none,
 REAL(r8), INTENT(inout) :: driver(:,:) !< Driver voltages (real, imaginary), overwritten with resulting currents [self%nelems,2]
 TYPE(oft_tw_hodlr_op), TARGET, OPTIONAL, INTENT(inout) :: hodlr_op !< HODLR L matrix (optional)
 INTEGER(i4) :: i,j,info
-INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: ipiv
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: rvals
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: fvals
 DOUBLE COMPLEX, POINTER, DIMENSION(:) :: x,b
 TYPE(oft_sum_cmatrix), TARGET :: aca_Fmat
 TYPE(oft_native_dense_cmatrix), TARGET :: dense_Fmat
@@ -327,42 +328,43 @@ ELSE
   dense_Fmat%nr=self%nelems; dense_Fmat%nc=self%nelems
   dense_Fmat%nrg=self%nelems; dense_Fmat%ncg=self%nelems
   ALLOCATE(dense_Fmat%M(self%nelems,self%nelems))
+  dense_Fmat%offload=direct
+  CALL dense_Fmat%borrow_vals(fvals,OFT_ACCESS_WRITE)
+  CALL self%Rmat%borrow_vals(rvals,OFT_ACCESS_READ)
   SELECT CASE(fr_limit)
   CASE(0)
     WRITE(*,'(2A,ES13.5)')oft_indent,'Frequency [Hz] = ',freq
-    dense_Fmat%M=(0.d0,1.d0)*freq*2.d0*pi*self%Lmat
+    fvals=(0.d0,1.d0)*freq*2.d0*pi*self%Lmat
     DO i=1,self%Rmat%nr
       DO j=self%Rmat%kr(i),self%Rmat%kr(i+1)-1
-        dense_Fmat%M(i,self%Rmat%lc(j))=dense_Fmat%M(i,self%Rmat%lc(j)) + self%Rmat%M(j)
+        fvals(i,self%Rmat%lc(j))=fvals(i,self%Rmat%lc(j)) + rvals(j)
       END DO
     END DO
   CASE(1)
     WRITE(*,'(2A)')oft_indent,'Frequency -> Inf (L limit)'
-    dense_Fmat%M=(0.d0,1.d0)*self%Lmat
+    fvals=(0.d0,1.d0)*self%Lmat
   CASE(2)
     WRITE(*,'(2A)')oft_indent,'Frequency -> 0   (R limit)'
-    dense_Fmat%M=(0.d0,0.d0)
+    fvals=(0.d0,0.d0)
     DO i=1,self%Rmat%nr
       DO j=self%Rmat%kr(i),self%Rmat%kr(i+1)-1
-        dense_Fmat%M(i,self%Rmat%lc(j))=dense_Fmat%M(i,self%Rmat%lc(j)) + self%Rmat%M(j)
+        fvals(i,self%Rmat%lc(j))=fvals(i,self%Rmat%lc(j)) + rvals(j)
       END DO
     END DO
   CASE DEFAULT
     CALL oft_abort('Invalid "fr_limit" value (0,1,2)', 'run_fr', __FILE__)
   END SELECT
+  CALL self%Rmat%release_vals(rvals,OFT_ACCESS_READ)
+  CALL dense_Fmat%release_vals(fvals,OFT_ACCESS_WRITE)
 END IF
 !---Solve system
 ALLOCATE(x(self%nelems))
 x=(0.d0,0.d0)
 IF(direct)THEN
-  !---Factor and solve in place (LU is faster than the complex symmetric factorization in threaded LAPACK libraries)
-  ALLOCATE(ipiv(self%nelems))
-  CALL zgetrf(self%nelems,self%nelems,dense_Fmat%M,self%nelems,ipiv,info)
-  IF(info/=0)CALL oft_abort('Matrix factorization failed','frequency_response',__FILE__)
+  !---Factor and solve in place
   x=b
-  CALL zgetrs('N',self%nelems,1,dense_Fmat%M,self%nelems,ipiv,x,self%nelems,info)
-  IF(info/=0)CALL oft_abort('Linear solve failed','frequency_response',__FILE__)
-  DEALLOCATE(ipiv)
+  CALL native_dense_lu_solve(dense_Fmat,1,x,info)
+  IF(info/=0)CALL oft_abort('Matrix factorization failed','frequency_response',__FILE__)
   CALL dense_Fmat%delete()
 ELSE
   NULLIFY(aloc,bloc)
@@ -425,6 +427,36 @@ DEALLOCATE(b,x)
 CALL oft_decrease_indent
 END SUBROUTINE frequency_response
 !---------------------------------------------------------------------------------
+!> Build the inverse of the forward matrix \f$ L + \Delta t R \f$ for the direct time-dependent solver
+!!
+!! The inverse is computed, and stays, on the GPU if offload is enabled.
+!---------------------------------------------------------------------------------
+SUBROUTINE td_build_inverse(self,dt_op,Minv)
+TYPE(tw_type), INTENT(in) :: self !< ThinCurr object
+REAL(r8), INTENT(in) :: dt_op !< Factor for R (timestep, or half of it for Crank-Nicolson)
+TYPE(oft_native_dense_matrix), TARGET, INTENT(inout) :: Minv !< Inverse, must be allocated [self%nelems,self%nelems]
+INTEGER(i4) :: i,j,info
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:) :: rvals
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: vals
+LOGICAL :: pm_save
+!---Build forward matrix (overwritten with inverse)
+CALL Minv%borrow_vals(vals,OFT_ACCESS_WRITE)
+CALL self%Rmat%borrow_vals(rvals,OFT_ACCESS_READ)
+vals=self%Lmat
+DO i=1,self%Rmat%nr
+  DO j=self%Rmat%kr(i),self%Rmat%kr(i+1)-1
+    vals(i,self%Rmat%lc(j))=vals(i,self%Rmat%lc(j)) + dt_op*rvals(j)
+  END DO
+END DO
+CALL self%Rmat%release_vals(rvals,OFT_ACCESS_READ)
+CALL Minv%release_vals(vals,OFT_ACCESS_WRITE)
+WRITE(*,'(2A)')oft_indent,'Starting factorization'
+pm_save=oft_env%pm; oft_env%pm=.TRUE.
+CALL native_dense_cholesky_inv(Minv,info)
+oft_env%pm=pm_save
+IF(info/=0)CALL oft_abort('Matrix factorization failed','td_build_inverse',__FILE__)
+END SUBROUTINE td_build_inverse
+!---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------
 SUBROUTINE run_td_sim(self,times,nsteps,vec,direct,lin_tols,use_cn,nstatus,nplot,sensors,curr_waveform,volt_waveform,sensor_vals,hodlr_op)
@@ -443,7 +475,7 @@ REAL(8), POINTER, INTENT(in) :: volt_waveform(:,:)
 REAL(8), POINTER, INTENT(in) :: sensor_vals(:,:)
 TYPE(oft_tw_hodlr_op), TARGET, OPTIONAL, INTENT(inout) :: hodlr_op !< HODLR L matrix
 !---
-INTEGER(4) :: i,j,k,ntimes_curr,ntimes_volt,ncols,itime,io_unit,neta,face,info,ind1,nits,int_inds(2)
+INTEGER(4) :: i,j,k,ntimes_curr,ntimes_volt,ncols,itime,io_unit,neta,face,ind1,nits,int_inds(2)
 INTEGER(4), ALLOCATABLE, DIMENSION(:) :: its_hist
 REAL(8) :: uu,t,tmp,area,p2,p1,val_prev,dt,dt_old,dt_op,int_facs(2),elapsed_time
 REAL(8), ALLOCATABLE, DIMENSION(:) :: icoil_curr,icoil_dcurr,pcoil_volt,senout,jumpout,eta_check,time_hist,proj_c
@@ -457,7 +489,7 @@ CLASS(oft_solver), POINTER :: linv
 TYPE(oft_tw_hodlr_rbjpre), TARGET :: linv_pre
 TYPE(oft_bin_file) :: floop_hist,jumper_hist
 TYPE(oft_timer) :: solve_timer
-LOGICAL :: exists,volt_full,pm_save
+LOGICAL :: exists,volt_full
 CHARACTER(LEN=4) :: pltnum
 CHARACTER(LEN=15) :: fmt_str
 CHARACTER(LEN=OFT_SLEN) :: hole_jumper_name,rst_file
@@ -520,6 +552,7 @@ ELSE
   Lmat_dense%nr=self%nelems; Lmat_dense%nc=self%nelems
   Lmat_dense%nrg=self%nelems; Lmat_dense%ncg=self%nelems
   Lmat_dense%M=>self%Lmat
+  Lmat_dense%offload=direct
   Lmat=>Lmat_dense
 END IF
 !---Setup backward matrix wrapper
@@ -580,18 +613,8 @@ ELSE
   Minv%nr=self%nelems; Minv%nc=self%nelems
   Minv%nrg=self%nelems; Minv%ncg=self%nelems
   ALLOCATE(Minv%M(Minv%nr,Minv%nr))
-  !---Build forward matrix [L + dt_op*R] (overwritten with inverse)
-  Minv%M=self%Lmat
-  DO i=1,self%Rmat%nr
-    DO j=self%Rmat%kr(i),self%Rmat%kr(i+1)-1
-      Minv%M(i,self%Rmat%lc(j))=Minv%M(i,self%Rmat%lc(j)) + dt_op*self%Rmat%M(j)
-    END DO
-  END DO
-  WRITE(*,'(2A)')oft_indent,'Starting factorization'
-  pm_save=oft_env%pm; oft_env%pm=.TRUE.
-  ! CALL lapack_matinv(Minv%nr,Minv%M,info)
-  CALL lapack_cholesky(Minv%nr,Minv%M,info)
-  oft_env%pm=pm_save
+  Minv%offload=.TRUE.
+  CALL td_build_inverse(self,dt_op,Minv)
 END IF
 !---
 ALLOCATE(vals(self%nelems))
@@ -688,18 +711,7 @@ DO i=1,nsteps
       dt_op = dt
     END IF
     IF(direct)THEN
-      !---Re-build forward matrix [L + dt_op*R] (overwritten with inverse)
-      Minv%M=self%Lmat
-      DO k=1,self%Rmat%nr
-        DO j=self%Rmat%kr(k),self%Rmat%kr(k+1)-1
-          Minv%M(k,self%Rmat%lc(j))=Minv%M(k,self%Rmat%lc(j)) + dt_op*self%Rmat%M(j)
-        END DO
-      END DO
-      WRITE(*,'(2A)')oft_indent,'Starting factorization'
-      pm_save=oft_env%pm; oft_env%pm=.TRUE.
-      ! CALL lapack_matinv(Minv%nr,Minv%M,info)
-      CALL lapack_cholesky(Minv%nr,Minv%M,info)
-      oft_env%pm=pm_save
+      CALL td_build_inverse(self,dt_op,Minv)
     ELSE
       fmat%alam = dt_op ! Update forward matrix timestep
       CALL fmat%assemble(g)
@@ -881,8 +893,10 @@ IF(maxproj>0)THEN
   CALL vtmp2%delete()
   DEALLOCATE(proj_x,proj_ax,proj_q,proj_aq,proj_c,vtmp,vtmp2)
 END IF
+!---L is only borrowed from the ThinCurr object, so remove its device copy but keep the matrix
+IF(.NOT.PRESENT(hodlr_op))CALL Lmat_dense%delete_device()
 IF(direct)THEN
-  DEALLOCATE(minv%m)
+  CALL Minv%delete()
 ELSE
   CALL linv%pre%delete()
   IF(.NOT.PRESENT(hodlr_op))DEALLOCATE(linv%pre)

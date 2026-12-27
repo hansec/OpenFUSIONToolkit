@@ -27,6 +27,13 @@ def env_flag(name):
     return os.environ.get(name, '').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+def skip_without_gpu():
+    '''Skip the running test unless OFT was built with GPU offload. For tests that use the Python interface, as
+    `run_OFT()` detects this by itself'''
+    if not env_flag('OFT_HAVE_GPU'):
+        pytest.skip("Not compiled with GPU offload")
+
+
 def run_command(command, cwd=None):
     pid = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
     outs, errs = pid.communicate()

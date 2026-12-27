@@ -32,7 +32,7 @@ class OFT_env():
             cls.instance = super(OFT_env, cls).__new__(cls)
         return cls.instance
 
-    def __init__(self,debug_level=0,nthreads=2,unique_tempfiles='global',abort_callback=True,quiet=False):
+    def __init__(self,debug_level=0,nthreads=2,unique_tempfiles='global',abort_callback=True,quiet=False,use_gpu=False):
         '''! Initialize OFT runtime object
 
         @param debug_level Level of debug printing (0-3)
@@ -43,6 +43,7 @@ class OFT_env():
         'none': Use non-unique names in local directory; can lead to conflict with multiple instances)
         @param abort_callback Use callback for "graceful" abort
         @param quiet If `True`, do not print OFT environment information on initialization
+        @param use_gpu Offload supported work to a GPU? (requires a build with `OFT_GPU_BACKEND`)
         '''
         ## OS type
         self.os = platform.uname()[0]
@@ -118,6 +119,8 @@ class OFT_env():
                 "meshname": "'none'"
             }
         }
+        if use_gpu:
+            self.oft_in_groups["runtime_options"]["use_gpu"] = "T"
         ## Input filename for execution environment (absolute, so cleanup is unaffected by later changes of directory)
         self.oft_ifile = os.path.abspath(self.unique_tmpfile('oftpyin'))
         # Remove temporary files at exit, including for `multiprocessing` child processes, which

@@ -38,7 +38,7 @@ Physics modules with settings groups:
 | `debug=0`           | Debugging level (0-3) | int |
 | `stack_disabled=F`  | Disable stack functionality | bool |
 | `use_petsc=F`       | Use PETSc linear algebra backend | bool |
-| `use_gpu=F`         | Offload supported work to a GPU (requires a build with `OFT_GPU_BACKEND`) | bool |
+| `use_gpu=F`         | Offload supported work to a GPU (requires a build with `OFT_GPU_BACKEND`, set with `OFT_env(use_gpu=True)` in Python) | bool |
 | `gpu_min_size=0`    | Smallest problem size to offload (eg. number of rows) | int |
 
 # Mesh settings {#doc_input_mesh}

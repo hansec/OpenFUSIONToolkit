@@ -5,7 +5,7 @@
 #------------------------------------------------------------------------------
 # ThinCurr tests: flat plate eigenmodes, time-dependent, and frequency-response cases
 import pytest
-from thincurr_testing import ThinCurr_setup, validate_eigs, validate_fr, validate_td
+from thincurr_testing import DIRECT_FLAGS_GPU, ThinCurr_setup, validate_eigs, validate_fr, validate_td
 from oft_testing import approx_list
 
 
@@ -19,7 +19,7 @@ def test_eig_plate(direct_flag,convert_xml):
     assert validate_eigs(eigs)
 
 
-@pytest.mark.parametrize("direct_flag", ('F', 'T'))
+@pytest.mark.parametrize("direct_flag", DIRECT_FLAGS_GPU)
 @pytest.mark.parametrize("convert_xml", (False, True))
 def test_td_plate(direct_flag,convert_xml):
     '''Time-dependent response of flux loops to a ramped current in a coil above the plate, against reference
@@ -32,7 +32,7 @@ def test_td_plate(direct_flag,convert_xml):
     assert validate_td(sigs_final)
 
 
-@pytest.mark.parametrize("direct_flag", ('F', 'T'))
+@pytest.mark.parametrize("direct_flag", DIRECT_FLAGS_GPU)
 @pytest.mark.parametrize("convert_xml", (False, True))
 def test_fr_plate(direct_flag,convert_xml):
     '''Frequency response at 5 kHz of flux loops to a coil above the plate, against reference signals'''
@@ -44,7 +44,7 @@ def test_fr_plate(direct_flag,convert_xml):
     assert validate_fr(fr_real, fr_imag)
 
 
-@pytest.mark.parametrize("direct_flag", ('F', 'T'))
+@pytest.mark.parametrize("direct_flag", DIRECT_FLAGS_GPU)
 @pytest.mark.parametrize("convert_xml", (False, True))
 def test_td_plate_volt(direct_flag,convert_xml):
     '''Time-dependent response to a voltage-driven coil above the plate, including the recorded coil current'''

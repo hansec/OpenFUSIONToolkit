@@ -5,7 +5,7 @@
 #------------------------------------------------------------------------------
 # ThinCurr tests: passive filament (vcoil-only) model eigenmodes, time-dependent, and frequency-response cases
 import pytest
-from thincurr_testing import ThinCurr_setup, validate_eigs, validate_fr, validate_td
+from thincurr_testing import DIRECT_FLAGS_GPU, ThinCurr_setup, validate_eigs, validate_fr, validate_td
 from oft_testing import approx_list
 
 
@@ -32,7 +32,7 @@ def test_eig_passive_circular(direct_flag):
 
 
 @pytest.mark.coverage
-@pytest.mark.parametrize("direct_flag", ('F', 'T'))
+@pytest.mark.parametrize("direct_flag", DIRECT_FLAGS_GPU)
 def test_td_passive(direct_flag):
     '''Time-dependent response of flux loops to a ramped coil coupled to a passive filament'''
     sigs_final = approx_list([4.E-3], rel=1.E-8) +  approx_list((7.938330E-4, 8.069765E-4), rel=1.E-3)
@@ -45,7 +45,7 @@ def test_td_passive(direct_flag):
 
 
 @pytest.mark.coverage
-@pytest.mark.parametrize("direct_flag", ('F', 'T'))
+@pytest.mark.parametrize("direct_flag", DIRECT_FLAGS_GPU)
 def test_fr_passive(direct_flag):
     '''Frequency response at 5 kHz of flux loops to a coil coupled to a passive filament'''
     fr_real = approx_list((1.844588E-1, 1.917030E-1), rel=1.E-4)
@@ -58,7 +58,7 @@ def test_fr_passive(direct_flag):
 
 
 @pytest.mark.coverage
-@pytest.mark.parametrize("direct_flag", ('F', 'T'))
+@pytest.mark.parametrize("direct_flag", DIRECT_FLAGS_GPU)
 def test_td_passive_volt(direct_flag):
     '''Time-dependent response to one voltage-driven filament coupled to a passive one, including both currents'''
     sigs_final = approx_list([4.E-3], rel=1.E-8) +  approx_list((4.296507E-4, 4.366419E-4), rel=1.E-3)

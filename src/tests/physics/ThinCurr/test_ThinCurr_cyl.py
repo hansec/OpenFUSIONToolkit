@@ -5,7 +5,7 @@
 #------------------------------------------------------------------------------
 # ThinCurr tests: cylinder eigenmodes, time-dependent, and frequency-response cases
 import pytest
-from thincurr_testing import ThinCurr_setup, circular_coil_defs, validate_eigs, validate_fr, validate_td
+from thincurr_testing import DIRECT_FLAGS_GPU, ThinCurr_setup, circular_coil_defs, validate_eigs, validate_fr, validate_td
 from oft_testing import approx_list
 
 
@@ -19,7 +19,7 @@ def test_eig_cyl(direct_flag,convert_xml):
     assert validate_eigs(eigs)
 
 
-@pytest.mark.parametrize("direct_flag", ('F', 'T'))
+@pytest.mark.parametrize("direct_flag", DIRECT_FLAGS_GPU)
 @pytest.mark.parametrize("convert_xml", (False, True))
 def test_td_cyl(direct_flag,convert_xml):
     '''Time-dependent flux loop signals and jumper currents driven by a pair of ramped coils around the cylinder'''
@@ -33,7 +33,7 @@ def test_td_cyl(direct_flag,convert_xml):
     assert validate_td(sigs_final,jumpers_final)
 
 
-@pytest.mark.parametrize("direct_flag", ('F', 'T'))
+@pytest.mark.parametrize("direct_flag", DIRECT_FLAGS_GPU)
 @pytest.mark.parametrize("convert_xml", (False, True))
 def test_fr_cyl(direct_flag,convert_xml):
     '''Frequency response at 5 kHz of flux loops to a pair of coils around the cylinder'''
@@ -46,7 +46,7 @@ def test_fr_cyl(direct_flag,convert_xml):
     assert validate_fr(fr_real, fr_imag)
 
 
-@pytest.mark.parametrize("direct_flag", ('F', 'T'))
+@pytest.mark.parametrize("direct_flag", DIRECT_FLAGS_GPU)
 @pytest.mark.parametrize("convert_xml", (False, True))
 def test_td_cyl_volt(direct_flag,convert_xml):
     '''Time-dependent response to a pair of voltage-driven coils around the cylinder, including the recorded jumper
@@ -61,7 +61,7 @@ def test_td_cyl_volt(direct_flag,convert_xml):
     assert validate_td(sigs_final,jumpers_final)
 
 
-@pytest.mark.parametrize("direct_flag", ('F', 'T'))
+@pytest.mark.parametrize("direct_flag", DIRECT_FLAGS_GPU)
 @pytest.mark.parametrize("coil_def", ('xml', 'mesh', 'converted'))
 def test_td_cyl_volt_circular(direct_flag,coil_def):
     '''Voltage-driven coil case with exact circular coils defined in XML, in the mesh file, or converted from point
