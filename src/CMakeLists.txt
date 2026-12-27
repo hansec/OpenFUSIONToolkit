@@ -328,7 +328,7 @@ if( OFT_GPU_BACKEND STREQUAL "nvidia" )
   set( CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OFT_GPU_FLAGS}" )
   set( CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OFT_GPU_FLAGS}" )
   # CUDA libraries of the compiler, which also finds their headers
-  set( EXT_LIBS "-cudalib=cusparse" ${EXT_LIBS} )
+  set( EXT_LIBS "-cudalib=cusparse,cublas" ${EXT_LIBS} )
 endif()
 # Use fPIC when building shared library
 if(OFT_BUILD_PYTHON)

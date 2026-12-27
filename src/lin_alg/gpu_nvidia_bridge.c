@@ -3,8 +3,8 @@
 *
 * SPDX-License-Identifier: LGPL-3.0-only
 *------------------------------------------------------------------------------
-* NVIDIA library interface for GPU offload: sparse products (cuSPARSE). Fortran interfaces are
-* in gpu_lib.F90, which is the only caller.
+* NVIDIA library interface for GPU offload: sparse products (cuSPARSE) and dense products
+* (cuBLAS). Fortran interfaces are in gpu_lib.F90, which is the only caller.
 *
 * All arrays are device addresses, unless noted. Every function waits for completion before
 * returning. Calls are serialized by the caller, as they share one set of library handles.
@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <cuda_runtime.h>
 #include <cusparse.h>
+#include <cublas_v2.h>
 
 /* Return values, translated to messages by `gpu_lib_error` in gpu_lib.F90 */
 #define INFO_OK 0
@@ -25,6 +26,7 @@
 
 static int lib_device = -1; /* Device of the handles below */
 static cusparseHandle_t h_sparse = NULL;
+static cublasHandle_t h_blas = NULL;
 
 static int cuda_error(cudaError_t err, const char *what) {
     size_t avail = 0, total = 0;
@@ -42,6 +44,12 @@ static int sparse_error(cusparseStatus_t err, const char *what) {
     fprintf(stderr, "cuSPARSE: %s failed: %s\n", what, cusparseGetErrorString(err));
     return err == CUSPARSE_STATUS_ALLOC_FAILED || err == CUSPARSE_STATUS_INSUFFICIENT_RESOURCES ?
         INFO_NO_MEMORY : INFO_FAILED;
+}
+
+static int blas_error(cublasStatus_t err, const char *what) {
+    if ( err == CUBLAS_STATUS_SUCCESS ) return INFO_OK;
+    fprintf(stderr, "cuBLAS: %s failed: %s\n", what, cublasGetStatusString(err));
+    return err == CUBLAS_STATUS_ALLOC_FAILED ? INFO_NO_MEMORY : INFO_FAILED;
 }
 
 /* Wait for all library calls, which use the default stream of the device */
@@ -142,5 +150,66 @@ void oft_gpu_csr_free_c(void **handle) {
     }
     free(p);
     *handle = NULL;
+}
+
+/*-----------------------------------------------------------------------------
+* Dense products
+*----------------------------------------------------------------------------*/
+
+static int setup_blas(int device) {
+    TRY( setup(device) );
+    if ( !h_blas ) TRY( blas_error(cublasCreate(&h_blas), "setup") );
+    return INFO_OK;
+}
+
+/* Product C = op(A)*op(B), where C is m by n and the other dimension of op(A) and op(B) is k */
+static int gemm(int cmplx, int transa, int transb, int m, int n, int k, const void *a, int lda,
+                const void *b, int ldb, void *c, int ldc) {
+    const cublasOperation_t opa = transa ? CUBLAS_OP_T : CUBLAS_OP_N, opb = transb ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const int rows = transa ? k : m, cols = transa ? m : k;
+    const double rone = 1.0, rzero = 0.0;
+    const cuDoubleComplex cone = {1.0, 0.0}, czero = {0.0, 0.0};
+    if ( n == 1 && !transb ) {
+        if ( cmplx ) return blas_error(cublasZgemv(h_blas, opa, rows, cols, &cone, a, lda, b, 1, &czero, c, 1), "zgemv");
+        return blas_error(cublasDgemv(h_blas, opa, rows, cols, &rone, a, lda, b, 1, &rzero, c, 1), "dgemv");
+    }
+    if ( cmplx ) return blas_error(cublasZgemm(h_blas, opa, opb, m, n, k, &cone, a, lda, b, ldb, &czero, c, ldc), "zgemm");
+    return blas_error(cublasDgemm(h_blas, opa, opb, m, n, k, &rone, a, lda, b, ldb, &rzero, c, ldc), "dgemm");
+}
+
+/* Products Y = A*X or Y = A^T*X of an nr by nc matrix with nrhs vectors. The result is complex if
+*  the matrix (cmat) or the vectors (cvec) are. Complex values are pairs of real values, so most
+*  mixed products are real products with other dimensions */
+int oft_gpu_dense_mult_c(int device, int cmat, int cvec, int trans, int nr, int nc, int nrhs,
+                         const void *a, const void *x, void *y) {
+    const int nx = trans ? nr : nc, ny = trans ? nc : nr;
+    int i, ierr = INFO_OK;
+    TRY( setup_blas(device) );
+    if ( cmat == cvec ) {
+        ierr = gemm(cmat, trans, 0, ny, nrhs, nx, a, nr, x, nx, y, ny);
+    } else if ( cvec ) {
+        /* Each vector is a real 2 by nx matrix, Y^T = X^T*op(A)^T */
+        for ( i = 0; i < nrhs && !ierr; i++ )
+            ierr = gemm(0, 0, !trans, 2, ny, nx, (const double *)x + 2*(size_t)nx*i, 2, a, nr,
+                        (double *)y + 2*(size_t)ny*i, 2);
+    } else if ( !trans ) {
+        /* The matrix is a real 2*nr by nc matrix */
+        ierr = gemm(0, 0, 0, 2*nr, nrhs, nc, a, 2*nr, x, nc, y, 2*nr);
+    } else {
+        /* Use complex copies of the vectors */
+        void *xc = NULL;
+        const size_t nbytes = 2*sizeof(double)*(size_t)nx*(size_t)nrhs;
+        TRY( cuda_error(cudaMalloc(&xc, nbytes), "work space allocation") );
+        ierr = cuda_error(cudaMemset(xc, 0, nbytes), "work space setup");
+        for ( i = 0; i < nrhs && !ierr; i++ )
+            ierr = blas_error(cublasDcopy(h_blas, nx, (const double *)x + (size_t)nx*i, 1,
+                (double *)xc + 2*(size_t)nx*i, 2), "dcopy");
+        if ( !ierr ) ierr = gemm(1, 1, 0, ny, nrhs, nx, a, nr, xc, nx, y, ny);
+        if ( !ierr ) ierr = finish("dense product");
+        cudaFree(xc);
+        return ierr;
+    }
+    if ( !ierr ) ierr = finish("dense product");
+    return ierr;
 }
 #endif

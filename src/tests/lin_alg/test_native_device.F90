@@ -419,7 +419,11 @@ END SUBROUTINE test_mixed_matrices
 ! Products of dense matrices with vectors of the other type
 SUBROUTINE test_mixed_dense
 INTEGER(i4), PARAMETER :: n=20
-INTEGER(i4) :: i,j,iop,k
+INTEGER(i4) :: i,j,iop,k,idev
+REAL(r8) :: xs(n,3)
+COMPLEX(c8) :: cxs(n,3),ys(n,3),ysr(n,3)
+REAL(r8), POINTER, CONTIGUOUS :: xl(:)
+COMPLEX(c8), POINTER, CONTIGUOUS :: cxl(:)
 TYPE(oft_native_dense_matrix), TARGET :: a
 TYPE(oft_native_dense_cmatrix), TARGET :: b
 TYPE(oft_seam), TARGET :: seam
@@ -435,6 +439,7 @@ ALLOCATE(a%M(n,n),b%M(n,n))
 CALL vec%new(x); CALL vec%new(xr); CALL vec%new(cx); CALL vec%new(cxr); CALL vec%new(y); CALL vec%new(yr)
 CALL put_r(x,xr,1,0)
 CALL put_c(cx,cxr,2,0)
+DO idev=0,MERGE(1,0,oft_env%use_gpu) ! Products on the host, then on the device
 DO iop=1,4
   DO k=1,2 ! With stale host values, then with current values
     CALL a%borrow_vals(va,OFT_ACCESS_WRITE)
@@ -453,6 +458,8 @@ DO iop=1,4
       CALL b%borrow_device(vb,OFT_ACCESS_READWRITE)
       CALL b%release_device(vb,OFT_ACCESS_READWRITE)
     END IF
+    a%offload=(idev==1).AND.(k==1)
+    b%offload=a%offload
     SELECT CASE(iop+4*(k-1))
     CASE(1)
       CALL a%apply(cx,y)
@@ -472,7 +479,38 @@ DO iop=1,4
       CALL b%applyt(xr,yr)
     END SELECT
   END DO
-  CALL compare_c(y,yr,'mixed dense product')
+  CALL compare_c(y,yr,'mixed dense product',rounding=(idev==1))
+END DO
+!---Several vectors, compared with products of the matrix values
+CALL xr%borrow_local(xl,OFT_ACCESS_READ)
+CALL cxr%borrow_local(cxl,OFT_ACCESS_READ)
+DO i=1,3
+  xs(:,i)=xl*i
+  cxs(:,i)=cxl-1.d0*i
+END DO
+CALL xr%release_local(xl,OFT_ACCESS_READ,.FALSE.)
+CALL cxr%release_local(cxl,OFT_ACCESS_READ,.FALSE.)
+a%offload=(idev==1)
+b%offload=(idev==1)
+DO iop=1,4
+  CALL a%sync_host
+  CALL b%sync_host
+  SELECT CASE(iop)
+  CASE(1)
+    CALL a%apply_multi(3,cxs,ys)
+    ysr=MATMUL(a%M,cxs)
+  CASE(2)
+    CALL a%apply_multi(3,cxs,ys,trans=.TRUE.)
+    ysr=MATMUL(TRANSPOSE(a%M),cxs)
+  CASE(3)
+    CALL b%apply_multi(3,xs,ys)
+    ysr=MATMUL(b%M,xs)
+  CASE(4)
+    CALL b%apply_multi(3,xs,ys,trans=.TRUE.)
+    ysr=MATMUL(TRANSPOSE(b%M),xs)
+  END SELECT
+  CALL check(MAXVAL(ABS(ys-ysr))<=1.d-13*MAXVAL(ABS(ysr)),'mixed dense products with several vectors')
+END DO
 END DO
 CALL a%delete; CALL b%delete
 CALL x%delete; CALL xr%delete; CALL cx%delete; CALL cxr%delete; CALL y%delete; CALL yr%delete

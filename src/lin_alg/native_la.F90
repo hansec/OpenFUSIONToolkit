@@ -55,7 +55,7 @@ USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, oft_cvector, oft_cvector_ptr,
   OFT_ACCESS_READWRITE, OFT_ACCESS_ACCUMULATE
 USE oft_native_kernels
 USE oft_native_kernels_dev
-USE oft_gpu_lib, ONLY: gpu_csr_plan, gpu_csr_matvec, gpu_csr_free, gpu_lib_error
+USE oft_gpu_lib, ONLY: gpu_csr_plan, gpu_csr_matvec, gpu_csr_free, gpu_dense_mult, gpu_lib_error
 USE oft_scatter, ONLY: oft_scatter_plan, scatter_plan_setup_local, scatter_plan_delete, scatter_local, &
   OFT_SCATTER_INSERT, OFT_SCATTER_ADD
 IMPLICIT NONE
@@ -405,6 +405,7 @@ end type oft_native_submatrix
 !> Native dense matrix implementation
 !---------------------------------------------------------------------------------
 type, public, extends(oft_matrix) :: oft_native_dense_matrix
+  LOGICAL :: offload = .FALSE. !< Run products on the GPU, if enabled and `nr` is large enough (see @ref oft_device::oft_dev_use "oft_dev_use")?
   real(r8), pointer, CONTIGUOUS, DIMENSION(:,:) :: M => NULL() !< Matrix values
   TYPE(oft_dev_array), PRIVATE :: dev_M !< Device copy of `M`
 contains
@@ -412,6 +413,10 @@ contains
   procedure :: apply_complex => dense_mat_apply_cvec
   procedure :: applyt_real => dense_mat_applyt_vec
   procedure :: applyt_complex => dense_mat_applyt_cvec
+  !> Apply matrix, or its transpose, to several vectors stored as columns of an array
+  GENERIC :: apply_multi => apply_multi_real, apply_multi_complex
+  PROCEDURE :: apply_multi_real => dense_mat_apply_multi_rvec
+  PROCEDURE :: apply_multi_complex => dense_mat_apply_multi_cvec
   !> Set values of the matrix
   procedure :: set_values => dense_mat_set_values
   !> Add values to the matrix
@@ -443,6 +448,7 @@ end type oft_native_dense_matrix
 !> Native dense complex matrix implementation
 !---------------------------------------------------------------------------------
 type, public, extends(oft_cmatrix) :: oft_native_dense_cmatrix
+  LOGICAL :: offload = .FALSE. !< Run products on the GPU, if enabled and `nr` is large enough (see @ref oft_device::oft_dev_use "oft_dev_use")?
   complex(c8), pointer, CONTIGUOUS, DIMENSION(:,:) :: M => NULL() !< Matrix values
   TYPE(oft_dev_array), PRIVATE :: dev_M !< Device copy of `M`
 contains
@@ -450,6 +456,10 @@ contains
   procedure :: apply_complex => dense_cmat_apply_cvec
   procedure :: applyt_real => dense_cmat_applyt_vec
   procedure :: applyt_complex => dense_cmat_applyt_cvec
+  !> Apply matrix, or its transpose, to several vectors stored as columns of an array
+  GENERIC :: apply_multi => apply_multi_real, apply_multi_complex
+  PROCEDURE :: apply_multi_real => dense_cmat_apply_multi_rvec
+  PROCEDURE :: apply_multi_complex => dense_cmat_apply_multi_cvec
   !> Set values of the matrix
   procedure :: set_values => dense_cmat_set_values
   !> Add values to the matrix
@@ -518,7 +528,7 @@ INTERFACE mat_apply_dev
   MODULE PROCEDURE cmat_apply_dev_rvec
   MODULE PROCEDURE cmat_apply_dev_cvec
 END INTERFACE mat_apply_dev
-!> Use the GPU vendor's library for sparse products (otherwise @ref oft_native_kernels_dev, eg. to check results)?
+!> Use the GPU vendor's library for products with CSR matrices (otherwise @ref oft_native_kernels_dev, eg. to check results)?
 LOGICAL, PUBLIC :: native_dev_use_lib = .TRUE.
 !> Number of native CRS patterns currently allocated (for diagnostics and testing)
 INTEGER(i4), PUBLIC, PROTECTED :: native_pattern_live = 0
@@ -4784,6 +4794,123 @@ IF(ASSOCIATED(self%color))DEALLOCATE(self%color)
 DEBUG_STACK_POP
 end subroutine cmat_delete
 !---------------------------------------------------------------------------------
+!> Products of a real dense matrix with real vectors on the device
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_mat_apply_dev_rvec(self,trans,nrhs,nx,ny,x,y)
+CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
+LOGICAL, INTENT(in) :: trans !< Use transposed matrix?
+INTEGER(i4), INTENT(in) :: nrhs !< Number of vectors
+INTEGER(i4), INTENT(in) :: nx !< Size of source vectors
+INTEGER(i4), INTENT(in) :: ny !< Size of results
+REAL(r8), INTENT(in) :: x(nx,nrhs) !< Source vectors, for device kernels [nx,nrhs]
+REAL(r8), INTENT(inout) :: y(ny,nrhs) !< Results, for device kernels [ny,nrhs]
+INTEGER(i4) :: ierr
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: vals
+CALL self%borrow_device(vals,OFT_ACCESS_READ)
+CALL gpu_dense_mult(trans,self%nr,self%nc,nrhs,vals,x,y,ierr)
+IF(ierr/=0)CALL oft_abort(TRIM(gpu_lib_error(ierr)),'dense_mat_apply_dev_rvec',__FILE__)
+CALL self%release_device(vals,OFT_ACCESS_READ)
+END SUBROUTINE dense_mat_apply_dev_rvec
+!---------------------------------------------------------------------------------
+!> Products of a real dense matrix with complex vectors on the device
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_mat_apply_dev_cvec(self,trans,nrhs,nx,ny,x,y)
+CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
+LOGICAL, INTENT(in) :: trans !< Use transposed matrix?
+INTEGER(i4), INTENT(in) :: nrhs !< Number of vectors
+INTEGER(i4), INTENT(in) :: nx !< Size of source vectors
+INTEGER(i4), INTENT(in) :: ny !< Size of results
+COMPLEX(c8), INTENT(in) :: x(nx,nrhs) !< Source vectors, for device kernels [nx,nrhs]
+COMPLEX(c8), INTENT(inout) :: y(ny,nrhs) !< Results, for device kernels [ny,nrhs]
+INTEGER(i4) :: ierr
+REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: vals
+CALL self%borrow_device(vals,OFT_ACCESS_READ)
+CALL gpu_dense_mult(trans,self%nr,self%nc,nrhs,vals,x,y,ierr)
+IF(ierr/=0)CALL oft_abort(TRIM(gpu_lib_error(ierr)),'dense_mat_apply_dev_cvec',__FILE__)
+CALL self%release_device(vals,OFT_ACCESS_READ)
+END SUBROUTINE dense_mat_apply_dev_cvec
+!---------------------------------------------------------------------------------
+!> Apply the matrix, or its transpose, to several real vectors
+!!
+!! y = self * x, or y = self^T * x, where the vectors are the columns of `x` and `y`. No values
+!! are exchanged between processes. With offload, arrays that are already on the device are used
+!! and updated there.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_mat_apply_multi_rvec(self,nrhs,x,y,trans)
+CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
+INTEGER(i4), INTENT(in) :: nrhs !< Number of vectors
+REAL(r8), CONTIGUOUS, INTENT(in) :: x(:,:) !< Source vectors [nc,nrhs], or [nr,nrhs] if `trans`
+REAL(r8), CONTIGUOUS, INTENT(inout) :: y(:,:) !< Results [nr,nrhs], or [nc,nrhs] if `trans`
+LOGICAL, OPTIONAL, INTENT(in) :: trans !< Use transposed matrix? (optional)
+INTEGER(i4) :: nx,ny
+#ifndef BLAS_THREADED
+INTEGER(i4) :: i
+#endif
+LOGICAL :: use_trans
+DEBUG_STACK_PUSH
+use_trans=.FALSE.
+IF(PRESENT(trans))use_trans=trans
+nx=MERGE(self%nr,self%nc,use_trans)
+ny=MERGE(self%nc,self%nr,use_trans)
+IF((SIZE(x,DIM=1)/=nx).OR.(SIZE(y,DIM=1)/=ny))CALL oft_abort('Vector size does not match matrix', &
+  'dense_mat_apply_multi_rvec',__FILE__)
+IF(MIN(SIZE(x,DIM=2),SIZE(y,DIM=2))<nrhs)CALL oft_abort('Not enough vectors','dense_mat_apply_multi_rvec',__FILE__)
+IF(self%offload.AND.(self%nc>0).AND.(nrhs>0).AND.oft_dev_use(self%nr))THEN
+  CALL dense_mat_apply_dev_rvec(self,use_trans,nrhs,nx,ny,x,y)
+ELSE
+  CALL oft_dev_to_host(self%dev_M)
+#ifdef BLAS_THREADED
+  CALL dgemm(MERGE('T','N',use_trans),'N',ny,nrhs,nx,1.d0,self%M,self%nr,x,nx,0.d0,y,ny)
+#else
+  DO i=1,nrhs
+    IF(use_trans)THEN
+      CALL nk_dense_matvect(self%nr,self%nc,self%M,x(:,i),y(:,i))
+    ELSE
+      CALL nk_dense_matvec(self%nr,self%nc,self%M,x(:,i),y(:,i))
+    END IF
+  END DO
+#endif
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE dense_mat_apply_multi_rvec
+!---------------------------------------------------------------------------------
+!> Apply the matrix, or its transpose, to several complex vectors
+!!
+!! y = self * x, or y = self^T * x, where the vectors are the columns of `x` and `y`. No values
+!! are exchanged between processes. With offload, arrays that are already on the device are used
+!! and updated there.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_mat_apply_multi_cvec(self,nrhs,x,y,trans)
+CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
+INTEGER(i4), INTENT(in) :: nrhs !< Number of vectors
+COMPLEX(c8), CONTIGUOUS, INTENT(in) :: x(:,:) !< Source vectors [nc,nrhs], or [nr,nrhs] if `trans`
+COMPLEX(c8), CONTIGUOUS, INTENT(inout) :: y(:,:) !< Results [nr,nrhs], or [nc,nrhs] if `trans`
+LOGICAL, OPTIONAL, INTENT(in) :: trans !< Use transposed matrix? (optional)
+INTEGER(i4) :: i,nx,ny
+LOGICAL :: use_trans
+DEBUG_STACK_PUSH
+use_trans=.FALSE.
+IF(PRESENT(trans))use_trans=trans
+nx=MERGE(self%nr,self%nc,use_trans)
+ny=MERGE(self%nc,self%nr,use_trans)
+IF((SIZE(x,DIM=1)/=nx).OR.(SIZE(y,DIM=1)/=ny))CALL oft_abort('Vector size does not match matrix', &
+  'dense_mat_apply_multi_cvec',__FILE__)
+IF(MIN(SIZE(x,DIM=2),SIZE(y,DIM=2))<nrhs)CALL oft_abort('Not enough vectors','dense_mat_apply_multi_cvec',__FILE__)
+IF(self%offload.AND.(self%nc>0).AND.(nrhs>0).AND.oft_dev_use(self%nr))THEN
+  CALL dense_mat_apply_dev_cvec(self,use_trans,nrhs,nx,ny,x,y)
+ELSE
+  CALL oft_dev_to_host(self%dev_M)
+  DO i=1,nrhs
+    IF(use_trans)THEN
+      CALL nk_dense_matvect(self%nr,self%nc,self%M,x(:,i),y(:,i))
+    ELSE
+      CALL nk_dense_matvec(self%nr,self%nc,self%M,x(:,i),y(:,i))
+    END IF
+  END DO
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE dense_mat_apply_multi_cvec
+!---------------------------------------------------------------------------------
 !> Apply the matrix to a field.
 !!
 !! b = self * a
@@ -4793,14 +4920,24 @@ CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
 class(oft_vector), target, intent(inout) :: a !< Source field
 class(oft_vector), intent(inout) :: b !< Result of matrix product
 real(r8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
+LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_M)
-NULLIFY(avals,bvals)
-CALL a%get_local(avals)
-CALL b%get_local(bvals)
-CALL nk_dense_matvec(self%nr,self%nc,self%M,avals,bvals)
-CALL b%restore_local(bvals)
-DEALLOCATE(avals,bvals)
+IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+  copied(1)=native_get_vals(a,avals,device=.TRUE.)
+  copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
+  CALL dense_mat_apply_dev_rvec(self,.FALSE.,1,self%nc,self%nr,avals,bvals)
+  IF(copied(1))DEALLOCATE(avals)
+  CALL native_put_vals(b,bvals,copied(2),device=.TRUE.)
+  CALL b%stitch(0)
+ELSE
+  CALL oft_dev_to_host(self%dev_M)
+  NULLIFY(avals,bvals)
+  CALL a%get_local(avals)
+  CALL b%get_local(bvals)
+  CALL nk_dense_matvec(self%nr,self%nc,self%M,avals,bvals)
+  CALL b%restore_local(bvals)
+  DEALLOCATE(avals,bvals)
+END IF
 DEBUG_STACK_POP
 end subroutine dense_mat_apply_vec
 !---------------------------------------------------------------------------------
@@ -4813,14 +4950,24 @@ CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
 class(oft_cvector), target, intent(inout) :: a !< Source field
 class(oft_cvector), intent(inout) :: b !< Result of matrix product
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
+LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_M)
-NULLIFY(avals,bvals)
-CALL a%get_local(avals)
-CALL b%get_local(bvals)
-CALL nk_dense_matvec(self%nr,self%nc,self%M,avals,bvals)
-CALL b%restore_local(bvals)
-DEALLOCATE(avals,bvals)
+IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+  copied(1)=native_get_vals(a,avals,device=.TRUE.)
+  copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
+  CALL dense_mat_apply_dev_cvec(self,.FALSE.,1,self%nc,self%nr,avals,bvals)
+  IF(copied(1))DEALLOCATE(avals)
+  CALL native_put_vals(b,bvals,copied(2),device=.TRUE.)
+  CALL b%stitch(0)
+ELSE
+  CALL oft_dev_to_host(self%dev_M)
+  NULLIFY(avals,bvals)
+  CALL a%get_local(avals)
+  CALL b%get_local(bvals)
+  CALL nk_dense_matvec(self%nr,self%nc,self%M,avals,bvals)
+  CALL b%restore_local(bvals)
+  DEALLOCATE(avals,bvals)
+END IF
 DEBUG_STACK_POP
 end subroutine dense_mat_apply_cvec
 !---------------------------------------------------------------------------------
@@ -4833,14 +4980,24 @@ CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
 class(oft_vector), target, intent(inout) :: a !< Source field
 class(oft_vector), intent(inout) :: b !< Result of matrix product
 real(r8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
+LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_M)
-NULLIFY(avals,bvals)
-CALL a%get_local(avals)
-CALL b%get_local(bvals)
-CALL nk_dense_matvect(self%nr,self%nc,self%M,avals,bvals)
-CALL b%restore_local(bvals)
-DEALLOCATE(avals,bvals)
+IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+  copied(1)=native_get_vals(a,avals,device=.TRUE.)
+  copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
+  CALL dense_mat_apply_dev_rvec(self,.TRUE.,1,self%nr,self%nc,avals,bvals)
+  IF(copied(1))DEALLOCATE(avals)
+  CALL native_put_vals(b,bvals,copied(2),device=.TRUE.)
+  CALL b%stitch(0)
+ELSE
+  CALL oft_dev_to_host(self%dev_M)
+  NULLIFY(avals,bvals)
+  CALL a%get_local(avals)
+  CALL b%get_local(bvals)
+  CALL nk_dense_matvect(self%nr,self%nc,self%M,avals,bvals)
+  CALL b%restore_local(bvals)
+  DEALLOCATE(avals,bvals)
+END IF
 DEBUG_STACK_POP
 end subroutine dense_mat_applyt_vec
 !---------------------------------------------------------------------------------
@@ -4853,14 +5010,24 @@ CLASS(oft_native_dense_matrix), INTENT(inout) :: self !< Matrix object
 class(oft_cvector), target, intent(inout) :: a !< Source field
 class(oft_cvector), intent(inout) :: b !< Result of matrix product
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
+LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_M)
-NULLIFY(avals,bvals)
-CALL a%get_local(avals)
-CALL b%get_local(bvals)
-CALL nk_dense_matvect(self%nr,self%nc,self%M,avals,bvals)
-CALL b%restore_local(bvals)
-DEALLOCATE(avals,bvals)
+IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+  copied(1)=native_get_vals(a,avals,device=.TRUE.)
+  copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
+  CALL dense_mat_apply_dev_cvec(self,.TRUE.,1,self%nr,self%nc,avals,bvals)
+  IF(copied(1))DEALLOCATE(avals)
+  CALL native_put_vals(b,bvals,copied(2),device=.TRUE.)
+  CALL b%stitch(0)
+ELSE
+  CALL oft_dev_to_host(self%dev_M)
+  NULLIFY(avals,bvals)
+  CALL a%get_local(avals)
+  CALL b%get_local(bvals)
+  CALL nk_dense_matvect(self%nr,self%nc,self%M,avals,bvals)
+  CALL b%restore_local(bvals)
+  DEALLOCATE(avals,bvals)
+END IF
 DEBUG_STACK_POP
 end subroutine dense_mat_applyt_cvec
 !---------------------------------------------------------------------------------
@@ -5078,7 +5245,7 @@ DEBUG_STACK_PUSH
 CALL native_check_mode(mode,'dense_mat_borrow_device')
 !$omp critical (native_dev_create)
 IF(.NOT.self%dev_M%enabled)THEN
-  tmp(1:SIZE(self%M))=>self%M
+  tmp(1:SIZE(self%M,KIND=i8))=>self%M ! May have more entries than fit in 4-byte integers
   CALL oft_dev_create(self%dev_M,tmp)
 END IF
 !$omp end critical (native_dev_create)
@@ -5134,6 +5301,123 @@ END IF
 DEBUG_STACK_POP
 end subroutine dense_mat_delete
 !---------------------------------------------------------------------------------
+!> Products of a complex dense matrix with real vectors on the device
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_cmat_apply_dev_rvec(self,trans,nrhs,nx,ny,x,y)
+CLASS(oft_native_dense_cmatrix), INTENT(inout) :: self !< Matrix object
+LOGICAL, INTENT(in) :: trans !< Use transposed matrix?
+INTEGER(i4), INTENT(in) :: nrhs !< Number of vectors
+INTEGER(i4), INTENT(in) :: nx !< Size of source vectors
+INTEGER(i4), INTENT(in) :: ny !< Size of results
+REAL(r8), INTENT(in) :: x(nx,nrhs) !< Source vectors, for device kernels [nx,nrhs]
+COMPLEX(c8), INTENT(inout) :: y(ny,nrhs) !< Results, for device kernels [ny,nrhs]
+INTEGER(i4) :: ierr
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: vals
+CALL self%borrow_device(vals,OFT_ACCESS_READ)
+CALL gpu_dense_mult(trans,self%nr,self%nc,nrhs,vals,x,y,ierr)
+IF(ierr/=0)CALL oft_abort(TRIM(gpu_lib_error(ierr)),'dense_cmat_apply_dev_rvec',__FILE__)
+CALL self%release_device(vals,OFT_ACCESS_READ)
+END SUBROUTINE dense_cmat_apply_dev_rvec
+!---------------------------------------------------------------------------------
+!> Products of a complex dense matrix with complex vectors on the device
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_cmat_apply_dev_cvec(self,trans,nrhs,nx,ny,x,y)
+CLASS(oft_native_dense_cmatrix), INTENT(inout) :: self !< Matrix object
+LOGICAL, INTENT(in) :: trans !< Use transposed matrix?
+INTEGER(i4), INTENT(in) :: nrhs !< Number of vectors
+INTEGER(i4), INTENT(in) :: nx !< Size of source vectors
+INTEGER(i4), INTENT(in) :: ny !< Size of results
+COMPLEX(c8), INTENT(in) :: x(nx,nrhs) !< Source vectors, for device kernels [nx,nrhs]
+COMPLEX(c8), INTENT(inout) :: y(ny,nrhs) !< Results, for device kernels [ny,nrhs]
+INTEGER(i4) :: ierr
+COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: vals
+CALL self%borrow_device(vals,OFT_ACCESS_READ)
+CALL gpu_dense_mult(trans,self%nr,self%nc,nrhs,vals,x,y,ierr)
+IF(ierr/=0)CALL oft_abort(TRIM(gpu_lib_error(ierr)),'dense_cmat_apply_dev_cvec',__FILE__)
+CALL self%release_device(vals,OFT_ACCESS_READ)
+END SUBROUTINE dense_cmat_apply_dev_cvec
+!---------------------------------------------------------------------------------
+!> Apply the matrix, or its transpose, to several real vectors
+!!
+!! y = self * x, or y = self^T * x, where the vectors are the columns of `x` and `y`. No values
+!! are exchanged between processes. With offload, arrays that are already on the device are used
+!! and updated there.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_cmat_apply_multi_rvec(self,nrhs,x,y,trans)
+CLASS(oft_native_dense_cmatrix), INTENT(inout) :: self !< Matrix object
+INTEGER(i4), INTENT(in) :: nrhs !< Number of vectors
+REAL(r8), CONTIGUOUS, INTENT(in) :: x(:,:) !< Source vectors [nc,nrhs], or [nr,nrhs] if `trans`
+COMPLEX(c8), CONTIGUOUS, INTENT(inout) :: y(:,:) !< Results [nr,nrhs], or [nc,nrhs] if `trans`
+LOGICAL, OPTIONAL, INTENT(in) :: trans !< Use transposed matrix? (optional)
+INTEGER(i4) :: i,nx,ny
+LOGICAL :: use_trans
+DEBUG_STACK_PUSH
+use_trans=.FALSE.
+IF(PRESENT(trans))use_trans=trans
+nx=MERGE(self%nr,self%nc,use_trans)
+ny=MERGE(self%nc,self%nr,use_trans)
+IF((SIZE(x,DIM=1)/=nx).OR.(SIZE(y,DIM=1)/=ny))CALL oft_abort('Vector size does not match matrix', &
+  'dense_cmat_apply_multi_rvec',__FILE__)
+IF(MIN(SIZE(x,DIM=2),SIZE(y,DIM=2))<nrhs)CALL oft_abort('Not enough vectors','dense_cmat_apply_multi_rvec',__FILE__)
+IF(self%offload.AND.(self%nc>0).AND.(nrhs>0).AND.oft_dev_use(self%nr))THEN
+  CALL dense_cmat_apply_dev_rvec(self,use_trans,nrhs,nx,ny,x,y)
+ELSE
+  CALL oft_dev_to_host(self%dev_M)
+  DO i=1,nrhs
+    IF(use_trans)THEN
+      CALL nk_dense_matvect(self%nr,self%nc,self%M,x(:,i),y(:,i))
+    ELSE
+      CALL nk_dense_matvec(self%nr,self%nc,self%M,x(:,i),y(:,i))
+    END IF
+  END DO
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE dense_cmat_apply_multi_rvec
+!---------------------------------------------------------------------------------
+!> Apply the matrix, or its transpose, to several complex vectors
+!!
+!! y = self * x, or y = self^T * x, where the vectors are the columns of `x` and `y`. No values
+!! are exchanged between processes. With offload, arrays that are already on the device are used
+!! and updated there.
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_cmat_apply_multi_cvec(self,nrhs,x,y,trans)
+CLASS(oft_native_dense_cmatrix), INTENT(inout) :: self !< Matrix object
+INTEGER(i4), INTENT(in) :: nrhs !< Number of vectors
+COMPLEX(c8), CONTIGUOUS, INTENT(in) :: x(:,:) !< Source vectors [nc,nrhs], or [nr,nrhs] if `trans`
+COMPLEX(c8), CONTIGUOUS, INTENT(inout) :: y(:,:) !< Results [nr,nrhs], or [nc,nrhs] if `trans`
+LOGICAL, OPTIONAL, INTENT(in) :: trans !< Use transposed matrix? (optional)
+INTEGER(i4) :: nx,ny
+#ifndef BLAS_THREADED
+INTEGER(i4) :: i
+#endif
+LOGICAL :: use_trans
+DEBUG_STACK_PUSH
+use_trans=.FALSE.
+IF(PRESENT(trans))use_trans=trans
+nx=MERGE(self%nr,self%nc,use_trans)
+ny=MERGE(self%nc,self%nr,use_trans)
+IF((SIZE(x,DIM=1)/=nx).OR.(SIZE(y,DIM=1)/=ny))CALL oft_abort('Vector size does not match matrix', &
+  'dense_cmat_apply_multi_cvec',__FILE__)
+IF(MIN(SIZE(x,DIM=2),SIZE(y,DIM=2))<nrhs)CALL oft_abort('Not enough vectors','dense_cmat_apply_multi_cvec',__FILE__)
+IF(self%offload.AND.(self%nc>0).AND.(nrhs>0).AND.oft_dev_use(self%nr))THEN
+  CALL dense_cmat_apply_dev_cvec(self,use_trans,nrhs,nx,ny,x,y)
+ELSE
+  CALL oft_dev_to_host(self%dev_M)
+#ifdef BLAS_THREADED
+  CALL zgemm(MERGE('T','N',use_trans),'N',ny,nrhs,nx,(1.d0,0.d0),self%M,self%nr,x,nx,(0.d0,0.d0),y,ny)
+#else
+  DO i=1,nrhs
+    IF(use_trans)THEN
+      CALL nk_dense_matvect(self%nr,self%nc,self%M,x(:,i),y(:,i))
+    ELSE
+      CALL nk_dense_matvec(self%nr,self%nc,self%M,x(:,i),y(:,i))
+    END IF
+  END DO
+#endif
+END IF
+DEBUG_STACK_POP
+END SUBROUTINE dense_cmat_apply_multi_cvec
+!---------------------------------------------------------------------------------
 !> Apply the matrix to a field.
 !!
 !! b = self * a
@@ -5144,14 +5428,24 @@ class(oft_vector), target, intent(inout) :: a !< Source field
 class(oft_cvector), intent(inout) :: b !< Result of matrix product
 real(r8), pointer, CONTIGUOUS, dimension(:) :: avals
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: bvals
+LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_M)
-NULLIFY(avals,bvals)
-CALL a%get_local(avals)
-CALL b%get_local(bvals)
-CALL nk_dense_matvec(self%nr,self%nc,self%M,avals,bvals)
-CALL b%restore_local(bvals)
-DEALLOCATE(avals,bvals)
+IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+  copied(1)=native_get_vals(a,avals,device=.TRUE.)
+  copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
+  CALL dense_cmat_apply_dev_rvec(self,.FALSE.,1,self%nc,self%nr,avals,bvals)
+  IF(copied(1))DEALLOCATE(avals)
+  CALL native_put_vals(b,bvals,copied(2),device=.TRUE.)
+  CALL b%stitch(0)
+ELSE
+  CALL oft_dev_to_host(self%dev_M)
+  NULLIFY(avals,bvals)
+  CALL a%get_local(avals)
+  CALL b%get_local(bvals)
+  CALL nk_dense_matvec(self%nr,self%nc,self%M,avals,bvals)
+  CALL b%restore_local(bvals)
+  DEALLOCATE(avals,bvals)
+END IF
 DEBUG_STACK_POP
 end subroutine dense_cmat_apply_vec
 !---------------------------------------------------------------------------------
@@ -5164,14 +5458,24 @@ CLASS(oft_native_dense_cmatrix), INTENT(inout) :: self !< Matrix object
 class(oft_cvector), target, intent(inout) :: a !< Source field
 class(oft_cvector), intent(inout) :: b !< Result of matrix product
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
+LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_M)
-NULLIFY(avals,bvals)
-CALL a%get_local(avals)
-CALL b%get_local(bvals)
-CALL nk_dense_matvec(self%nr,self%nc,self%M,avals,bvals)
-CALL b%restore_local(bvals)
-DEALLOCATE(avals,bvals)
+IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+  copied(1)=native_get_vals(a,avals,device=.TRUE.)
+  copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
+  CALL dense_cmat_apply_dev_cvec(self,.FALSE.,1,self%nc,self%nr,avals,bvals)
+  IF(copied(1))DEALLOCATE(avals)
+  CALL native_put_vals(b,bvals,copied(2),device=.TRUE.)
+  CALL b%stitch(0)
+ELSE
+  CALL oft_dev_to_host(self%dev_M)
+  NULLIFY(avals,bvals)
+  CALL a%get_local(avals)
+  CALL b%get_local(bvals)
+  CALL nk_dense_matvec(self%nr,self%nc,self%M,avals,bvals)
+  CALL b%restore_local(bvals)
+  DEALLOCATE(avals,bvals)
+END IF
 DEBUG_STACK_POP
 end subroutine dense_cmat_apply_cvec
 !---------------------------------------------------------------------------------
@@ -5185,14 +5489,24 @@ class(oft_vector), target, intent(inout) :: a !< Source field
 CLASS(oft_cvector), INTENT(inout) :: b !< Result of matrix product
 real(r8), pointer, CONTIGUOUS, dimension(:) :: avals
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: bvals
+LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_M)
-NULLIFY(avals,bvals)
-CALL a%get_local(avals)
-CALL b%get_local(bvals)
-CALL nk_dense_matvect(self%nr,self%nc,self%M,avals,bvals)
-CALL b%restore_local(bvals)
-DEALLOCATE(avals,bvals)
+IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+  copied(1)=native_get_vals(a,avals,device=.TRUE.)
+  copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
+  CALL dense_cmat_apply_dev_rvec(self,.TRUE.,1,self%nr,self%nc,avals,bvals)
+  IF(copied(1))DEALLOCATE(avals)
+  CALL native_put_vals(b,bvals,copied(2),device=.TRUE.)
+  CALL b%stitch(0)
+ELSE
+  CALL oft_dev_to_host(self%dev_M)
+  NULLIFY(avals,bvals)
+  CALL a%get_local(avals)
+  CALL b%get_local(bvals)
+  CALL nk_dense_matvect(self%nr,self%nc,self%M,avals,bvals)
+  CALL b%restore_local(bvals)
+  DEALLOCATE(avals,bvals)
+END IF
 DEBUG_STACK_POP
 end subroutine dense_cmat_applyt_vec
 !---------------------------------------------------------------------------------
@@ -5205,14 +5519,24 @@ CLASS(oft_native_dense_cmatrix), INTENT(inout) :: self !< Matrix object
 class(oft_cvector), target, intent(inout) :: a !< Source field
 class(oft_cvector), intent(inout) :: b !< Result of matrix product
 COMPLEX(c8), pointer, CONTIGUOUS, dimension(:) :: avals,bvals
+LOGICAL :: copied(2)
 DEBUG_STACK_PUSH
-CALL oft_dev_to_host(self%dev_M)
-NULLIFY(avals,bvals)
-CALL a%get_local(avals)
-CALL b%get_local(bvals)
-CALL nk_dense_matvect(self%nr,self%nc,self%M,avals,bvals)
-CALL b%restore_local(bvals)
-DEALLOCATE(avals,bvals)
+IF(self%offload.AND.(self%nc>0).AND.oft_dev_use(self%nr))THEN
+  copied(1)=native_get_vals(a,avals,device=.TRUE.)
+  copied(2)=native_get_vals(b,bvals,overwrite=.TRUE.,device=.TRUE.)
+  CALL dense_cmat_apply_dev_cvec(self,.TRUE.,1,self%nr,self%nc,avals,bvals)
+  IF(copied(1))DEALLOCATE(avals)
+  CALL native_put_vals(b,bvals,copied(2),device=.TRUE.)
+  CALL b%stitch(0)
+ELSE
+  CALL oft_dev_to_host(self%dev_M)
+  NULLIFY(avals,bvals)
+  CALL a%get_local(avals)
+  CALL b%get_local(bvals)
+  CALL nk_dense_matvect(self%nr,self%nc,self%M,avals,bvals)
+  CALL b%restore_local(bvals)
+  DEALLOCATE(avals,bvals)
+END IF
 DEBUG_STACK_POP
 end subroutine dense_cmat_applyt_cvec
 !---------------------------------------------------------------------------------
@@ -5430,7 +5754,7 @@ DEBUG_STACK_PUSH
 CALL native_check_mode(mode,'dense_cmat_borrow_device')
 !$omp critical (native_dev_create)
 IF(.NOT.self%dev_M%enabled)THEN
-  tmp(1:SIZE(self%M))=>self%M
+  tmp(1:SIZE(self%M,KIND=i8))=>self%M ! May have more entries than fit in 4-byte integers
   CALL oft_dev_create(self%dev_M,tmp)
 END IF
 !$omp end critical (native_dev_create)

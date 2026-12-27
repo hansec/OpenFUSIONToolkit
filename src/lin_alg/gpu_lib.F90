@@ -13,7 +13,7 @@
 !!
 !! | Backend | Libraries |
 !! |---------|-----------|
-!! | `nvidia` | cuSPARSE, through `gpu_nvidia_bridge.c` |
+!! | `nvidia` | cuSPARSE and cuBLAS, through `gpu_nvidia_bridge.c` |
 !! | `shadow` | The same operations on the CPU |
 !!
 !! Functions return an error flag, which @ref gpu_lib_error converts to a message.
@@ -56,6 +56,15 @@ INTERFACE gpu_csr_matvec
   MODULE PROCEDURE csr_matvec_rc
   MODULE PROCEDURE csr_matvec_cc
 END INTERFACE gpu_csr_matvec
+!---------------------------------------------------------------------------------
+!> Product of a dense matrix with one or more vectors, \f$ Y = A X \f$ or \f$ Y = A^T X \f$
+!---------------------------------------------------------------------------------
+INTERFACE gpu_dense_mult
+  MODULE PROCEDURE dense_mult_rr
+  MODULE PROCEDURE dense_mult_rc
+  MODULE PROCEDURE dense_mult_cr
+  MODULE PROCEDURE dense_mult_cc
+END INTERFACE gpu_dense_mult
 #ifdef OFT_GPU_NVIDIA
 !---Interfaces to "gpu_nvidia_bridge.c" (all arrays are device addresses)
 INTERFACE
@@ -94,9 +103,26 @@ INTERFACE
     IMPORT c_ptr
     TYPE(c_ptr), INTENT(inout) :: handle !< Library object (null on return)
   END SUBROUTINE oft_gpu_csr_free_c
+!------------------------------------------------------------------------------
+!> Product of a dense matrix with one or more vectors
+!------------------------------------------------------------------------------
+  FUNCTION oft_gpu_dense_mult_c(device,cmat,cvec,trans,nr,nc,nrhs,a,x,y) RESULT(ierr) BIND(C)
+    IMPORT c_ptr, c_int
+    INTEGER(c_int), VALUE, INTENT(in) :: device !< Device number
+    INTEGER(c_int), VALUE, INTENT(in) :: cmat !< Complex matrix (1/0)
+    INTEGER(c_int), VALUE, INTENT(in) :: cvec !< Complex vectors (1/0)
+    INTEGER(c_int), VALUE, INTENT(in) :: trans !< Use transposed matrix (1/0)
+    INTEGER(c_int), VALUE, INTENT(in) :: nr !< Number of rows
+    INTEGER(c_int), VALUE, INTENT(in) :: nc !< Number of columns
+    INTEGER(c_int), VALUE, INTENT(in) :: nrhs !< Number of vectors
+    TYPE(c_ptr), VALUE, INTENT(in) :: a !< Matrix
+    TYPE(c_ptr), VALUE, INTENT(in) :: x !< Source vectors
+    TYPE(c_ptr), VALUE, INTENT(in) :: y !< Results
+    INTEGER(c_int) :: ierr !< Error flag
+  END FUNCTION oft_gpu_dense_mult_c
 END INTERFACE
 #endif
-PUBLIC gpu_lib_error, gpu_csr_matvec, gpu_csr_free
+PUBLIC gpu_lib_error, gpu_csr_matvec, gpu_csr_free, gpu_dense_mult
 CONTAINS
 !---------------------------------------------------------------------------------
 !> Get the message for an error flag of this module
@@ -237,4 +263,120 @@ CALL nkd_csr_matvec(nr,nc,nnz,kr,lc,vals,x,y)
 ierr=0
 #endif
 END SUBROUTINE csr_matvec_cc
+!---------------------------------------------------------------------------------
+!> Product of a dense matrix with one or more vectors (real matrix, real vectors)
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_mult_rr(trans,nr,nc,nrhs,a,x,y,ierr)
+LOGICAL, INTENT(in) :: trans !< Use the transposed matrix (without conjugation)?
+INTEGER(i4), INTENT(in) :: nr !< Number of rows of `a`
+INTEGER(i4), INTENT(in) :: nc !< Number of columns of `a`
+INTEGER(i4), INTENT(in) :: nrhs !< Number of vectors
+REAL(r8), TARGET, INTENT(in) :: a(nr,nc) !< Matrix values [nr,nc]
+REAL(r8), TARGET, INTENT(in) :: x(MERGE(nr,nc,trans),nrhs) !< Source vectors [nc,nrhs], or [nr,nrhs] if `trans`
+REAL(r8), TARGET, INTENT(inout) :: y(MERGE(nc,nr,trans),nrhs) !< Results [nr,nrhs], or [nc,nrhs] if `trans`
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifdef OFT_GPU_NVIDIA
+!$omp target data map(to: a,x) map(from: y)
+!$omp target data use_device_addr(a,x,y)
+!$omp critical (oft_gpu_lib_call)
+ierr=oft_gpu_dense_mult_c(omp_get_default_device(),0,0,MERGE(1,0,trans),nr,nc,nrhs,C_LOC(a),C_LOC(x),C_LOC(y))
+!$omp end critical (oft_gpu_lib_call)
+!$omp end target data
+!$omp end target data
+#else
+IF(trans)THEN
+  y=MATMUL(TRANSPOSE(a),x)
+ELSE
+  y=MATMUL(a,x)
+END IF
+ierr=0
+#endif
+END SUBROUTINE dense_mult_rr
+!---------------------------------------------------------------------------------
+!> Product of a dense matrix with one or more vectors (real matrix, complex vectors)
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_mult_rc(trans,nr,nc,nrhs,a,x,y,ierr)
+LOGICAL, INTENT(in) :: trans !< Use the transposed matrix (without conjugation)?
+INTEGER(i4), INTENT(in) :: nr !< Number of rows of `a`
+INTEGER(i4), INTENT(in) :: nc !< Number of columns of `a`
+INTEGER(i4), INTENT(in) :: nrhs !< Number of vectors
+REAL(r8), TARGET, INTENT(in) :: a(nr,nc) !< Matrix values [nr,nc]
+COMPLEX(c8), TARGET, INTENT(in) :: x(MERGE(nr,nc,trans),nrhs) !< Source vectors [nc,nrhs], or [nr,nrhs] if `trans`
+COMPLEX(c8), TARGET, INTENT(inout) :: y(MERGE(nc,nr,trans),nrhs) !< Results [nr,nrhs], or [nc,nrhs] if `trans`
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifdef OFT_GPU_NVIDIA
+!$omp target data map(to: a,x) map(from: y)
+!$omp target data use_device_addr(a,x,y)
+!$omp critical (oft_gpu_lib_call)
+ierr=oft_gpu_dense_mult_c(omp_get_default_device(),0,1,MERGE(1,0,trans),nr,nc,nrhs,C_LOC(a),C_LOC(x),C_LOC(y))
+!$omp end critical (oft_gpu_lib_call)
+!$omp end target data
+!$omp end target data
+#else
+IF(trans)THEN
+  y=MATMUL(TRANSPOSE(a),x)
+ELSE
+  y=MATMUL(a,x)
+END IF
+ierr=0
+#endif
+END SUBROUTINE dense_mult_rc
+!---------------------------------------------------------------------------------
+!> Product of a dense matrix with one or more vectors (complex matrix, real vectors)
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_mult_cr(trans,nr,nc,nrhs,a,x,y,ierr)
+LOGICAL, INTENT(in) :: trans !< Use the transposed matrix (without conjugation)?
+INTEGER(i4), INTENT(in) :: nr !< Number of rows of `a`
+INTEGER(i4), INTENT(in) :: nc !< Number of columns of `a`
+INTEGER(i4), INTENT(in) :: nrhs !< Number of vectors
+COMPLEX(c8), TARGET, INTENT(in) :: a(nr,nc) !< Matrix values [nr,nc]
+REAL(r8), TARGET, INTENT(in) :: x(MERGE(nr,nc,trans),nrhs) !< Source vectors [nc,nrhs], or [nr,nrhs] if `trans`
+COMPLEX(c8), TARGET, INTENT(inout) :: y(MERGE(nc,nr,trans),nrhs) !< Results [nr,nrhs], or [nc,nrhs] if `trans`
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifdef OFT_GPU_NVIDIA
+!$omp target data map(to: a,x) map(from: y)
+!$omp target data use_device_addr(a,x,y)
+!$omp critical (oft_gpu_lib_call)
+ierr=oft_gpu_dense_mult_c(omp_get_default_device(),1,0,MERGE(1,0,trans),nr,nc,nrhs,C_LOC(a),C_LOC(x),C_LOC(y))
+!$omp end critical (oft_gpu_lib_call)
+!$omp end target data
+!$omp end target data
+#else
+IF(trans)THEN
+  y=MATMUL(TRANSPOSE(a),x)
+ELSE
+  y=MATMUL(a,x)
+END IF
+ierr=0
+#endif
+END SUBROUTINE dense_mult_cr
+!---------------------------------------------------------------------------------
+!> Product of a dense matrix with one or more vectors (complex matrix, complex vectors)
+!---------------------------------------------------------------------------------
+SUBROUTINE dense_mult_cc(trans,nr,nc,nrhs,a,x,y,ierr)
+LOGICAL, INTENT(in) :: trans !< Use the transposed matrix (without conjugation)?
+INTEGER(i4), INTENT(in) :: nr !< Number of rows of `a`
+INTEGER(i4), INTENT(in) :: nc !< Number of columns of `a`
+INTEGER(i4), INTENT(in) :: nrhs !< Number of vectors
+COMPLEX(c8), TARGET, INTENT(in) :: a(nr,nc) !< Matrix values [nr,nc]
+COMPLEX(c8), TARGET, INTENT(in) :: x(MERGE(nr,nc,trans),nrhs) !< Source vectors [nc,nrhs], or [nr,nrhs] if `trans`
+COMPLEX(c8), TARGET, INTENT(inout) :: y(MERGE(nc,nr,trans),nrhs) !< Results [nr,nrhs], or [nc,nrhs] if `trans`
+INTEGER(i4), INTENT(out) :: ierr !< Error flag
+#ifdef OFT_GPU_NVIDIA
+!$omp target data map(to: a,x) map(from: y)
+!$omp target data use_device_addr(a,x,y)
+!$omp critical (oft_gpu_lib_call)
+ierr=oft_gpu_dense_mult_c(omp_get_default_device(),1,1,MERGE(1,0,trans),nr,nc,nrhs,C_LOC(a),C_LOC(x),C_LOC(y))
+!$omp end critical (oft_gpu_lib_call)
+!$omp end target data
+!$omp end target data
+#else
+IF(trans)THEN
+  y=MATMUL(TRANSPOSE(a),x)
+ELSE
+  y=MATMUL(a,x)
+END IF
+ierr=0
+#endif
+END SUBROUTINE dense_mult_cc
 END MODULE oft_gpu_lib

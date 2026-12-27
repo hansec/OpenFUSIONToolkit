@@ -5,7 +5,8 @@ PRIVATE
 INTEGER(i4), PARAMETER :: nvec_ops = 36 ! Number of vector operations
 INTEGER(i4), PARAMETER :: nmat_ops = 14 ! Number of CRS matrix operations without offload
 INTEGER(i4), PARAMETER :: nmat_dev = 3 ! Number of CRS matrix operations with offload
-INTEGER(i4), PARAMETER :: ndense_ops = 13 ! Number of dense matrix operations
+INTEGER(i4), PARAMETER :: ndense_ops = 14 ! Number of dense matrix operations without offload
+INTEGER(i4), PARAMETER :: ndense_dev = 3 ! Number of dense matrix operations with offload
 PUBLIC put, compare, test_vectors, test_vector_transfers, test_matrices, test_dense
 CONTAINS
 ! Value from a real number
@@ -624,14 +625,16 @@ CALL a%release_vals(vals,OFT_ACCESS_READ)
 CALL r%release_vals(rvals,OFT_ACCESS_READ)
 END SUBROUTINE compare_dense
 ! Apply one operation to dense matrix `a`, with sources `x` (column space), `u` (row space)
-SUBROUTINE dense_op(iop,a,x,u,y,w,name)
+SUBROUTINE dense_op(iop,ref,a,x,u,y,w,name)
 INTEGER(i4), INTENT(in) :: iop
+LOGICAL, INTENT(in) :: ref ! Is `a` the reference?
 TYPE(DNAT), TARGET, INTENT(inout) :: a
 CLASS(VCLS), POINTER, INTENT(inout) :: x,u,y,w
 CHARACTER(LEN=*), INTENT(out) :: name
 INTEGER(i4) :: i
 VT :: b(1,1)
 VT, POINTER, CONTIGUOUS :: vals(:,:)
+a%offload=(iop>ndense_ops).AND.(.NOT.ref)
 SELECT CASE(iop)
 CASE(1)
   name='dense apply'
@@ -684,8 +687,66 @@ CASE(12)
 CASE(13)
   name='dense set of a zero-size block'
   CALL a%set_values([INTEGER(i4) ::],[INTEGER(i4) ::],b(1:0,1:0),0,0)
+CASE(14)
+  name='dense products with several vectors'
+  CALL dense_multi(ref,a,x,u,y,w)
+CASE(15)
+  name='offloaded dense products'
+  CALL a%apply(x,y)
+  CALL a%applyt(u,w)
+CASE(16)
+  name='offloaded dense products with several vectors'
+  CALL dense_multi(ref,a,x,u,y,w)
+CASE(17)
+  name='offloaded dense product after a change of values'
+  CALL a%apply(x,y)
+  CALL a%borrow_vals(vals,OFT_ACCESS_READWRITE)
+  vals=-3.d0*vals
+  CALL a%release_vals(vals,OFT_ACCESS_READWRITE)
+  CALL a%apply(x,y)
 END SELECT
 END SUBROUTINE dense_op
+! Products of a dense matrix and its transpose with 3 vectors at once, or one by one for the reference
+SUBROUTINE dense_multi(ref,a,x,u,y,w)
+LOGICAL, INTENT(in) :: ref
+TYPE(DNAT), TARGET, INTENT(inout) :: a
+CLASS(VCLS), POINTER, INTENT(inout) :: x,u,y,w
+INTEGER(i4) :: i
+VT, ALLOCATABLE :: xs(:,:),us(:,:),ys(:,:),ws(:,:)
+VT, POINTER :: vals(:)
+NULLIFY(vals)
+ALLOCATE(xs(a%nc,3),us(a%nr,3),ys(a%nr,3),ws(a%nc,3))
+CALL x%get_local(vals)
+DO i=1,3
+  xs(:,i)=vals*(0.5d0*i)
+END DO
+DEALLOCATE(vals)
+CALL u%get_local(vals)
+DO i=1,3
+  us(:,i)=vals-1.d0*i
+END DO
+DEALLOCATE(vals)
+IF(ref)THEN
+  DO i=1,3
+    CALL x%restore_local(xs(:,i))
+    CALL u%restore_local(us(:,i))
+    CALL a%apply(x,y)
+    CALL a%applyt(u,w)
+    CALL y%get_local(vals)
+    ys(:,i)=vals
+    DEALLOCATE(vals)
+    CALL w%get_local(vals)
+    ws(:,i)=vals
+    DEALLOCATE(vals)
+  END DO
+ELSE
+  CALL a%apply_multi(3,xs,ys)
+  CALL a%apply_multi(3,us,ws,trans=.TRUE.)
+END IF
+CALL y%restore_local(ys(:,1)-2.d0*ys(:,2)+3.d0*ys(:,3))
+CALL w%restore_local(ws(:,1)-2.d0*ws(:,2)+3.d0*ws(:,3))
+DEALLOCATE(xs,us,ys,ws)
+END SUBROUTINE dense_multi
 ! All dense matrix operations, for each state of the matrix and vectors
 SUBROUTINE test_dense()
 INTEGER(i4), PARAMETER :: nr=20,nc=30
@@ -701,7 +762,7 @@ smax=MERGE(3,0,oft_env%use_gpu)
 seam%full=.TRUE.
 CALL native_vector_setup_local(rowvec,nr,seam)
 CALL native_vector_setup_local(colvec,nc,seam)
-DO iop=1,ndense_ops
+DO iop=1,ndense_ops+MERGE(ndense_dev,0,oft_env%use_gpu)
   DO im=0,smax
     DO iv=0,smax
       a%nr=nr; a%nc=nc; r%nr=nr; r%nc=nc
@@ -717,12 +778,12 @@ DO iop=1,ndense_ops
         CALL put(v(k)%f,v(k+1)%f,k,iv)
       END DO
       CALL put_dense(a,r,im)
-      CALL dense_op(iop,a,v(1)%f,v(3)%f,v(5)%f,v(7)%f,name)
-      CALL dense_op(iop,r,v(2)%f,v(4)%f,v(6)%f,v(8)%f,name)
+      CALL dense_op(iop,.FALSE.,a,v(1)%f,v(3)%f,v(5)%f,v(7)%f,name)
+      CALL dense_op(iop,.TRUE.,r,v(2)%f,v(4)%f,v(6)%f,v(8)%f,name)
       WRITE(states,'(A,2I2)')', states',im,iv
       CALL compare_dense(a,r,PREFIX//TRIM(name)//TRIM(states)//' (matrix)')
-      CALL compare(v(5)%f,v(6)%f,PREFIX//TRIM(name)//TRIM(states)//' (vector)')
-      CALL compare(v(7)%f,v(8)%f,PREFIX//TRIM(name)//TRIM(states)//' (vector)')
+      CALL compare(v(5)%f,v(6)%f,PREFIX//TRIM(name)//TRIM(states)//' (vector)',rounding=(iop>=ndense_ops))
+      CALL compare(v(7)%f,v(8)%f,PREFIX//TRIM(name)//TRIM(states)//' (vector)',rounding=(iop>=ndense_ops))
       DO k=1,8
         CALL v(k)%f%delete
         DEALLOCATE(v(k)%f)
