@@ -2264,6 +2264,8 @@ LOGICAL, INTENT(in) :: full_local !< Use the full local matrix?
 LOGICAL, INTENT(in) :: refresh !< Refresh the full local matrix if out of date?
 REAL(r8), CONTIGUOUS, POINTER, INTENT(out) :: mat_vals(:) !< Values to factor
 CHARACTER(LEN=*), INTENT(in) :: caller !< Calling routine (for error messages)
+!---The values are read on the host (here and directly from `M` by callers)
+CALL A_native%sync_host()
 IF(full_local)THEN
   IF(refresh.AND.(.NOT.A_native%full_current))CALL A_native%update_slice
   IF(.NOT.ASSOCIATED(A_native%Mfull))CALL oft_abort('Full local matrix not available', &

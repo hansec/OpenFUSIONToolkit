@@ -111,6 +111,7 @@ USE multigrid, ONLY: multigrid_mesh
 USE multigrid_build, ONLY: multigrid_construct
 USE oft_la_base
 USE oft_native_la
+USE oft_lu, ONLY: oft_lusolver, oft_ilusolver
 USE oft_stitching, ONLY: oft_seam
 USE fem_base, ONLY: oft_ml_fem_type
 USE fem_composite, ONLY: oft_ml_fem_comp_type
@@ -166,7 +167,10 @@ CLASS IS(oft_native_matrix)
     CALL test_matrices_c(u,lop)
     CALL test_mixed_matrices(lop)
     CALL test_full(lop)
-    IF(oft_env%nprocs==1)CALL test_save(lop)
+    IF(oft_env%nprocs==1)THEN
+      CALL test_save(lop)
+      CALL test_factor(lop)
+    END IF
     IF(oft_env%use_gpu)CALL test_pattern(lop)
   CASE(3) ! Dense matrices
     CALL test_dense_r
@@ -548,6 +552,82 @@ END SELECT
 CALL a%delete
 DEALLOCATE(a)
 END SUBROUTINE test_save
+! LU and ILU factorizations use the current values of a matrix that was changed on the device
+SUBROUTINE test_factor(source)
+CLASS(oft_native_matrix), INTENT(inout) :: source
+INTEGER(i4) :: i,j,k
+REAL(r8), POINTER, CONTIGUOUS :: va(:),vr(:)
+CLASS(oft_matrix), POINTER :: a,r
+CLASS(oft_vector), POINTER :: b,x,xr
+TYPE(oft_lusolver) :: lu(2)
+TYPE(oft_ilusolver) :: ilu(2)
+CALL native_matrix_share(source,a)
+CALL native_matrix_share(source,r)
+CALL u%new(b); CALL u%new(x); CALL u%new(xr)
+lu(1)%A=>a; lu(2)%A=>r
+ilu(1)%A=>a; ilu(2)%A=>r
+ilu%package='native'
+DO k=1,2 ! First factorization, then new values
+  SELECT TYPE(a)
+  CLASS IS(oft_native_matrix)
+    SELECT TYPE(r)
+    CLASS IS(oft_native_matrix)
+      CALL a%borrow_vals(va,OFT_ACCESS_WRITE)
+      CALL r%borrow_vals(vr,OFT_ACCESS_WRITE)
+      DO i=1,r%nr
+        DO j=r%kr(i),r%kr(i+1)-1
+          vr(j)=COS(0.21d0*j*k)
+          IF(r%lc(j)==i)vr(j)=2.d2*k
+        END DO
+      END DO
+      va=vr
+      IF(oft_env%use_gpu)va=0.5d0*vr
+      CALL a%release_vals(va,OFT_ACCESS_WRITE)
+      CALL r%release_vals(vr,OFT_ACCESS_WRITE)
+      IF(oft_env%use_gpu)THEN
+        CALL a%borrow_device(va,OFT_ACCESS_READWRITE)
+        CALL k_scale_r(a%nnz,2.d0,va)
+        CALL a%release_device(va,OFT_ACCESS_READWRITE)
+      END IF
+    END SELECT
+  END SELECT
+  DO i=1,2
+    CALL lu(i)%update(.FALSE.)
+    CALL ilu(i)%update(.FALSE.)
+  END DO
+  CALL b%set(1.d0)
+  CALL lu(1)%apply(x,b)
+  CALL b%set(1.d0)
+  CALL lu(2)%apply(xr,b)
+  CALL check_solution(x,xr,'LU solution')
+  CALL b%set(1.d0)
+  CALL ilu(1)%apply(x,b)
+  CALL b%set(1.d0)
+  CALL ilu(2)%apply(xr,b)
+  CALL check_solution(x,xr,'ILU solution')
+END DO
+DO i=1,2
+  CALL lu(i)%delete
+  CALL ilu(i)%delete
+END DO
+CALL a%delete; CALL r%delete
+CALL b%delete; CALL x%delete; CALL xr%delete
+DEALLOCATE(a,r,b,x,xr)
+END SUBROUTINE test_factor
+! Compare a solution with its reference, allowing for round-off in threaded solvers
+SUBROUTINE check_solution(x,xr,msg)
+CLASS(oft_vector), INTENT(inout) :: x,xr
+CHARACTER(LEN=*), INTENT(in) :: msg
+REAL(r8), POINTER, DIMENSION(:) :: vx,vr
+REAL(r8) :: err,ref
+NULLIFY(vx,vr)
+CALL x%get_local(vx)
+CALL xr%get_local(vr)
+err=SUM(ABS(vx-vr))
+ref=SUM(ABS(vr))
+CALL check((ref>0.d0).AND.(err<1.d-12*ref),msg)
+DEALLOCATE(vx,vr)
+END SUBROUTINE check_solution
 ! A pattern is copied to the device once for all matrices and threads that use it
 SUBROUTINE test_pattern(source)
 CLASS(oft_native_matrix), INTENT(inout) :: source
