@@ -217,7 +217,7 @@ if the host values changed. Some code must know when `target update` is needed, 
 owns the data sees every change.
 
 The record is a private `oft_dev_array` component for each array that lives on the device (`v`; `M`,
-`Md` and `Mfull`; `kr` and `lc` of the pattern), in `oft_native_vector`, `oft_native_cvector`,
+and `Mfull`; `kr` and `lc` of the pattern; `Md` is never used), in `oft_native_vector`, `oft_native_cvector`,
 `oft_native_matrix`, `oft_native_cmatrix`, the two dense matrix types and `oft_native_pattern`. When
 offload is not enabled for an object, behavior is exactly as today.
 
@@ -253,12 +253,11 @@ finished by `native_put_vals`, which marks the device copy stale if the host wro
 |---|---|
 | `apply`, `applyt` on the device | Upload the values if stale, and the pattern once |
 | `set_values`, `add_values`, `atomic_add_values`, `zero`, `zero_rows`, `zero_cols`, and `update_slice` of a submatrix | Device values are stale |
-| Rebuilding `Md` or `Mfull` | Their device copies are stale |
+| Rebuilding `Mfull` | Its device copy is stale |
 | `delete` | Remove the device copy first |
 
-- `add_values` and `atomic_add_values` are called by many threads at once. `oft_dev_host_changed` must
-  therefore become thread-safe and return at once if the device copy is already stale. Otherwise
-  `shadow` would overwrite the whole array on every call.
+- `add_values` and `atomic_add_values` are called by many threads at once, so the `oft_dev_*` calls are
+  thread-safe, and `oft_dev_host_changed` returns at once if the device copy is already stale.
 - A pattern never changes, so it is uploaded once, by the pattern itself.
 
 **Code that uses `%v`, `%M`, `%Md` or `%Mfull` directly** bypasses this. Every such use is listed in
@@ -275,6 +274,8 @@ been converted.
 - Persistent data uses `target enter data`, `target update` and `target exit data` on plain contiguous
   arrays, all issued in `oft_device.F90` for the type that owns the array.
 - Temporary arrays, and kernels whose vectors stay on the host, need only `map` clauses.
+- `target` directives are only compiled for backends with OpenMP offload (`OFT_GPU_OFFLOAD`); `shadow`
+  uses a plain `parallel do`. With GCC 16.2 on macOS, `target` regions that run on the CPU hang at random.
 
 ### 3.3 Backends
 
@@ -286,8 +287,8 @@ managed with the same OpenMP directives for both vendors. The C memory functions
 |---|---|
 | `none` | Default. CPU code paths, as today. |
 | `shadow` | Debugging without a GPU. "Device" data is a second host array and the bridge calls CPU BLAS/LAPACK. Plain OpenMP host fallback shares memory and would hide every missing transfer; this mode exposes them. |
-| `nvidia` | cuBLAS, cuSOLVER, cuDSS, optionally cuSPARSE |
-| `amd` | rocBLAS, rocSOLVER, optionally rocSPARSE |
+| `nvidia` | cuBLAS, cuSOLVER, cuSPARSE, cuDSS |
+| `amd` | rocBLAS, rocSOLVER, rocSPARSE |
 
 Build option `OFT_GPU_BACKEND` (default `none`) with `OFT_GPU_ARCH`. Configuration stops with a
 clear error if `nvidia` is used without NVHPC or `amd` without amdflang. LTO is forced off for
@@ -304,15 +305,14 @@ WP 0.1 provides `none` and `shadow`. Limits of the module that later packages mu
   recognized by its new address and starts without device data.
 - With OpenMP offload backends, `dev_kernel_ptr` must return the host address, which `map` translates.
   Only `shadow` needs a separate device address.
-- Calls for one array must not overlap between threads, except as required in 3.1.
 - The Python `OFT_env` cannot turn offload on yet.
 
 ### 3.4 OpenMP versus library, by area
 
 | Area | Choice | Reason |
 |---|---|---|
-| Vector operations | OpenMP | Simple loops; keeps data handling uniform |
-| CSR SpMV | OpenMP first; vendor SpMV if it is >1.5x faster | Can keep OFT's 2-byte column storage |
+| Vector operations | OpenMP | OFT merges several updates or dot products into one pass and skips values owned by other processes, which vendor BLAS does not do |
+| CSR SpMV | Vendor library (cuSPARSE, rocSPARSE), unless the OpenMP kernel is faster on OFT's own matrices (D15) | Tuned for uneven rows; the OpenMP kernel is kept as a check and a fallback |
 | Dense matvec, multi-RHS | Vendor BLAS | Mature and simple to call |
 | Dense Cholesky, LU, inverse | Vendor LAPACK | Not worth writing |
 | Sparse LU, NVIDIA | cuDSS | Refactorization, FP32/FP64, real and complex |
@@ -354,13 +354,14 @@ Complete list for `main` at `7e5c11db`, outside `native_la.F90`. It was checked 
 check at the end of WP 1.1a. There are no direct uses in `fem/`, `taylor.F90`, `xmhd*.F90`,
 `grad_shaf*.F90`, `oft_arpack.F90` or `solver_utils.F90`; `%M` there is a pointer to a matrix object.
 
-**New functions** (WP 1.1a; names are proposals):
+**New functions** (WP 1.1a):
 
 | Function | On | Purpose |
 |---|---|---|
 | `borrow_vals(vals,mode[,full])`, `release_vals(vals,mode)` | CSR and dense matrices, real and complex | Same contract as `borrow_local`: a pointer, no copy. Borrowing makes the host current; releasing after a write resets `full_current` and marks device values stale. `full=.TRUE.` gives `Mfull`, updated if needed, read only |
 | `sync_host()`, `host_changed()` | Vectors and matrices | For the direct uses that stay. `host_changed` also resets `full_current` |
-| `sync_device()`, `device_changed()` | Vectors and matrices | The same for code that runs device kernels |
+| `borrow_device(vals,mode[,full])`, `release_device(vals,mode)` | Vectors and matrices | The same for device kernels. The first call creates the device copy, so objects never used on the device behave as before |
+| `native_pattern_borrow_device(pattern,kr,lc)` | Patterns | `kr` and `lc` for device kernels, uploaded once |
 | `native_vector_setup_local(vec,n,seam)` | `oft_native_vector` | Creates or resizes a stand-alone local vector and removes an old device copy first |
 
 **Moves to an API:**
@@ -558,7 +559,7 @@ This is the "matvec and LU on the GPU, GMRES on the CPU" step.
 | WP | Task | Files | HW | Size | Needs |
 |---|---|---|---|---|---|
 | 1.1a | State tracking in every API function of the native types (3.1), conversion of direct uses and the new functions for them (3.6). No device kernels; tested with `shadow` | `native_la.F90`, `oft_device.F90`, files listed in 3.6 | H | L | 0.1 |
-| 1.1b | OpenMP memory directives in `oft_device`; CSR SpMV for real and complex | `oft_device.F90`, `native_la.F90`, `native_kernels*` | H, then N/A | M | 1.1a |
+| 1.1b | OpenMP memory directives in `oft_device`; CSR SpMV for real and complex, with the vendor library and with OpenMP, timed against each other on the MUG and ThinCurr matrices | `oft_device.F90`, `native_la.F90`, `native_kernels*` | H, then N/A | M | 1.1a |
 | 1.2 | Dense matvec, single and multi-RHS | `native_la.F90` dense types, bridge | H, then N/A | S | 1.1b |
 | 1.3 | Dense Cholesky, LU and inverse; use in ThinCurr direct time-dependent and frequency solvers | `oft_lu.F90`, `thin_wall_solvers.F90` | H, then N/A | M | 1.2 |
 | 1.4 | `oft_lusolver` package `cudss`: analysis once per pattern, refactorization on `refactor`, FP32 with refinement, multi-RHS | `oft_lu.F90`, `cudss_bridge.c`, `cmake/FindCUDSS.cmake` | N | M | 0.1 |
@@ -852,6 +853,7 @@ Settled by the maintainer:
 | D12 | The ThinCurr direct frequency solver uses LU, not the complex symmetric factorization (Q3). |
 | D13 | PR 558 merges before PR 549, which is then updated for both `main` and 558. 549 replaces the empty `ordered` region that 558 adds. |
 | D14 | Full LU matters more than ILU. GPU work starts with LU solves (`cudss`) and general dense and sparse linear algebra. ILU on the GPU, and the study of smoothers to replace it (WP 3.1), are deferred. |
+| D15 | Use vendor libraries for sparse and dense products. For sparse products, time them against an OpenMP kernel on OFT's matrices before fixing the default. |
 
 Still open; the recommendation applies unless changed:
 
