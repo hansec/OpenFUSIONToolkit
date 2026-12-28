@@ -364,7 +364,7 @@ now. Tested with ROCm 10.2.0 (LLVM 24.0.0git, `-fopenmp-targets=x86_64-unknown-l
 9. Put kernels in modules that use only `oft_local`. nvfortran does not compile a `target` region if a
    `threadprivate` variable is visible in its scope, even if it is not used there (TPR #31776, seen with
    26.5, 26.9 and 26.11). `oft_base` and the FE and physics modules have such variables. They also cost time in CPU
-   code: nvfortran looks up every visible one on entry to each procedure (end of Stage 3).
+   code: nvfortran looks up all visible ones on entry to each procedure (end of Stage 3).
 10. Give complex scalars that a kernel reads `map(to: a)`. As `firstprivate`, the default, their value is
    wrong on the device with the same nvfortran versions, usually without an error.
 11. Follow `AGENTS.md` (uppercase keywords, explicit KIND, Doxygen, ASCII). Never edit
@@ -831,9 +831,11 @@ step with 32 threads and one A100, from builds with added timers, which add abou
 
 The whole difference is in the cell loop of `xmhd_errmatrix_apply`, and has two causes:
 
-1. **`threadprivate` lookups.** On entry to every procedure, nvfortran calls its runtime for each `threadprivate` variable in
-   any module the procedure can see, used or not. An unrelated `ONLY` list does not prevent it. In `xmhd` that is 13 calls of
-   about 5 ns, also in small procedures called at every quadrature point. gfortran makes none.
+1. **`threadprivate` lookups.** On entry to every procedure, nvfortran (26.5, 26.9 and 26.11) looks up the `threadprivate`
+   variables of every module the procedure can see, used or not. An unrelated `ONLY` list does not prevent it. There is one
+   lookup of 3 to 5 ns per block of variables; a module has separate blocks for initialized and uninitialized, and for public
+   and private variables. In `xmhd` that is 13 lookups from 8 modules, also in small procedures called at every quadrature
+   point. gfortran makes none.
 2. **`critical(xmhderr_red)`,** entered once per cell. The update inside it takes twice as long with NVHPC, and on 32 threads
    this becomes a queue.
 
@@ -849,14 +851,18 @@ Ordinary step in seconds without timers, from throwaway copies (two runs each, e
 
 With both changes, the NVHPC average with rebuilds falls from 0.231 to 0.173 s. Iteration counts and recorded energies do not
 change. The test suite was not run on these copies, and only Spheromak_tilt was measured. No compiler flag or environment
-setting helped NVHPC. The GCC result with `-march=native` shows that NVHPC is not the faster compiler once the lock is gone.
+setting helped NVHPC. NVHPC compiles for the host CPU by default and the GCC build for generic x86-64, so the last row is the fair
+comparison: GCC is then still faster. That row also has GCC's vectorization flags. Without the lock change, those flags do
+not help.
 
 - **Lock: no separate fix.** PR 549 removes it from `xmhd.F90` and `xmhd_lag.F90` with its colored blocks. PR 457 removes it from
   `xmhd.F90` only, with atomics for cells on the boundary of a thread partition. The two conflict there, so whichever merges
   second must keep one of them.
 - **Lookups: first step of WP 5.1.** Neither PR addresses them. The experiment changed 17 files (about 340 lines), so do this
-  after PR 457 merges. It used fixed thread slots, which are not safe in nested parallel regions. GPU kernels need these
-  variables out of their scope in any case (rule 9 in 3.5).
+  after PR 457 merges. To avoid them, keep these variables in separate modules that time-critical code does not use, directly
+  or through a module without a default `PRIVATE`. Making only the variables `PRIVATE` does not help. The experiment used
+  fixed thread slots, which are not safe in nested parallel regions. GPU kernels need these variables out of their scope in
+  any case (rule 9 in 3.5).
 - **Limit for WP 5.1:** the residual is about 80% of an ordinary step. Everything else takes about 25 ms.
 
 *Tests.* On the A100 with NVHPC 26.9, the eight MUG tests with LU on the GPU pass, and `lin_alg` and `base` have only
