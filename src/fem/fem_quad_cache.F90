@@ -75,6 +75,7 @@
 MODULE fem_quad_cache
 USE oft_base
 USE oft_gauss_quadrature, ONLY: oft_quad_type
+USE oft_lag_poly, ONLY: lag_1d, dlag_1d, hpoly_bary, dhpoly_bary
 USE oft_mesh_type, ONLY: oft_mesh, cell_is_curved
 USE oft_mesh_local_util, ONLY: oriented_cell
 USE fem_base, ONLY: oft_afem_type, oft_fem_type
@@ -98,6 +99,7 @@ INTEGER(i4), PARAMETER :: qc_xform_none = 0 !< Scalar, no transform
 INTEGER(i4), PARAMETER :: qc_xform_gop = 1 !< Transform with `gop`
 INTEGER(i4), PARAMETER :: qc_xform_cgop = 2 !< Transform with `cgop`
 REAL(r8), PARAMETER :: qcache_xf_tol = 1.d-10 !< Maximum fit residual for orientation transforms
+LOGICAL, PUBLIC :: fem_qcache_use_hex_sf = .TRUE. !< Use hex tensor-product sum-factorization when available
 !------------------------------------------------------------------------------
 !> Per-cell geometry and orientation data at quadrature points for one mesh and quadrature rule
 !!
@@ -116,10 +118,13 @@ TYPE, PUBLIC :: oft_qcache_geom
   INTEGER(i4) :: nvar = 0 !< Number of cells with per-qp geometry
   INTEGER(i4) :: gc(3) = 0 !< Columns of the full `gop(3,4)` that are stored (2:4 tet, 1:3 hex)
   INTEGER(i4) :: hc(3) = 0 !< Columns of the full `cgop(3,6)` that are stored (4:6 tet, 1,2,4 hex)
+  LOGICAL :: hex_tp = .FALSE. !< Hex mesh with 3D tensor-product quadrature?
+  INTEGER(i4) :: nq1d = 0 !< 1D quadrature points per axis (when `hex_tp` is true)
   REAL(r8) :: setup_time = 0.d0 !< Wall time for setup [s]
   CLASS(oft_mesh), POINTER :: mesh => NULL() !< Mesh
   REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: pts => NULL() !< Quadrature points (copy) [:,nqp]
   REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: wts => NULL() !< Quadrature weights (copy) [nqp]
+  REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: q1d => NULL() !< 1D quadrature points [nq1d]
   INTEGER(i4), CONTIGUOUS, POINTER, DIMENSION(:) :: goff => NULL() !< First geometry entry of each cell [nc]
   INTEGER(i4), CONTIGUOUS, POINTER, DIMENSION(:) :: gstride => NULL() !< Geometry stride per qp (0 or 1) [nc]
   REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:,:) :: gop => NULL() !< Logical gradient vectors [3,nlog,ngeom]
@@ -190,6 +195,21 @@ TYPE, PUBLIC :: oft_fem_qcache
   REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: xf_sgn => NULL() !< Signed permutation: sign of each oriented DOF
   INTEGER(i4), CONTIGUOUS, POINTER, DIMENSION(:) :: xf_reg => NULL() !< Dense transforms: canonical local DOF of each regressor
   REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: xf_mat => NULL() !< Dense transforms \f$ M_{jr} \f$ (column-major, `j` fastest)
+  LOGICAL :: hex_sf_ok = .FALSE. !< Hex tensor-product sum-factorization tables available?
+  INTEGER(i4) :: sf_n1 = 0 !< 1D basis size per axis (`order+1`)
+  INTEGER(i4) :: sf_nc1 = 0 !< 1D tangential basis size for H(Curl) (`order`, 0 for scalar)
+  INTEGER(i4) :: sf_nnz = 0 !< Number of sparse canonical-DOF-to-tensor entries
+  INTEGER(i4) :: sf_c0(4) = 0 !< Start index in `sf_dof`/`sf_idx`/`sf_val` for each logical component (1..3, sentinel at 4)
+  REAL(r8) :: sf_resid = 0.d0 !< Maximum relative verification residual of sum-factorization tables
+  REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: sf_b1 => NULL() !< 1D basis values [sf_n1, nq1d]
+  REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: sf_b1t => NULL() !< Transposed 1D basis values [nq1d, sf_n1]
+  REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: sf_d1 => NULL() !< 1D basis derivatives [sf_n1, nq1d]
+  REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: sf_d1t => NULL() !< Transposed 1D basis derivatives [nq1d, sf_n1]
+  REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: sf_bc1 => NULL() !< 1D H(Curl) tangential values [sf_nc1, nq1d]
+  REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: sf_bc1t => NULL() !< Transposed 1D H(Curl) tangential values [nq1d, sf_nc1]
+  INTEGER(i4), CONTIGUOUS, POINTER, DIMENSION(:) :: sf_dof => NULL() !< Canonical DOF index per sparse entry [sf_nnz]
+  INTEGER(i4), CONTIGUOUS, POINTER, DIMENSION(:) :: sf_idx => NULL() !< Flat tensor index (z fastest, y middle, x slowest) [sf_nnz]
+  REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: sf_val => NULL() !< Sparse weight per entry [sf_nnz]
   TYPE(oft_qcache_quant) :: q(3) !< Cached quantities (`qcache_val`, `qcache_grad`, `qcache_curl`)
   CLASS(oft_fem_type), POINTER :: fe => NULL() !< FE space
   TYPE(oft_qcache_geom), POINTER :: geom => NULL() !< Geometry cache
@@ -207,7 +227,8 @@ END TYPE oft_fem_qcache
 PUBLIC fem_qcache_cell_rows, fem_qcache_eval, fem_qcache_eval_cell, fem_qcache_interp, &
   fem_qcache_accum, fem_qcache_geom_get, fem_qcache_geom_index, fem_cell_shared_flags, &
   fem_qcache_coefs_to_ref, fem_qcache_res_from_ref, fem_qcache_mat_from_ref, fem_qcache_canonical_ok, &
-  fem_qcache_interp_cell, fem_qcache_accum_cell, fem_qcache_work_size
+  fem_qcache_interp_cell, fem_qcache_accum_cell, fem_qcache_interp_cell_both, fem_qcache_accum_cell_both, &
+  fem_qcache_accum_mat, fem_qcache_work_size
 CONTAINS
 !------------------------------------------------------------------------------
 !> Flag cells that share a vertex with a cell in another thread partition (`mesh%%tloc_c`)
@@ -294,6 +315,34 @@ END IF
 ALLOCATE(self%pts(SIZE(quad%pts,DIM=1),self%nqp),self%wts(self%nqp))
 self%pts=quad%pts(:,1:self%nqp)
 self%wts=quad%wts(1:self%nqp)
+!---Detect 3D tensor-product quadrature on hexes (z fastest, y middle, x slowest)
+self%hex_tp=.FALSE.
+self%nq1d=0
+IF(mesh%type==3.AND.SIZE(quad%pts,DIM=1)>=3)THEN
+  g=NINT(REAL(self%nqp,r8)**(1.d0/3.d0))
+  IF(g>=1.AND.(g**3==self%nqp))THEN
+    ALLOCATE(self%q1d(g))
+    self%q1d=self%pts(3,1:g)
+    self%hex_tp=.TRUE.
+    m=0
+    DO i=1,g
+      DO j=1,g
+        DO k=1,g
+          m=m+1
+          IF(MAX(ABS(self%pts(1,m)-self%q1d(i)),ABS(self%pts(2,m)-self%q1d(j)), &
+            ABS(self%pts(3,m)-self%q1d(k)))>1.d-13)THEN
+            self%hex_tp=.FALSE.
+          END IF
+        END DO
+      END DO
+    END DO
+    IF(self%hex_tp)THEN
+      self%nq1d=g
+    ELSE
+      DEALLOCATE(self%q1d)
+    END IF
+  END IF
+END IF
 !---Find cells with varying geometry
 ALLOCATE(self%goff(self%nc),self%gstride(self%nc))
 !$omp parallel do private(m,gop0,gopm,det0,detm,scale) schedule(dynamic,64)
@@ -406,6 +455,7 @@ SUBROUTINE qcache_geom_delete(self)
 CLASS(oft_qcache_geom), INTENT(inout) :: self !< Geometry cache
 IF(ASSOCIATED(self%pts))DEALLOCATE(self%pts)
 IF(ASSOCIATED(self%wts))DEALLOCATE(self%wts)
+IF(ASSOCIATED(self%q1d))DEALLOCATE(self%q1d)
 IF(ASSOCIATED(self%goff))DEALLOCATE(self%goff)
 IF(ASSOCIATED(self%gstride))DEALLOCATE(self%gstride)
 IF(ASSOCIATED(self%gop))DEALLOCATE(self%gop)
@@ -415,7 +465,7 @@ IF(ASSOCIATED(self%orient))DEALLOCATE(self%orient)
 IF(ASSOCIATED(self%pt))DEALLOCATE(self%pt)
 IF(ASSOCIATED(self%cell_shared))DEALLOCATE(self%cell_shared)
 NULLIFY(self%mesh)
-self%nc=0; self%nqp=0; self%ngeom=0; self%nvar=0
+self%nc=0; self%nqp=0; self%ngeom=0; self%nvar=0; self%hex_tp=.FALSE.; self%nq1d=0
 END SUBROUTINE qcache_geom_delete
 !------------------------------------------------------------------------------
 !> Memory used by geometry cache
@@ -426,6 +476,7 @@ INTEGER(i8) :: nbytes !< Memory [bytes]
 nbytes=0
 IF(ASSOCIATED(self%pts))nbytes=nbytes+8_i8*SIZE(self%pts,KIND=i8)
 IF(ASSOCIATED(self%wts))nbytes=nbytes+8_i8*SIZE(self%wts,KIND=i8)
+IF(ASSOCIATED(self%q1d))nbytes=nbytes+8_i8*SIZE(self%q1d,KIND=i8)
 IF(ASSOCIATED(self%goff))nbytes=nbytes+4_i8*SIZE(self%goff,KIND=i8)
 IF(ASSOCIATED(self%gstride))nbytes=nbytes+4_i8*SIZE(self%gstride,KIND=i8)
 IF(ASSOCIATED(self%gop))nbytes=nbytes+8_i8*SIZE(self%gop,KIND=i8)
@@ -585,6 +636,7 @@ self%nrows=row
 !---Build tables
 CALL qcache_build_ref(self)
 CALL qcache_build_xform(self)
+CALL qcache_build_hex_sf(self)
 self%setup_time=mytimer%tock()
 DEBUG_STACK_POP
 END SUBROUTINE fem_qcache_setup
@@ -789,6 +841,17 @@ IF(ASSOCIATED(self%xf_reg))DEALLOCATE(self%xf_reg)
 IF(ASSOCIATED(self%xf_perm))DEALLOCATE(self%xf_perm)
 IF(ASSOCIATED(self%xf_sgn))DEALLOCATE(self%xf_sgn)
 IF(ASSOCIATED(self%xf_mat))DEALLOCATE(self%xf_mat)
+IF(ASSOCIATED(self%sf_b1))DEALLOCATE(self%sf_b1)
+IF(ASSOCIATED(self%sf_b1t))DEALLOCATE(self%sf_b1t)
+IF(ASSOCIATED(self%sf_d1))DEALLOCATE(self%sf_d1)
+IF(ASSOCIATED(self%sf_d1t))DEALLOCATE(self%sf_d1t)
+IF(ASSOCIATED(self%sf_bc1))DEALLOCATE(self%sf_bc1)
+IF(ASSOCIATED(self%sf_bc1t))DEALLOCATE(self%sf_bc1t)
+IF(ASSOCIATED(self%sf_dof))DEALLOCATE(self%sf_dof)
+IF(ASSOCIATED(self%sf_idx))DEALLOCATE(self%sf_idx)
+IF(ASSOCIATED(self%sf_val))DEALLOCATE(self%sf_val)
+self%hex_sf_ok=.FALSE.
+self%sf_n1=0; self%sf_nc1=0; self%sf_nnz=0; self%sf_c0=0; self%sf_resid=0.d0
 self%nxf=0
 self%xf_resid=0.d0
 NULLIFY(self%fe,self%geom)
@@ -812,6 +875,15 @@ IF(ASSOCIATED(self%xf_reg))nbytes=nbytes+4_i8*SIZE(self%xf_reg,KIND=i8)
 IF(ASSOCIATED(self%xf_perm))nbytes=nbytes+4_i8*SIZE(self%xf_perm,KIND=i8)
 IF(ASSOCIATED(self%xf_sgn))nbytes=nbytes+8_i8*SIZE(self%xf_sgn,KIND=i8)
 IF(ASSOCIATED(self%xf_mat))nbytes=nbytes+8_i8*SIZE(self%xf_mat,KIND=i8)
+IF(ASSOCIATED(self%sf_b1))nbytes=nbytes+8_i8*SIZE(self%sf_b1,KIND=i8)
+IF(ASSOCIATED(self%sf_b1t))nbytes=nbytes+8_i8*SIZE(self%sf_b1t,KIND=i8)
+IF(ASSOCIATED(self%sf_d1))nbytes=nbytes+8_i8*SIZE(self%sf_d1,KIND=i8)
+IF(ASSOCIATED(self%sf_d1t))nbytes=nbytes+8_i8*SIZE(self%sf_d1t,KIND=i8)
+IF(ASSOCIATED(self%sf_bc1))nbytes=nbytes+8_i8*SIZE(self%sf_bc1,KIND=i8)
+IF(ASSOCIATED(self%sf_bc1t))nbytes=nbytes+8_i8*SIZE(self%sf_bc1t,KIND=i8)
+IF(ASSOCIATED(self%sf_dof))nbytes=nbytes+4_i8*SIZE(self%sf_dof,KIND=i8)
+IF(ASSOCIATED(self%sf_idx))nbytes=nbytes+4_i8*SIZE(self%sf_idx,KIND=i8)
+IF(ASSOCIATED(self%sf_val))nbytes=nbytes+8_i8*SIZE(self%sf_val,KIND=i8)
 END FUNCTION fem_qcache_mem
 !------------------------------------------------------------------------------
 !> Is the cache set up?
@@ -1457,6 +1529,16 @@ INTEGER(i4) :: i,j,f,kq,m,k,c,s,nd,d0,r0,nkq,nce,g
 REAL(r8) :: tmp,x(3,3)
 REAL(r8), CONTIGUOUS, POINTER :: tab(:,:)
 nce=self%nce
+!---Hex tensor-product sum-factorization fast path
+IF(fem_qcache_use_hex_sf.AND.self%hex_sf_ok)THEN
+  CALL qcache_to_canon(self,cell,coefs,cw,nfld)
+  IF(self%basis==qcache_basis_hcurl)THEN
+    CALL qcache_hex_sf_interp_hcurl(self,iq,cell,cw,nfld,out)
+  ELSE
+    CALL qcache_hex_sf_interp_scalar(self,iq,cell,cw,nfld,out)
+  END IF
+  RETURN
+END IF
 nkq=nlc*self%nqp
 tab(1:self%nrows,1:nkq)=>self%q(iq)%ref
 !---Canonical-frame coefficients (kind 3 entities are excluded and corrected below)
@@ -1554,6 +1636,16 @@ INTEGER(i4) :: i,j,f,kq,m,k,s,nd,d0,r0,nkq,nce,g
 REAL(r8) :: tmp,x(3,3)
 REAL(r8), CONTIGUOUS, POINTER :: tabt(:,:)
 nce=self%nce
+!---Hex tensor-product sum-factorization fast path
+IF(fem_qcache_use_hex_sf.AND.self%hex_sf_ok)THEN
+  IF(self%basis==qcache_basis_hcurl)THEN
+    CALL qcache_hex_sf_accum_hcurl(self,iq,cell,flux,nfld,rw)
+  ELSE
+    CALL qcache_hex_sf_accum_scalar(self,iq,cell,flux,nfld,rw)
+  END IF
+  CALL qcache_from_canon(self,cell,rw,res,nfld)
+  RETURN
+END IF
 nkq=nlc*self%nqp
 tabt=>self%q(iq)%reft
 !---Logical fluxes
@@ -1705,4 +1797,1773 @@ DO i=1,self%nent
   END SELECT
 END DO
 END SUBROUTINE qcache_from_canon
+!------------------------------------------------------------------------------
+!> Evaluate 1D hex basis values and derivatives at logical coordinate `t` in [0,1]
+!------------------------------------------------------------------------------
+PURE SUBROUTINE qcache_hex_1d_eval(basis,n1,xnodes,t,b1,d1,bc1)
+INTEGER(i4), INTENT(in) :: basis !< Basis kind (`qcache_basis_*`)
+INTEGER(i4), INTENT(in) :: n1 !< 1D basis size (`order+1`)
+REAL(r8), INTENT(in) :: xnodes(:) !< Lagrange 1D nodes (used only for Lagrange)
+REAL(r8), INTENT(in) :: t !< 1D logical coordinate in [0,1]
+REAL(r8), INTENT(out) :: b1(n1) !< 1D basis values
+REAL(r8), INTENT(out) :: d1(n1) !< 1D basis derivatives
+REAL(r8), OPTIONAL, INTENT(out) :: bc1(:) !< 1D H(Curl) tangential values [n1-1]
+INTEGER(i4) :: a,k
+IF(basis==qcache_basis_lag)THEN
+  DO a=1,n1
+    b1(a)=lag_1d(a,t,xnodes,n1)
+    d1(a)=dlag_1d(a,t,xnodes,n1)
+  END DO
+ELSE
+  b1(1)=1.d0-t; d1(1)=-1.d0
+  b1(2)=t;      d1(2)=1.d0
+  DO a=3,n1
+    k=a-2
+    b1(a)=hpoly_bary(k,t)*(1.d0-t)
+    d1(a)=dhpoly_bary(k,t)*(1.d0-t)-hpoly_bary(k,t)
+  END DO
+  IF(PRESENT(bc1))THEN
+    bc1(1)=1.d0
+    DO a=2,n1-1
+      bc1(a)=d1(a+1)
+    END DO
+  END IF
+END IF
+END SUBROUTINE qcache_hex_1d_eval
+!------------------------------------------------------------------------------
+!> Build and verify hex tensor-product sum-factorization tables for a basis cache
+!!
+!! Extracts the exact sparse mapping between canonical hex DOFs and the 3D tensor-product
+!! 1D polynomial bases (Lagrange, \f$ H^1 \f$ hierarchical, or H(Curl) Nedelec) by inverting
+!! the 1D bases on `order+1` Chebyshev nodes, then verifies the reconstructed canonical
+!! reference tables against `self%%q(:)%%ref` across all cached quantities and quadrature points.
+!------------------------------------------------------------------------------
+SUBROUTINE qcache_build_hex_sf(self)
+CLASS(oft_fem_qcache), INTENT(inout) :: self !< Basis cache
+CLASS(oft_mesh), POINTER :: tmesh
+CLASS(oft_fem_type), POINTER :: tfe
+INTEGER(i4) :: n1,nc1,nq,iq,ix,iy,iz,q,a,k,c,dof,idx,nnz,info,lwork,ncomp,cmax,m
+INTEGER(i4) :: nx1,ny1,nz1,i
+INTEGER(i4), ALLOCATABLE :: ipiv(:),tdof(:),tidx(:),tcomp(:)
+REAL(r8) :: pi_val,v,vr,gopu(3,4),cgopu(3,6),fpt(3),err,refnrm,b1tmp(8),d1tmp(8),bc1tmp(8)
+REAL(r8), ALLOCATABLE :: xnodes(:),tf(:),bf1(:,:),p1(:,:),bcf1(:,:),pc1(:,:),rhs(:,:),work(:)
+REAL(r8), ALLOCATABLE :: rop1(:),rop3(:,:),ftab(:,:,:,:,:),t1(:,:,:),t2(:,:,:),c3(:,:,:),tval(:)
+REAL(r8), ALLOCATABLE :: cw(:,:),lc_chk(:,:,:)
+EXTERNAL :: dgetrf, dgetri, dgels
+self%hex_sf_ok=.FALSE.
+IF(.NOT.self%geom%hex_tp)RETURN
+IF(self%nxf(3)>0)RETURN
+n1=self%fe%order+1
+nq=self%geom%nq1d
+IF(n1<2.OR.n1>8)RETURN
+IF(self%basis==qcache_basis_hcurl)THEN
+  nc1=self%fe%order
+  ncomp=3
+ELSE
+  nc1=0
+  ncomp=1
+END IF
+ALLOCATE(xnodes(n1))
+xnodes=0.d0
+SELECT TYPE(fe=>self%fe)
+CLASS IS(oft_scalar_fem)
+  xnodes=fe%xnodes(1:n1)
+END SELECT
+!---Build 1D evaluation and derivative tables at the geometry's 1D quadrature points
+self%sf_n1=n1
+self%sf_nc1=nc1
+ALLOCATE(self%sf_b1(n1,nq),self%sf_b1t(nq,n1),self%sf_d1(n1,nq),self%sf_d1t(nq,n1))
+IF(nc1>0)ALLOCATE(self%sf_bc1(nc1,nq),self%sf_bc1t(nq,nc1))
+DO q=1,nq
+  IF(nc1>0)THEN
+    CALL qcache_hex_1d_eval(self%basis,n1,xnodes,self%geom%q1d(q),b1tmp(1:n1),d1tmp(1:n1),bc1tmp(1:nc1))
+    self%sf_bc1(:,q)=bc1tmp(1:nc1)
+    self%sf_bc1t(q,:)=bc1tmp(1:nc1)
+  ELSE
+    CALL qcache_hex_1d_eval(self%basis,n1,xnodes,self%geom%q1d(q),b1tmp(1:n1),d1tmp(1:n1))
+  END IF
+  self%sf_b1(:,q)=b1tmp(1:n1)
+  self%sf_b1t(q,:)=b1tmp(1:n1)
+  self%sf_d1(:,q)=d1tmp(1:n1)
+  self%sf_d1t(q,:)=d1tmp(1:n1)
+END DO
+!---1D projection matrices on n1 Chebyshev nodes in (0,1)
+pi_val=4.d0*ATAN(1.d0)
+ALLOCATE(tf(n1),bf1(n1,n1),p1(n1,n1),ipiv(n1))
+DO q=1,n1
+  tf(q)=0.5d0*(1.d0-COS(REAL(2*q-1,r8)*pi_val/REAL(2*n1,r8)))
+  CALL qcache_hex_1d_eval(self%basis,n1,xnodes,tf(q),b1tmp(1:n1),d1tmp(1:n1))
+  bf1(q,:)=b1tmp(1:n1)
+END DO
+p1=bf1
+CALL dgetrf(n1,n1,p1,n1,ipiv,info)
+IF(info/=0)THEN
+  DEALLOCATE(xnodes,tf,bf1,p1,ipiv)
+  CALL qcache_free_hex_sf(self)
+  RETURN
+END IF
+ALLOCATE(work(1))
+CALL dgetri(n1,p1,n1,ipiv,work,-1,info)
+lwork=MAX(1,INT(work(1),i4))
+DEALLOCATE(work); ALLOCATE(work(lwork))
+CALL dgetri(n1,p1,n1,ipiv,work,lwork,info)
+DEALLOCATE(work)
+IF(info/=0)THEN
+  DEALLOCATE(xnodes,tf,bf1,p1,ipiv)
+  CALL qcache_free_hex_sf(self)
+  RETURN
+END IF
+IF(nc1>0)THEN
+  ALLOCATE(bcf1(n1,nc1),pc1(nc1,n1),rhs(n1,n1))
+  DO q=1,n1
+    CALL qcache_hex_1d_eval(self%basis,n1,xnodes,tf(q),b1tmp(1:n1),d1tmp(1:n1),bc1tmp(1:nc1))
+    bcf1(q,:)=bc1tmp(1:nc1)
+  END DO
+  rhs=0.d0
+  DO q=1,n1
+    rhs(q,q)=1.d0
+  END DO
+  ALLOCATE(work(1))
+  CALL dgels('N',n1,nc1,n1,bcf1,n1,rhs,n1,work,-1,info)
+  lwork=MAX(1,INT(work(1),i4))
+  DEALLOCATE(work); ALLOCATE(work(lwork))
+  CALL dgels('N',n1,nc1,n1,bcf1,n1,rhs,n1,work,lwork,info)
+  DEALLOCATE(work)
+  IF(info/=0)THEN
+    DEALLOCATE(xnodes,tf,bf1,p1,ipiv,bcf1,pc1,rhs)
+    CALL qcache_free_hex_sf(self)
+    RETURN
+  END IF
+  pc1=rhs(1:nc1,1:n1)
+  DEALLOCATE(bcf1,rhs)
+END IF
+!---Evaluate canonical template cell 1 on the n1^3 Chebyshev grid
+ALLOCATE(tmesh,MOLD=self%fe%mesh)
+tmesh%type=self%fe%mesh%type
+tmesh%cell_np=self%fe%mesh%cell_np
+tmesh%cell_ne=self%fe%mesh%cell_ne
+tmesh%cell_nf=self%fe%mesh%cell_nf
+tmesh%face_np=self%fe%mesh%face_np
+tmesh%nc=1
+tmesh%cell_ed=>self%fe%mesh%cell_ed
+tmesh%cell_fc=>self%fe%mesh%cell_fc
+ALLOCATE(tmesh%lce(tmesh%cell_ne,1),tmesh%lcfo(tmesh%cell_nf,1))
+DO i=1,tmesh%cell_ne
+  tmesh%lce(i,1)=i
+END DO
+tmesh%lcfo(:,1)=1
+ALLOCATE(tfe,SOURCE=self%fe)
+tfe%mesh=>tmesh
+oriented_cell=-1
+gopu=0.d0
+gopu(1,1)=1.d0; gopu(2,2)=1.d0; gopu(3,3)=1.d0
+CALL oft_hcurl_get_cgops(gopu,cgopu)
+ALLOCATE(rop1(self%nce),rop3(3,self%nce),ftab(self%nce,ncomp,n1,n1,n1))
+DO ix=1,n1
+  DO iy=1,n1
+    DO iz=1,n1
+      fpt=(/tf(ix),tf(iy),tf(iz)/)
+      CALL qcache_eval_direct(tfe,self%basis,qcache_val,1,fpt,gopu,cgopu,rop1,rop3,ftab(:,:,iz,iy,ix))
+    END DO
+  END DO
+END DO
+oriented_cell=-1
+NULLIFY(tfe%mesh); DEALLOCATE(tfe)
+DEALLOCATE(tmesh%lce,tmesh%lcfo)
+NULLIFY(tmesh%cell_ed,tmesh%cell_fc); DEALLOCATE(tmesh)
+DEALLOCATE(rop1,rop3)
+!---Invert 3D Kronecker product per (comp, dof) and collect exact sparse entries
+cmax=self%nce*ncomp*(n1**3)
+ALLOCATE(tdof(cmax),tidx(cmax),tcomp(cmax),tval(cmax))
+ALLOCATE(t1(n1,n1,n1),t2(n1,n1,n1),c3(n1,n1,n1))
+nnz=0
+self%sf_c0=1
+DO c=1,ncomp
+  self%sf_c0(c)=nnz+1
+  nz1=n1; ny1=n1; nx1=n1
+  IF(nc1>0)THEN
+    IF(c==1)nx1=nc1
+    IF(c==2)ny1=nc1
+    IF(c==3)nz1=nc1
+  END IF
+  DO dof=1,self%nce
+    ! Stage 1: invert z
+    DO ix=1,n1
+      DO iy=1,n1
+        IF(nc1>0.AND.c==3)THEN
+          DO iz=1,nz1
+            t1(iz,iy,ix)=DOT_PRODUCT(pc1(iz,1:n1),ftab(dof,c,1:n1,iy,ix))
+          END DO
+        ELSE
+          DO iz=1,nz1
+            t1(iz,iy,ix)=DOT_PRODUCT(p1(iz,1:n1),ftab(dof,c,1:n1,iy,ix))
+          END DO
+        END IF
+      END DO
+    END DO
+    ! Stage 2: invert y
+    DO ix=1,n1
+      DO iy=1,ny1
+        IF(nc1>0.AND.c==2)THEN
+          DO iz=1,nz1
+            t2(iz,iy,ix)=DOT_PRODUCT(pc1(iy,1:n1),t1(iz,1:n1,ix))
+          END DO
+        ELSE
+          DO iz=1,ny1
+            t2(iz,iy,ix)=DOT_PRODUCT(p1(iy,1:n1),t1(iz,1:n1,ix))
+          END DO
+        END IF
+      END DO
+    END DO
+    ! Stage 3: invert x
+    DO ix=1,nx1
+      DO iy=1,ny1
+        IF(nc1>0.AND.c==1)THEN
+          DO iz=1,nz1
+            c3(iz,iy,ix)=DOT_PRODUCT(pc1(ix,1:n1),t2(iz,iy,1:n1))
+          END DO
+        ELSE
+          DO iz=1,nz1
+            c3(iz,iy,ix)=DOT_PRODUCT(p1(ix,1:n1),t2(iz,iy,1:n1))
+          END DO
+        END IF
+      END DO
+    END DO
+    ! Collect nonzeros (snapping round-off to exact integers when applicable)
+    idx=0
+    DO ix=1,nx1
+      DO iy=1,ny1
+        DO iz=1,nz1
+          idx=idx+1
+          v=c3(iz,iy,ix)
+          IF(ABS(v)<1.d-10)CYCLE
+          vr=REAL(NINT(v),r8)
+          IF(ABS(v-vr)<1.d-10)v=vr
+          nnz=nnz+1
+          tdof(nnz)=dof
+          tidx(nnz)=idx
+          tcomp(nnz)=c
+          tval(nnz)=v
+        END DO
+      END DO
+    END DO
+  END DO
+END DO
+self%sf_c0(ncomp+1:4)=nnz+1
+self%sf_nnz=nnz
+ALLOCATE(self%sf_dof(MAX(1,nnz)),self%sf_idx(MAX(1,nnz)),self%sf_val(MAX(1,nnz)))
+IF(nnz>0)THEN
+  self%sf_dof=tdof(1:nnz)
+  self%sf_idx=tidx(1:nnz)
+  self%sf_val=tval(1:nnz)
+END IF
+DEALLOCATE(xnodes,tf,bf1,p1,ipiv,ftab,t1,t2,c3,tdof,tidx,tcomp,tval)
+IF(ALLOCATED(pc1))DEALLOCATE(pc1)
+!---Verify against the canonical reference tables across all cached quantities
+ALLOCATE(cw(self%nce,self%nce),lc_chk(3,self%nqp,self%nce))
+cw=0.d0
+DO dof=1,self%nce
+  cw(dof,dof)=1.d0
+END DO
+self%sf_resid=0.d0
+DO iq=1,3
+  IF(self%q(iq)%xform<0)CYCLE
+  IF(self%basis==qcache_basis_hcurl)THEN
+    CALL qcache_hex_sf_interp_hcurl_log(self,iq,cw,self%nce,lc_chk)
+  ELSE
+    CALL qcache_hex_sf_interp_scalar_log(self,iq,cw,self%nce,lc_chk)
+  END IF
+  err=0.d0; refnrm=0.d0
+  DO m=1,self%nqp
+    DO k=1,self%q(iq)%nlc
+      DO dof=1,self%nce
+        err=MAX(err,ABS(lc_chk(k,m,dof)-self%q(iq)%ref(dof,k,m)))
+        refnrm=MAX(refnrm,ABS(self%q(iq)%ref(dof,k,m)))
+      END DO
+    END DO
+  END DO
+  IF(refnrm>0.d0)self%sf_resid=MAX(self%sf_resid,err/refnrm)
+END DO
+DEALLOCATE(cw,lc_chk)
+IF(self%sf_resid<1.d-12.AND.self%sf_nnz>0)THEN
+  self%hex_sf_ok=.TRUE.
+  IF(oft_debug_print(1))WRITE(*,'(2A,I4,A,I4,A,I6,A,ES10.2)')oft_indent, &
+    'qcache hex sum-fac enabled: n1=',n1,' nq1d=',nq,' nnz=',self%sf_nnz,' resid=',self%sf_resid
+ELSE
+  IF(oft_debug_print(1))WRITE(*,'(2A,ES10.2)')oft_indent, &
+    'qcache hex sum-fac disabled (verification resid=',self%sf_resid,')'
+  CALL qcache_free_hex_sf(self)
+END IF
+END SUBROUTINE qcache_build_hex_sf
+!------------------------------------------------------------------------------
+!> Free hex sum-factorization tables on a basis cache
+!------------------------------------------------------------------------------
+SUBROUTINE qcache_free_hex_sf(self)
+CLASS(oft_fem_qcache), INTENT(inout) :: self !< Basis cache
+IF(ASSOCIATED(self%sf_b1))DEALLOCATE(self%sf_b1)
+IF(ASSOCIATED(self%sf_b1t))DEALLOCATE(self%sf_b1t)
+IF(ASSOCIATED(self%sf_d1))DEALLOCATE(self%sf_d1)
+IF(ASSOCIATED(self%sf_d1t))DEALLOCATE(self%sf_d1t)
+IF(ASSOCIATED(self%sf_bc1))DEALLOCATE(self%sf_bc1)
+IF(ASSOCIATED(self%sf_bc1t))DEALLOCATE(self%sf_bc1t)
+IF(ASSOCIATED(self%sf_dof))DEALLOCATE(self%sf_dof)
+IF(ASSOCIATED(self%sf_idx))DEALLOCATE(self%sf_idx)
+IF(ASSOCIATED(self%sf_val))DEALLOCATE(self%sf_val)
+self%hex_sf_ok=.FALSE.
+self%sf_n1=0; self%sf_nc1=0; self%sf_nnz=0; self%sf_c0=0
+END SUBROUTINE qcache_free_hex_sf
+!------------------------------------------------------------------------------
+!> 3D tensor-product contraction for a scalar array: `V(qz,qy,qx) = sum Bz*By*Bx*U(iz,iy,ix)`
+!------------------------------------------------------------------------------
+PURE SUBROUTINE sf_contract_3d_fwd(nz,ny,nx,nq,bz_t,by,bx,u,v)
+INTEGER(i4), INTENT(in) :: nz,ny,nx,nq
+REAL(r8), INTENT(in) :: bz_t(nq,nz),by(ny,nq),bx(nx,nq)
+REAL(r8), INTENT(in) :: u(nz,ny,nx)
+REAL(r8), INTENT(out) :: v(nq,nq,nq)
+INTEGER(i4) :: ix,iy,iz,qx,qy
+REAL(r8) :: t1(nq,ny,nx),t2(nq,nq,nx)
+DO ix=1,nx
+  DO iy=1,ny
+    t1(:,iy,ix)=bz_t(:,1)*u(1,iy,ix)
+    DO iz=2,nz
+      t1(:,iy,ix)=t1(:,iy,ix)+bz_t(:,iz)*u(iz,iy,ix)
+    END DO
+  END DO
+END DO
+DO ix=1,nx
+  DO qy=1,nq
+    t2(:,qy,ix)=t1(:,1,ix)*by(1,qy)
+    DO iy=2,ny
+      t2(:,qy,ix)=t2(:,qy,ix)+t1(:,iy,ix)*by(iy,qy)
+    END DO
+  END DO
+END DO
+DO qx=1,nq
+  v(:,:,qx)=t2(:,:,1)*bx(1,qx)
+  DO ix=2,nx
+    v(:,:,qx)=v(:,:,qx)+t2(:,:,ix)*bx(ix,qx)
+  END DO
+END DO
+END SUBROUTINE sf_contract_3d_fwd
+!------------------------------------------------------------------------------
+!> Adjoint 3D tensor-product contraction: `U(iz,iy,ix) += sgn * sum Bz^T*By^T*Bx^T*V(qz,qy,qx)`
+!------------------------------------------------------------------------------
+PURE SUBROUTINE sf_contract_3d_adj(nz,ny,nx,nq,bz_t,by,bx,v,u,sgn)
+INTEGER(i4), INTENT(in) :: nz,ny,nx,nq
+REAL(r8), INTENT(in) :: bz_t(nq,nz),by(ny,nq),bx(nx,nq)
+REAL(r8), INTENT(in) :: v(nq,nq,nq),sgn
+REAL(r8), INTENT(inout) :: u(nz,ny,nx)
+INTEGER(i4) :: ix,iy,iz,qx,qy
+REAL(r8) :: t2(nq,nq,nx),t1(nq,ny,nx)
+DO ix=1,nx
+  t2(:,:,ix)=v(:,:,1)*bx(ix,1)
+  DO qx=2,nq
+    t2(:,:,ix)=t2(:,:,ix)+v(:,:,qx)*bx(ix,qx)
+  END DO
+END DO
+DO ix=1,nx
+  DO iy=1,ny
+    t1(:,iy,ix)=t2(:,1,ix)*by(iy,1)
+    DO qy=2,nq
+      t1(:,iy,ix)=t1(:,iy,ix)+t2(:,qy,ix)*by(iy,qy)
+    END DO
+  END DO
+END DO
+DO ix=1,nx
+  DO iy=1,ny
+    DO iz=1,nz
+      u(iz,iy,ix)=u(iz,iy,ix)+sgn*DOT_PRODUCT(bz_t(:,iz),t1(:,iy,ix))
+    END DO
+  END DO
+END DO
+END SUBROUTINE sf_contract_3d_adj
+!------------------------------------------------------------------------------
+!> Hex sum-factorized logical interpolation for scalar spaces (Lagrange, \f$ H^1 \f$)
+!------------------------------------------------------------------------------
+SUBROUTINE qcache_hex_sf_interp_scalar_log(self,iq,cw,nfld,lc)
+TYPE(oft_fem_qcache), INTENT(in) :: self
+INTEGER(i4), INTENT(in) :: iq,nfld
+REAL(r8), INTENT(in) :: cw(self%nce,nfld)
+REAL(r8), INTENT(out) :: lc(3,self%nqp,nfld)
+INTEGER(i4) :: n1,nq,f,k,ix,iy,iz,qx,qy,qz,m
+REAL(r8) :: u(self%sf_n1**3),u3(self%sf_n1,self%sf_n1,self%sf_n1)
+REAL(r8) :: t1v(self%geom%nq1d,self%sf_n1,self%sf_n1),t1d(self%geom%nq1d,self%sf_n1,self%sf_n1)
+REAL(r8) :: t2vv(self%geom%nq1d,self%geom%nq1d,self%sf_n1),t2dv(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: t2vd(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: v0(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: gx(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d),gy(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: gz(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+n1=self%sf_n1; nq=self%geom%nq1d
+DO f=1,nfld
+  u=0.d0
+  DO k=1,self%sf_nnz
+    u(self%sf_idx(k))=u(self%sf_idx(k))+self%sf_val(k)*cw(self%sf_dof(k),f)
+  END DO
+  u3=RESHAPE(u,(/n1,n1,n1/))
+  IF(iq==qcache_val)THEN
+    CALL sf_contract_3d_fwd(n1,n1,n1,nq,self%sf_b1t,self%sf_b1,self%sf_b1,u3,v0)
+    m=0
+    DO qx=1,nq
+      DO qy=1,nq
+        DO qz=1,nq
+          m=m+1
+          lc(1,m,f)=v0(qz,qy,qx)
+        END DO
+      END DO
+    END DO
+  ELSE
+    DO ix=1,n1
+      DO iy=1,n1
+        t1v(:,iy,ix)=self%sf_b1t(:,1)*u3(1,iy,ix)
+        t1d(:,iy,ix)=self%sf_d1t(:,1)*u3(1,iy,ix)
+        DO iz=2,n1
+          t1v(:,iy,ix)=t1v(:,iy,ix)+self%sf_b1t(:,iz)*u3(iz,iy,ix)
+          t1d(:,iy,ix)=t1d(:,iy,ix)+self%sf_d1t(:,iz)*u3(iz,iy,ix)
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      DO qy=1,nq
+        t2vv(:,qy,ix)=t1v(:,1,ix)*self%sf_b1(1,qy)
+        t2dv(:,qy,ix)=t1v(:,1,ix)*self%sf_d1(1,qy)
+        t2vd(:,qy,ix)=t1d(:,1,ix)*self%sf_b1(1,qy)
+        DO iy=2,n1
+          t2vv(:,qy,ix)=t2vv(:,qy,ix)+t1v(:,iy,ix)*self%sf_b1(iy,qy)
+          t2dv(:,qy,ix)=t2dv(:,qy,ix)+t1v(:,iy,ix)*self%sf_d1(iy,qy)
+          t2vd(:,qy,ix)=t2vd(:,qy,ix)+t1d(:,iy,ix)*self%sf_b1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO qx=1,nq
+      gx(:,:,qx)=t2vv(:,:,1)*self%sf_d1(1,qx)
+      gy(:,:,qx)=t2dv(:,:,1)*self%sf_b1(1,qx)
+      gz(:,:,qx)=t2vd(:,:,1)*self%sf_b1(1,qx)
+      DO ix=2,n1
+        gx(:,:,qx)=gx(:,:,qx)+t2vv(:,:,ix)*self%sf_d1(ix,qx)
+        gy(:,:,qx)=gy(:,:,qx)+t2dv(:,:,ix)*self%sf_b1(ix,qx)
+        gz(:,:,qx)=gz(:,:,qx)+t2vd(:,:,ix)*self%sf_b1(ix,qx)
+      END DO
+    END DO
+    m=0
+    DO qx=1,nq
+      DO qy=1,nq
+        DO qz=1,nq
+          m=m+1
+          lc(1,m,f)=gx(qz,qy,qx)
+          lc(2,m,f)=gy(qz,qy,qx)
+          lc(3,m,f)=gz(qz,qy,qx)
+        END DO
+      END DO
+    END DO
+  END IF
+END DO
+END SUBROUTINE qcache_hex_sf_interp_scalar_log
+!------------------------------------------------------------------------------
+!> Hex sum-factorized logical interpolation for H(Curl)
+!------------------------------------------------------------------------------
+SUBROUTINE qcache_hex_sf_interp_hcurl_log(self,iq,cw,nfld,lc)
+TYPE(oft_fem_qcache), INTENT(in) :: self
+INTEGER(i4), INTENT(in) :: iq,nfld
+REAL(r8), INTENT(in) :: cw(self%nce,nfld)
+REAL(r8), INTENT(out) :: lc(3,self%nqp,nfld)
+INTEGER(i4) :: n1,nc1,nq,f,k,ix,iy,iz,qx,qy,qz,m
+REAL(r8) :: u1f(self%sf_n1*self%sf_n1*self%sf_nc1),u2f(self%sf_n1*self%sf_nc1*self%sf_n1),u3f(self%sf_nc1*self%sf_n1*self%sf_n1)
+REAL(r8) :: u1(self%sf_n1,self%sf_n1,self%sf_nc1),u2(self%sf_n1,self%sf_nc1,self%sf_n1),u3(self%sf_nc1,self%sf_n1,self%sf_n1)
+REAL(r8) :: v1(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d),v2(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: v3(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: t1a(self%geom%nq1d,self%sf_n1,self%sf_nc1),t1b(self%geom%nq1d,self%sf_n1,self%sf_nc1)
+REAL(r8) :: t2a(self%geom%nq1d,self%geom%nq1d,self%sf_nc1),t2b(self%geom%nq1d,self%geom%nq1d,self%sf_nc1)
+REAL(r8) :: s1a(self%geom%nq1d,self%sf_nc1,self%sf_n1),s1b(self%geom%nq1d,self%sf_nc1,self%sf_n1)
+REAL(r8) :: s2a(self%geom%nq1d,self%geom%nq1d,self%sf_n1),s2b(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: r1a(self%geom%nq1d,self%sf_n1,self%sf_n1)
+REAL(r8) :: r2a(self%geom%nq1d,self%geom%nq1d,self%sf_n1),r2b(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: dy1(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d),dz1(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: dx2(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d),dz2(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: dx3(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d),dy3(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+n1=self%sf_n1; nc1=self%sf_nc1; nq=self%geom%nq1d
+DO f=1,nfld
+  u1f=0.d0; u2f=0.d0; u3f=0.d0
+  DO k=self%sf_c0(1),self%sf_c0(2)-1
+    u1f(self%sf_idx(k))=u1f(self%sf_idx(k))+self%sf_val(k)*cw(self%sf_dof(k),f)
+  END DO
+  DO k=self%sf_c0(2),self%sf_c0(3)-1
+    u2f(self%sf_idx(k))=u2f(self%sf_idx(k))+self%sf_val(k)*cw(self%sf_dof(k),f)
+  END DO
+  DO k=self%sf_c0(3),self%sf_c0(4)-1
+    u3f(self%sf_idx(k))=u3f(self%sf_idx(k))+self%sf_val(k)*cw(self%sf_dof(k),f)
+  END DO
+  u1=RESHAPE(u1f,(/n1,n1,nc1/))
+  u2=RESHAPE(u2f,(/n1,nc1,n1/))
+  u3=RESHAPE(u3f,(/nc1,n1,n1/))
+  IF(iq==qcache_val)THEN
+    CALL sf_contract_3d_fwd(n1,n1,nc1,nq,self%sf_b1t,self%sf_b1,self%sf_bc1,u1,v1)
+    CALL sf_contract_3d_fwd(n1,nc1,n1,nq,self%sf_b1t,self%sf_bc1,self%sf_b1,u2,v2)
+    CALL sf_contract_3d_fwd(nc1,n1,n1,nq,self%sf_bc1t,self%sf_b1,self%sf_b1,u3,v3)
+    m=0
+    DO qx=1,nq
+      DO qy=1,nq
+        DO qz=1,nq
+          m=m+1
+          lc(1,m,f)=v1(qz,qy,qx)
+          lc(2,m,f)=v2(qz,qy,qx)
+          lc(3,m,f)=v3(qz,qy,qx)
+        END DO
+      END DO
+    END DO
+  ELSE
+    ! u1 -> dy(u1), dz(u1)
+    DO ix=1,nc1
+      DO iy=1,n1
+        t1a(:,iy,ix)=self%sf_b1t(:,1)*u1(1,iy,ix)
+        t1b(:,iy,ix)=self%sf_d1t(:,1)*u1(1,iy,ix)
+        DO iz=2,n1
+          t1a(:,iy,ix)=t1a(:,iy,ix)+self%sf_b1t(:,iz)*u1(iz,iy,ix)
+          t1b(:,iy,ix)=t1b(:,iy,ix)+self%sf_d1t(:,iz)*u1(iz,iy,ix)
+        END DO
+      END DO
+    END DO
+    DO ix=1,nc1
+      DO qy=1,nq
+        t2a(:,qy,ix)=t1a(:,1,ix)*self%sf_d1(1,qy)
+        t2b(:,qy,ix)=t1b(:,1,ix)*self%sf_b1(1,qy)
+        DO iy=2,n1
+          t2a(:,qy,ix)=t2a(:,qy,ix)+t1a(:,iy,ix)*self%sf_d1(iy,qy)
+          t2b(:,qy,ix)=t2b(:,qy,ix)+t1b(:,iy,ix)*self%sf_b1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO qx=1,nq
+      dy1(:,:,qx)=t2a(:,:,1)*self%sf_bc1(1,qx)
+      dz1(:,:,qx)=t2b(:,:,1)*self%sf_bc1(1,qx)
+      DO ix=2,nc1
+        dy1(:,:,qx)=dy1(:,:,qx)+t2a(:,:,ix)*self%sf_bc1(ix,qx)
+        dz1(:,:,qx)=dz1(:,:,qx)+t2b(:,:,ix)*self%sf_bc1(ix,qx)
+      END DO
+    END DO
+    ! u2 -> dx(u2), dz(u2)
+    DO ix=1,n1
+      DO iy=1,nc1
+        s1a(:,iy,ix)=self%sf_b1t(:,1)*u2(1,iy,ix)
+        s1b(:,iy,ix)=self%sf_d1t(:,1)*u2(1,iy,ix)
+        DO iz=2,n1
+          s1a(:,iy,ix)=s1a(:,iy,ix)+self%sf_b1t(:,iz)*u2(iz,iy,ix)
+          s1b(:,iy,ix)=s1b(:,iy,ix)+self%sf_d1t(:,iz)*u2(iz,iy,ix)
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      DO qy=1,nq
+        s2a(:,qy,ix)=s1a(:,1,ix)*self%sf_bc1(1,qy)
+        s2b(:,qy,ix)=s1b(:,1,ix)*self%sf_bc1(1,qy)
+        DO iy=2,nc1
+          s2a(:,qy,ix)=s2a(:,qy,ix)+s1a(:,iy,ix)*self%sf_bc1(iy,qy)
+          s2b(:,qy,ix)=s2b(:,qy,ix)+s1b(:,iy,ix)*self%sf_bc1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO qx=1,nq
+      dx2(:,:,qx)=s2a(:,:,1)*self%sf_d1(1,qx)
+      dz2(:,:,qx)=s2b(:,:,1)*self%sf_b1(1,qx)
+      DO ix=2,n1
+        dx2(:,:,qx)=dx2(:,:,qx)+s2a(:,:,ix)*self%sf_d1(ix,qx)
+        dz2(:,:,qx)=dz2(:,:,qx)+s2b(:,:,ix)*self%sf_b1(ix,qx)
+      END DO
+    END DO
+    ! u3 -> dx(u3), dy(u3)
+    DO ix=1,n1
+      DO iy=1,n1
+        r1a(:,iy,ix)=self%sf_bc1t(:,1)*u3(1,iy,ix)
+        DO iz=2,nc1
+          r1a(:,iy,ix)=r1a(:,iy,ix)+self%sf_bc1t(:,iz)*u3(iz,iy,ix)
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      DO qy=1,nq
+        r2a(:,qy,ix)=r1a(:,1,ix)*self%sf_b1(1,qy)
+        r2b(:,qy,ix)=r1a(:,1,ix)*self%sf_d1(1,qy)
+        DO iy=2,n1
+          r2a(:,qy,ix)=r2a(:,qy,ix)+r1a(:,iy,ix)*self%sf_b1(iy,qy)
+          r2b(:,qy,ix)=r2b(:,qy,ix)+r1a(:,iy,ix)*self%sf_d1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO qx=1,nq
+      dx3(:,:,qx)=r2a(:,:,1)*self%sf_d1(1,qx)
+      dy3(:,:,qx)=r2b(:,:,1)*self%sf_b1(1,qx)
+      DO ix=2,n1
+        dx3(:,:,qx)=dx3(:,:,qx)+r2a(:,:,ix)*self%sf_d1(ix,qx)
+        dy3(:,:,qx)=dy3(:,:,qx)+r2b(:,:,ix)*self%sf_b1(ix,qx)
+      END DO
+    END DO
+    ! Logical curls: (1x2) = dx(u2)-dy(u1), (1x3) = dx(u3)-dz(u1), (2x3) = dy(u3)-dz(u2)
+    m=0
+    DO qx=1,nq
+      DO qy=1,nq
+        DO qz=1,nq
+          m=m+1
+          lc(1,m,f)=dx2(qz,qy,qx)-dy1(qz,qy,qx)
+          lc(2,m,f)=dx3(qz,qy,qx)-dz1(qz,qy,qx)
+          lc(3,m,f)=dy3(qz,qy,qx)-dz2(qz,qy,qx)
+        END DO
+      END DO
+    END DO
+  END IF
+END DO
+END SUBROUTINE qcache_hex_sf_interp_hcurl_log
+!------------------------------------------------------------------------------
+!> Hex sum-factorized physical interpolation for scalar spaces (single quantity)
+!------------------------------------------------------------------------------
+SUBROUTINE qcache_hex_sf_interp_scalar(self,iq,cell,cw,nfld,out)
+TYPE(oft_fem_qcache), INTENT(in) :: self
+INTEGER(i4), INTENT(in) :: iq,cell,nfld
+REAL(r8), INTENT(in) :: cw(self%nce,nfld)
+REAL(r8), CONTIGUOUS, INTENT(out) :: out(:,:,:)
+INTEGER(i4) :: m,g,f
+REAL(r8) :: lc(3,self%nqp,nfld),x(3,3)
+CALL qcache_hex_sf_interp_scalar_log(self,iq,cw,nfld,lc)
+IF(self%q(iq)%xform==qc_xform_none)THEN
+  DO f=1,nfld
+    DO m=1,self%nqp
+      out(1,m,f)=lc(1,m,f)
+    END DO
+  END DO
+ELSE
+  DO m=1,self%nqp
+    g=self%geom%goff(cell)+(m-1)*self%geom%gstride(cell)
+    x=self%geom%gop(:,:,g)
+    DO f=1,nfld
+      out(1,m,f)=x(1,1)*lc(1,m,f)+x(1,2)*lc(2,m,f)+x(1,3)*lc(3,m,f)
+      out(2,m,f)=x(2,1)*lc(1,m,f)+x(2,2)*lc(2,m,f)+x(2,3)*lc(3,m,f)
+      out(3,m,f)=x(3,1)*lc(1,m,f)+x(3,2)*lc(2,m,f)+x(3,3)*lc(3,m,f)
+    END DO
+  END DO
+END IF
+END SUBROUTINE qcache_hex_sf_interp_scalar
+!------------------------------------------------------------------------------
+!> Hex sum-factorized physical interpolation for H(Curl) (single quantity)
+!------------------------------------------------------------------------------
+SUBROUTINE qcache_hex_sf_interp_hcurl(self,iq,cell,cw,nfld,out)
+TYPE(oft_fem_qcache), INTENT(in) :: self
+INTEGER(i4), INTENT(in) :: iq,cell,nfld
+REAL(r8), INTENT(in) :: cw(self%nce,nfld)
+REAL(r8), CONTIGUOUS, INTENT(out) :: out(:,:,:)
+INTEGER(i4) :: m,g,f
+REAL(r8) :: lc(3,self%nqp,nfld),x(3,3)
+CALL qcache_hex_sf_interp_hcurl_log(self,iq,cw,nfld,lc)
+DO m=1,self%nqp
+  g=self%geom%goff(cell)+(m-1)*self%geom%gstride(cell)
+  IF(self%q(iq)%xform==qc_xform_gop)THEN
+    x=self%geom%gop(:,:,g)
+  ELSE
+    x=self%geom%cgop(:,:,g)
+  END IF
+  DO f=1,nfld
+    out(1,m,f)=x(1,1)*lc(1,m,f)+x(1,2)*lc(2,m,f)+x(1,3)*lc(3,m,f)
+    out(2,m,f)=x(2,1)*lc(1,m,f)+x(2,2)*lc(2,m,f)+x(2,3)*lc(3,m,f)
+    out(3,m,f)=x(3,1)*lc(1,m,f)+x(3,2)*lc(2,m,f)+x(3,3)*lc(3,m,f)
+  END DO
+END DO
+END SUBROUTINE qcache_hex_sf_interp_hcurl
+!------------------------------------------------------------------------------
+!> Hex sum-factorized adjoint accumulation for scalar spaces (single quantity)
+!------------------------------------------------------------------------------
+SUBROUTINE qcache_hex_sf_accum_scalar(self,iq,cell,flux,nfld,rw)
+TYPE(oft_fem_qcache), INTENT(in) :: self
+INTEGER(i4), INTENT(in) :: iq,cell,nfld
+REAL(r8), CONTIGUOUS, INTENT(in) :: flux(:,:,:)
+REAL(r8), INTENT(out) :: rw(self%nce,nfld)
+INTEGER(i4) :: n1,nq,f,k,ix,iy,iz,qx,qy,qz,m,g
+REAL(r8) :: x(3,3),u(self%sf_n1**3),u3(self%sf_n1,self%sf_n1,self%sf_n1)
+REAL(r8) :: fv(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: fx(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d),fy(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: fz(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: t2vv(self%geom%nq1d,self%geom%nq1d,self%sf_n1),t2dv(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: t2vd(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: t1v(self%geom%nq1d,self%sf_n1,self%sf_n1),t1d(self%geom%nq1d,self%sf_n1,self%sf_n1)
+n1=self%sf_n1; nq=self%geom%nq1d
+rw=0.d0
+DO f=1,nfld
+  IF(iq==qcache_val)THEN
+    m=0
+    DO qx=1,nq
+      DO qy=1,nq
+        DO qz=1,nq
+          m=m+1
+          fv(qz,qy,qx)=flux(1,m,f)
+        END DO
+      END DO
+    END DO
+    u3=0.d0
+    CALL sf_contract_3d_adj(n1,n1,n1,nq,self%sf_b1t,self%sf_b1,self%sf_b1,fv,u3,1.d0)
+  ELSE
+    m=0
+    DO qx=1,nq
+      DO qy=1,nq
+        DO qz=1,nq
+          m=m+1
+          g=self%geom%goff(cell)+(m-1)*self%geom%gstride(cell)
+          x=self%geom%gop(:,:,g)
+          fx(qz,qy,qx)=x(1,1)*flux(1,m,f)+x(2,1)*flux(2,m,f)+x(3,1)*flux(3,m,f)
+          fy(qz,qy,qx)=x(1,2)*flux(1,m,f)+x(2,2)*flux(2,m,f)+x(3,2)*flux(3,m,f)
+          fz(qz,qy,qx)=x(1,3)*flux(1,m,f)+x(2,3)*flux(2,m,f)+x(3,3)*flux(3,m,f)
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      t2vv(:,:,ix)=fx(:,:,1)*self%sf_d1(ix,1)
+      t2dv(:,:,ix)=fy(:,:,1)*self%sf_b1(ix,1)
+      t2vd(:,:,ix)=fz(:,:,1)*self%sf_b1(ix,1)
+      DO qx=2,nq
+        t2vv(:,:,ix)=t2vv(:,:,ix)+fx(:,:,qx)*self%sf_d1(ix,qx)
+        t2dv(:,:,ix)=t2dv(:,:,ix)+fy(:,:,qx)*self%sf_b1(ix,qx)
+        t2vd(:,:,ix)=t2vd(:,:,ix)+fz(:,:,qx)*self%sf_b1(ix,qx)
+      END DO
+    END DO
+    DO ix=1,n1
+      DO iy=1,n1
+        t1v(:,iy,ix)=t2vv(:,1,ix)*self%sf_b1(iy,1)+t2dv(:,1,ix)*self%sf_d1(iy,1)
+        t1d(:,iy,ix)=t2vd(:,1,ix)*self%sf_b1(iy,1)
+        DO qy=2,nq
+          t1v(:,iy,ix)=t1v(:,iy,ix)+t2vv(:,qy,ix)*self%sf_b1(iy,qy)+t2dv(:,qy,ix)*self%sf_d1(iy,qy)
+          t1d(:,iy,ix)=t1d(:,iy,ix)+t2vd(:,qy,ix)*self%sf_b1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      DO iy=1,n1
+        DO iz=1,n1
+          u3(iz,iy,ix)=DOT_PRODUCT(self%sf_b1t(:,iz),t1v(:,iy,ix)) &
+            +DOT_PRODUCT(self%sf_d1t(:,iz),t1d(:,iy,ix))
+        END DO
+      END DO
+    END DO
+  END IF
+  u=RESHAPE(u3,(/n1**3/))
+  DO k=1,self%sf_nnz
+    rw(self%sf_dof(k),f)=rw(self%sf_dof(k),f)+self%sf_val(k)*u(self%sf_idx(k))
+  END DO
+END DO
+END SUBROUTINE qcache_hex_sf_accum_scalar
+!------------------------------------------------------------------------------
+!> Hex sum-factorized adjoint accumulation for H(Curl) (single quantity)
+!------------------------------------------------------------------------------
+SUBROUTINE qcache_hex_sf_accum_hcurl(self,iq,cell,flux,nfld,rw)
+TYPE(oft_fem_qcache), INTENT(in) :: self
+INTEGER(i4), INTENT(in) :: iq,cell,nfld
+REAL(r8), CONTIGUOUS, INTENT(in) :: flux(:,:,:)
+REAL(r8), INTENT(out) :: rw(self%nce,nfld)
+INTEGER(i4) :: n1,nc1,nq,f,k,qx,qy,qz,m,g,ix,iy,iz
+REAL(r8) :: x(3,3)
+REAL(r8) :: u1(self%sf_n1,self%sf_n1,self%sf_nc1),u2(self%sf_n1,self%sf_nc1,self%sf_n1),u3(self%sf_nc1,self%sf_n1,self%sf_n1)
+REAL(r8) :: u1f(self%sf_n1*self%sf_n1*self%sf_nc1),u2f(self%sf_n1*self%sf_nc1*self%sf_n1),u3f(self%sf_nc1*self%sf_n1*self%sf_n1)
+REAL(r8) :: f1(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d),f2(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: f3(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: t2a(self%geom%nq1d,self%geom%nq1d,self%sf_nc1),t2b(self%geom%nq1d,self%geom%nq1d,self%sf_nc1)
+REAL(r8) :: t1a(self%geom%nq1d,self%sf_n1,self%sf_nc1),t1b(self%geom%nq1d,self%sf_n1,self%sf_nc1)
+REAL(r8) :: s2a(self%geom%nq1d,self%geom%nq1d,self%sf_n1),s2b(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: s1a(self%geom%nq1d,self%sf_nc1,self%sf_n1),s1b(self%geom%nq1d,self%sf_nc1,self%sf_n1)
+REAL(r8) :: r2a(self%geom%nq1d,self%geom%nq1d,self%sf_n1),r2b(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: r1a(self%geom%nq1d,self%sf_n1,self%sf_n1)
+n1=self%sf_n1; nc1=self%sf_nc1; nq=self%geom%nq1d
+rw=0.d0
+DO f=1,nfld
+  m=0
+  DO qx=1,nq
+    DO qy=1,nq
+      DO qz=1,nq
+        m=m+1
+        g=self%geom%goff(cell)+(m-1)*self%geom%gstride(cell)
+        IF(self%q(iq)%xform==qc_xform_gop)THEN
+          x=self%geom%gop(:,:,g)
+        ELSE
+          x=self%geom%cgop(:,:,g)
+        END IF
+        f1(qz,qy,qx)=x(1,1)*flux(1,m,f)+x(2,1)*flux(2,m,f)+x(3,1)*flux(3,m,f)
+        f2(qz,qy,qx)=x(1,2)*flux(1,m,f)+x(2,2)*flux(2,m,f)+x(3,2)*flux(3,m,f)
+        f3(qz,qy,qx)=x(1,3)*flux(1,m,f)+x(2,3)*flux(2,m,f)+x(3,3)*flux(3,m,f)
+      END DO
+    END DO
+  END DO
+  u1=0.d0; u2=0.d0; u3=0.d0
+  IF(iq==qcache_val)THEN
+    CALL sf_contract_3d_adj(n1,n1,nc1,nq,self%sf_b1t,self%sf_b1,self%sf_bc1,f1,u1,1.d0)
+    CALL sf_contract_3d_adj(n1,nc1,n1,nq,self%sf_b1t,self%sf_bc1,self%sf_b1,f2,u2,1.d0)
+    CALL sf_contract_3d_adj(nc1,n1,n1,nq,self%sf_bc1t,self%sf_b1,self%sf_b1,f3,u3,1.d0)
+  ELSE
+    ! u1 += -dy^T(f1) - dz^T(f2)
+    DO ix=1,nc1
+      t2a(:,:,ix)=-f1(:,:,1)*self%sf_bc1(ix,1)
+      t2b(:,:,ix)=-f2(:,:,1)*self%sf_bc1(ix,1)
+      DO qx=2,nq
+        t2a(:,:,ix)=t2a(:,:,ix)-f1(:,:,qx)*self%sf_bc1(ix,qx)
+        t2b(:,:,ix)=t2b(:,:,ix)-f2(:,:,qx)*self%sf_bc1(ix,qx)
+      END DO
+    END DO
+    DO ix=1,nc1
+      DO iy=1,n1
+        t1a(:,iy,ix)=t2a(:,1,ix)*self%sf_d1(iy,1)
+        t1b(:,iy,ix)=t2b(:,1,ix)*self%sf_b1(iy,1)
+        DO qy=2,nq
+          t1a(:,iy,ix)=t1a(:,iy,ix)+t2a(:,qy,ix)*self%sf_d1(iy,qy)
+          t1b(:,iy,ix)=t1b(:,iy,ix)+t2b(:,qy,ix)*self%sf_b1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO ix=1,nc1
+      DO iy=1,n1
+        DO iz=1,n1
+          u1(iz,iy,ix)=DOT_PRODUCT(self%sf_b1t(:,iz),t1a(:,iy,ix))+DOT_PRODUCT(self%sf_d1t(:,iz),t1b(:,iy,ix))
+        END DO
+      END DO
+    END DO
+    ! u2 += +dx^T(f1) - dz^T(f3)
+    DO ix=1,n1
+      s2a(:,:,ix)=f1(:,:,1)*self%sf_d1(ix,1)
+      s2b(:,:,ix)=-f3(:,:,1)*self%sf_b1(ix,1)
+      DO qx=2,nq
+        s2a(:,:,ix)=s2a(:,:,ix)+f1(:,:,qx)*self%sf_d1(ix,qx)
+        s2b(:,:,ix)=s2b(:,:,ix)-f3(:,:,qx)*self%sf_b1(ix,qx)
+      END DO
+    END DO
+    DO ix=1,n1
+      DO iy=1,nc1
+        s1a(:,iy,ix)=s2a(:,1,ix)*self%sf_bc1(iy,1)
+        s1b(:,iy,ix)=s2b(:,1,ix)*self%sf_bc1(iy,1)
+        DO qy=2,nq
+          s1a(:,iy,ix)=s1a(:,iy,ix)+s2a(:,qy,ix)*self%sf_bc1(iy,qy)
+          s1b(:,iy,ix)=s1b(:,iy,ix)+s2b(:,qy,ix)*self%sf_bc1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      DO iy=1,nc1
+        DO iz=1,n1
+          u2(iz,iy,ix)=DOT_PRODUCT(self%sf_b1t(:,iz),s1a(:,iy,ix))+DOT_PRODUCT(self%sf_d1t(:,iz),s1b(:,iy,ix))
+        END DO
+      END DO
+    END DO
+    ! u3 += +dx^T(f2) + dy^T(f3)
+    DO ix=1,n1
+      r2a(:,:,ix)=f2(:,:,1)*self%sf_d1(ix,1)
+      r2b(:,:,ix)=f3(:,:,1)*self%sf_b1(ix,1)
+      DO qx=2,nq
+        r2a(:,:,ix)=r2a(:,:,ix)+f2(:,:,qx)*self%sf_d1(ix,qx)
+        r2b(:,:,ix)=r2b(:,:,ix)+f3(:,:,qx)*self%sf_b1(ix,qx)
+      END DO
+    END DO
+    DO ix=1,n1
+      DO iy=1,n1
+        r1a(:,iy,ix)=r2a(:,1,ix)*self%sf_b1(iy,1)+r2b(:,1,ix)*self%sf_d1(iy,1)
+        DO qy=2,nq
+          r1a(:,iy,ix)=r1a(:,iy,ix)+r2a(:,qy,ix)*self%sf_b1(iy,qy)+r2b(:,qy,ix)*self%sf_d1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      DO iy=1,n1
+        DO iz=1,nc1
+          u3(iz,iy,ix)=DOT_PRODUCT(self%sf_bc1t(:,iz),r1a(:,iy,ix))
+        END DO
+      END DO
+    END DO
+  END IF
+  u1f=RESHAPE(u1,(/n1*n1*nc1/))
+  u2f=RESHAPE(u2,(/n1*nc1*n1/))
+  u3f=RESHAPE(u3,(/nc1*n1*n1/))
+  DO k=self%sf_c0(1),self%sf_c0(2)-1
+    rw(self%sf_dof(k),f)=rw(self%sf_dof(k),f)+self%sf_val(k)*u1f(self%sf_idx(k))
+  END DO
+  DO k=self%sf_c0(2),self%sf_c0(3)-1
+    rw(self%sf_dof(k),f)=rw(self%sf_dof(k),f)+self%sf_val(k)*u2f(self%sf_idx(k))
+  END DO
+  DO k=self%sf_c0(3),self%sf_c0(4)-1
+    rw(self%sf_dof(k),f)=rw(self%sf_dof(k),f)+self%sf_val(k)*u3f(self%sf_idx(k))
+  END DO
+END DO
+END SUBROUTINE qcache_hex_sf_accum_hcurl
+!------------------------------------------------------------------------------
+!> Reconstruct both values and derivatives (gradients or curls) at all quadrature points of a cell
+!!
+!! On hexes with sum-factorization enabled, shares the canonical-frame transform and the first
+!! two 1D tensor contraction stages between the value and derivative outputs. Falls back to two
+!! \ref fem_qcache_interp_cell calls otherwise.
+!------------------------------------------------------------------------------
+SUBROUTINE fem_qcache_interp_cell_both(self,cell,coefs,nfld,out_v,out_d,work)
+TYPE(oft_fem_qcache), INTENT(in) :: self !< Basis cache
+INTEGER(i4), INTENT(in) :: cell !< Cell index
+REAL(r8), CONTIGUOUS, INTENT(in) :: coefs(:,:) !< Local DOF coefficients [nce,nfld]
+INTEGER(i4), INTENT(in) :: nfld !< Number of fields
+REAL(r8), CONTIGUOUS, INTENT(out) :: out_v(:,:,:) !< Values [1 or 3,nqp,nfld]
+REAL(r8), CONTIGUOUS, INTENT(out) :: out_d(:,:,:) !< Gradients or curls [3,nqp,nfld]
+REAL(r8), CONTIGUOUS, INTENT(inout) :: work(:) !< Workspace [\ref fem_qcache_work_size]
+INTEGER(i4) :: iqd
+IF(self%basis==qcache_basis_hcurl)THEN
+  iqd=qcache_curl
+ELSE
+  iqd=qcache_grad
+END IF
+IF(.NOT.(fem_qcache_use_hex_sf.AND.self%hex_sf_ok))THEN
+  CALL fem_qcache_interp_cell(self,qcache_val,cell,coefs,nfld,out_v,work)
+  CALL fem_qcache_interp_cell(self,iqd,cell,coefs,nfld,out_d,work)
+  RETURN
+END IF
+CALL qcache_interp_cell_both_hex(self,cell,coefs,nfld,out_v,out_d,work(1:self%nce*nfld))
+END SUBROUTINE fem_qcache_interp_cell_both
+!------------------------------------------------------------------------------
+!> Fused hex sum-factorized interpolation of both values and derivatives
+!------------------------------------------------------------------------------
+SUBROUTINE qcache_interp_cell_both_hex(self,cell,coefs,nfld,out_v,out_d,cw)
+TYPE(oft_fem_qcache), INTENT(in) :: self
+INTEGER(i4), INTENT(in) :: cell,nfld
+REAL(r8), CONTIGUOUS, INTENT(in) :: coefs(:,:)
+REAL(r8), CONTIGUOUS, INTENT(out) :: out_v(:,:,:),out_d(:,:,:)
+REAL(r8), INTENT(inout) :: cw(self%nce,nfld)
+INTEGER(i4) :: n1,nc1,nq,f,k,ix,iy,iz,qx,qy,qz,m,g
+REAL(r8) :: x(3,3),xc(3,3),l1,l2,l3
+REAL(r8) :: u(self%sf_n1**3),u3(self%sf_n1,self%sf_n1,self%sf_n1)
+REAL(r8) :: t1v(self%geom%nq1d,self%sf_n1,self%sf_n1),t1d(self%geom%nq1d,self%sf_n1,self%sf_n1)
+REAL(r8) :: t2vv(self%geom%nq1d,self%geom%nq1d,self%sf_n1),t2dv(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: t2vd(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: v0(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: gx(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d),gy(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: gz(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: u1f(MAX(1,self%sf_n1*self%sf_n1*self%sf_nc1)),u2f(MAX(1,self%sf_n1*self%sf_nc1*self%sf_n1))
+REAL(r8) :: u3f(MAX(1,self%sf_nc1*self%sf_n1*self%sf_n1))
+REAL(r8) :: u1(self%sf_n1,self%sf_n1,MAX(1,self%sf_nc1)),u2(self%sf_n1,MAX(1,self%sf_nc1),self%sf_n1)
+REAL(r8) :: u3c(MAX(1,self%sf_nc1),self%sf_n1,self%sf_n1)
+REAL(r8) :: t1a(self%geom%nq1d,self%sf_n1,MAX(1,self%sf_nc1)),t1b(self%geom%nq1d,self%sf_n1,MAX(1,self%sf_nc1))
+REAL(r8) :: t2v(self%geom%nq1d,self%geom%nq1d,MAX(1,self%sf_nc1)),t2a(self%geom%nq1d,self%geom%nq1d,MAX(1,self%sf_nc1))
+REAL(r8) :: t2b(self%geom%nq1d,self%geom%nq1d,MAX(1,self%sf_nc1))
+REAL(r8) :: s1a(self%geom%nq1d,MAX(1,self%sf_nc1),self%sf_n1),s1b(self%geom%nq1d,MAX(1,self%sf_nc1),self%sf_n1)
+REAL(r8) :: s2a(self%geom%nq1d,self%geom%nq1d,self%sf_n1),s2b(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: r1a(self%geom%nq1d,self%sf_n1,self%sf_n1)
+REAL(r8) :: r2a(self%geom%nq1d,self%geom%nq1d,self%sf_n1),r2b(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: v1(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d),v2(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: v3(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: dy1(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d),dz1(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: dx2(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d),dz2(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: dx3(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d),dy3(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+n1=self%sf_n1; nc1=self%sf_nc1; nq=self%geom%nq1d
+CALL qcache_to_canon(self,cell,coefs,cw,nfld)
+IF(self%basis/=qcache_basis_hcurl)THEN
+  DO f=1,nfld
+    u=0.d0
+    DO k=1,self%sf_nnz
+      u(self%sf_idx(k))=u(self%sf_idx(k))+self%sf_val(k)*cw(self%sf_dof(k),f)
+    END DO
+    u3=RESHAPE(u,(/n1,n1,n1/))
+    DO ix=1,n1
+      DO iy=1,n1
+        t1v(:,iy,ix)=self%sf_b1t(:,1)*u3(1,iy,ix)
+        t1d(:,iy,ix)=self%sf_d1t(:,1)*u3(1,iy,ix)
+        DO iz=2,n1
+          t1v(:,iy,ix)=t1v(:,iy,ix)+self%sf_b1t(:,iz)*u3(iz,iy,ix)
+          t1d(:,iy,ix)=t1d(:,iy,ix)+self%sf_d1t(:,iz)*u3(iz,iy,ix)
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      DO qy=1,nq
+        t2vv(:,qy,ix)=t1v(:,1,ix)*self%sf_b1(1,qy)
+        t2dv(:,qy,ix)=t1v(:,1,ix)*self%sf_d1(1,qy)
+        t2vd(:,qy,ix)=t1d(:,1,ix)*self%sf_b1(1,qy)
+        DO iy=2,n1
+          t2vv(:,qy,ix)=t2vv(:,qy,ix)+t1v(:,iy,ix)*self%sf_b1(iy,qy)
+          t2dv(:,qy,ix)=t2dv(:,qy,ix)+t1v(:,iy,ix)*self%sf_d1(iy,qy)
+          t2vd(:,qy,ix)=t2vd(:,qy,ix)+t1d(:,iy,ix)*self%sf_b1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO qx=1,nq
+      v0(:,:,qx)=t2vv(:,:,1)*self%sf_b1(1,qx)
+      gx(:,:,qx)=t2vv(:,:,1)*self%sf_d1(1,qx)
+      gy(:,:,qx)=t2dv(:,:,1)*self%sf_b1(1,qx)
+      gz(:,:,qx)=t2vd(:,:,1)*self%sf_b1(1,qx)
+      DO ix=2,n1
+        v0(:,:,qx)=v0(:,:,qx)+t2vv(:,:,ix)*self%sf_b1(ix,qx)
+        gx(:,:,qx)=gx(:,:,qx)+t2vv(:,:,ix)*self%sf_d1(ix,qx)
+        gy(:,:,qx)=gy(:,:,qx)+t2dv(:,:,ix)*self%sf_b1(ix,qx)
+        gz(:,:,qx)=gz(:,:,qx)+t2vd(:,:,ix)*self%sf_b1(ix,qx)
+      END DO
+    END DO
+    m=0
+    DO qx=1,nq
+      DO qy=1,nq
+        DO qz=1,nq
+          m=m+1
+          out_v(1,m,f)=v0(qz,qy,qx)
+          g=self%geom%goff(cell)+(m-1)*self%geom%gstride(cell)
+          x=self%geom%gop(:,:,g)
+          l1=gx(qz,qy,qx); l2=gy(qz,qy,qx); l3=gz(qz,qy,qx)
+          out_d(1,m,f)=x(1,1)*l1+x(1,2)*l2+x(1,3)*l3
+          out_d(2,m,f)=x(2,1)*l1+x(2,2)*l2+x(2,3)*l3
+          out_d(3,m,f)=x(3,1)*l1+x(3,2)*l2+x(3,3)*l3
+        END DO
+      END DO
+    END DO
+  END DO
+ELSE
+  DO f=1,nfld
+    u1f=0.d0; u2f=0.d0; u3f=0.d0
+    DO k=self%sf_c0(1),self%sf_c0(2)-1
+      u1f(self%sf_idx(k))=u1f(self%sf_idx(k))+self%sf_val(k)*cw(self%sf_dof(k),f)
+    END DO
+    DO k=self%sf_c0(2),self%sf_c0(3)-1
+      u2f(self%sf_idx(k))=u2f(self%sf_idx(k))+self%sf_val(k)*cw(self%sf_dof(k),f)
+    END DO
+    DO k=self%sf_c0(3),self%sf_c0(4)-1
+      u3f(self%sf_idx(k))=u3f(self%sf_idx(k))+self%sf_val(k)*cw(self%sf_dof(k),f)
+    END DO
+    u1=RESHAPE(u1f,(/n1,n1,nc1/))
+    u2=RESHAPE(u2f,(/n1,nc1,n1/))
+    u3c=RESHAPE(u3f,(/nc1,n1,n1/))
+    ! u1 -> v1, dy(u1), dz(u1)
+    DO ix=1,nc1
+      DO iy=1,n1
+        t1a(:,iy,ix)=self%sf_b1t(:,1)*u1(1,iy,ix)
+        t1b(:,iy,ix)=self%sf_d1t(:,1)*u1(1,iy,ix)
+        DO iz=2,n1
+          t1a(:,iy,ix)=t1a(:,iy,ix)+self%sf_b1t(:,iz)*u1(iz,iy,ix)
+          t1b(:,iy,ix)=t1b(:,iy,ix)+self%sf_d1t(:,iz)*u1(iz,iy,ix)
+        END DO
+      END DO
+    END DO
+    DO ix=1,nc1
+      DO qy=1,nq
+        t2v(:,qy,ix)=t1a(:,1,ix)*self%sf_b1(1,qy)
+        t2a(:,qy,ix)=t1a(:,1,ix)*self%sf_d1(1,qy)
+        t2b(:,qy,ix)=t1b(:,1,ix)*self%sf_b1(1,qy)
+        DO iy=2,n1
+          t2v(:,qy,ix)=t2v(:,qy,ix)+t1a(:,iy,ix)*self%sf_b1(iy,qy)
+          t2a(:,qy,ix)=t2a(:,qy,ix)+t1a(:,iy,ix)*self%sf_d1(iy,qy)
+          t2b(:,qy,ix)=t2b(:,qy,ix)+t1b(:,iy,ix)*self%sf_b1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO qx=1,nq
+      v1(:,:,qx)=t2v(:,:,1)*self%sf_bc1(1,qx)
+      dy1(:,:,qx)=t2a(:,:,1)*self%sf_bc1(1,qx)
+      dz1(:,:,qx)=t2b(:,:,1)*self%sf_bc1(1,qx)
+      DO ix=2,nc1
+        v1(:,:,qx)=v1(:,:,qx)+t2v(:,:,ix)*self%sf_bc1(ix,qx)
+        dy1(:,:,qx)=dy1(:,:,qx)+t2a(:,:,ix)*self%sf_bc1(ix,qx)
+        dz1(:,:,qx)=dz1(:,:,qx)+t2b(:,:,ix)*self%sf_bc1(ix,qx)
+      END DO
+    END DO
+    ! u2 -> v2, dx(u2), dz(u2)
+    DO ix=1,n1
+      DO iy=1,nc1
+        s1a(:,iy,ix)=self%sf_b1t(:,1)*u2(1,iy,ix)
+        s1b(:,iy,ix)=self%sf_d1t(:,1)*u2(1,iy,ix)
+        DO iz=2,n1
+          s1a(:,iy,ix)=s1a(:,iy,ix)+self%sf_b1t(:,iz)*u2(iz,iy,ix)
+          s1b(:,iy,ix)=s1b(:,iy,ix)+self%sf_d1t(:,iz)*u2(iz,iy,ix)
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      DO qy=1,nq
+        s2a(:,qy,ix)=s1a(:,1,ix)*self%sf_bc1(1,qy)
+        s2b(:,qy,ix)=s1b(:,1,ix)*self%sf_bc1(1,qy)
+        DO iy=2,nc1
+          s2a(:,qy,ix)=s2a(:,qy,ix)+s1a(:,iy,ix)*self%sf_bc1(iy,qy)
+          s2b(:,qy,ix)=s2b(:,qy,ix)+s1b(:,iy,ix)*self%sf_bc1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO qx=1,nq
+      v2(:,:,qx)=s2a(:,:,1)*self%sf_b1(1,qx)
+      dx2(:,:,qx)=s2a(:,:,1)*self%sf_d1(1,qx)
+      dz2(:,:,qx)=s2b(:,:,1)*self%sf_b1(1,qx)
+      DO ix=2,n1
+        v2(:,:,qx)=v2(:,:,qx)+s2a(:,:,ix)*self%sf_b1(ix,qx)
+        dx2(:,:,qx)=dx2(:,:,qx)+s2a(:,:,ix)*self%sf_d1(ix,qx)
+        dz2(:,:,qx)=dz2(:,:,qx)+s2b(:,:,ix)*self%sf_b1(ix,qx)
+      END DO
+    END DO
+    ! u3 -> v3, dx(u3), dy(u3)
+    DO ix=1,n1
+      DO iy=1,n1
+        r1a(:,iy,ix)=self%sf_bc1t(:,1)*u3c(1,iy,ix)
+        DO iz=2,nc1
+          r1a(:,iy,ix)=r1a(:,iy,ix)+self%sf_bc1t(:,iz)*u3c(iz,iy,ix)
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      DO qy=1,nq
+        r2a(:,qy,ix)=r1a(:,1,ix)*self%sf_b1(1,qy)
+        r2b(:,qy,ix)=r1a(:,1,ix)*self%sf_d1(1,qy)
+        DO iy=2,n1
+          r2a(:,qy,ix)=r2a(:,qy,ix)+r1a(:,iy,ix)*self%sf_b1(iy,qy)
+          r2b(:,qy,ix)=r2b(:,qy,ix)+r1a(:,iy,ix)*self%sf_d1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO qx=1,nq
+      v3(:,:,qx)=r2a(:,:,1)*self%sf_b1(1,qx)
+      dx3(:,:,qx)=r2a(:,:,1)*self%sf_d1(1,qx)
+      dy3(:,:,qx)=r2b(:,:,1)*self%sf_b1(1,qx)
+      DO ix=2,n1
+        v3(:,:,qx)=v3(:,:,qx)+r2a(:,:,ix)*self%sf_b1(ix,qx)
+        dx3(:,:,qx)=dx3(:,:,qx)+r2a(:,:,ix)*self%sf_d1(ix,qx)
+        dy3(:,:,qx)=dy3(:,:,qx)+r2b(:,:,ix)*self%sf_b1(ix,qx)
+      END DO
+    END DO
+    m=0
+    DO qx=1,nq
+      DO qy=1,nq
+        DO qz=1,nq
+          m=m+1
+          g=self%geom%goff(cell)+(m-1)*self%geom%gstride(cell)
+          x=self%geom%gop(:,:,g); xc=self%geom%cgop(:,:,g)
+          l1=v1(qz,qy,qx); l2=v2(qz,qy,qx); l3=v3(qz,qy,qx)
+          out_v(1,m,f)=x(1,1)*l1+x(1,2)*l2+x(1,3)*l3
+          out_v(2,m,f)=x(2,1)*l1+x(2,2)*l2+x(2,3)*l3
+          out_v(3,m,f)=x(3,1)*l1+x(3,2)*l2+x(3,3)*l3
+          l1=dx2(qz,qy,qx)-dy1(qz,qy,qx)
+          l2=dx3(qz,qy,qx)-dz1(qz,qy,qx)
+          l3=dy3(qz,qy,qx)-dz2(qz,qy,qx)
+          out_d(1,m,f)=xc(1,1)*l1+xc(1,2)*l2+xc(1,3)*l3
+          out_d(2,m,f)=xc(2,1)*l1+xc(2,2)*l2+xc(2,3)*l3
+          out_d(3,m,f)=xc(3,1)*l1+xc(3,2)*l2+xc(3,3)*l3
+        END DO
+      END DO
+    END DO
+  END DO
+END IF
+END SUBROUTINE qcache_interp_cell_both_hex
+!------------------------------------------------------------------------------
+!> Accumulate both value and derivative (gradient or curl) fluxes over all quadrature points of a cell
+!!
+!! On hexes with sum-factorization enabled, fuses both fluxes into a single 3-stage adjoint
+!! tensor contraction and one canonical-to-cell orientation map. Falls back to two
+!! \ref fem_qcache_accum_cell calls otherwise.
+!------------------------------------------------------------------------------
+SUBROUTINE fem_qcache_accum_cell_both(self,cell,flux_v,flux_d,nfld,res,work)
+TYPE(oft_fem_qcache), INTENT(in) :: self !< Basis cache
+INTEGER(i4), INTENT(in) :: cell !< Cell index
+REAL(r8), CONTIGUOUS, INTENT(in) :: flux_v(:,:,:) !< Value fluxes [1 or 3,nqp,nfld]
+REAL(r8), CONTIGUOUS, INTENT(in) :: flux_d(:,:,:) !< Gradient or curl fluxes [3,nqp,nfld]
+INTEGER(i4), INTENT(in) :: nfld !< Number of fields
+REAL(r8), CONTIGUOUS, INTENT(inout) :: res(:,:) !< Local residuals [nce,nfld]
+REAL(r8), CONTIGUOUS, INTENT(inout) :: work(:) !< Workspace [\ref fem_qcache_work_size]
+INTEGER(i4) :: iqd
+IF(self%basis==qcache_basis_hcurl)THEN
+  iqd=qcache_curl
+ELSE
+  iqd=qcache_grad
+END IF
+IF(.NOT.(fem_qcache_use_hex_sf.AND.self%hex_sf_ok))THEN
+  CALL fem_qcache_accum_cell(self,qcache_val,cell,flux_v,nfld,res,work)
+  CALL fem_qcache_accum_cell(self,iqd,cell,flux_d,nfld,res,work)
+  RETURN
+END IF
+CALL qcache_accum_cell_both_hex(self,cell,flux_v,flux_d,nfld,res,work(1:self%nce*nfld))
+END SUBROUTINE fem_qcache_accum_cell_both
+!------------------------------------------------------------------------------
+!> Fused hex sum-factorized adjoint accumulation of both value and derivative fluxes
+!------------------------------------------------------------------------------
+SUBROUTINE qcache_accum_cell_both_hex(self,cell,flux_v,flux_d,nfld,res,rw)
+TYPE(oft_fem_qcache), INTENT(in) :: self
+INTEGER(i4), INTENT(in) :: cell,nfld
+REAL(r8), CONTIGUOUS, INTENT(in) :: flux_v(:,:,:),flux_d(:,:,:)
+REAL(r8), CONTIGUOUS, INTENT(inout) :: res(:,:)
+REAL(r8), INTENT(inout) :: rw(self%nce,nfld)
+INTEGER(i4) :: n1,nc1,nq,f,k,ix,iy,iz,qx,qy,qz,m,g
+REAL(r8) :: x(3,3),xc(3,3)
+REAL(r8) :: u(self%sf_n1**3),u3(self%sf_n1,self%sf_n1,self%sf_n1)
+REAL(r8) :: fv(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: fx(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d),fy(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: fz(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: t2vv(self%geom%nq1d,self%geom%nq1d,self%sf_n1),t2dv(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: t2vd(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: t1v(self%geom%nq1d,self%sf_n1,self%sf_n1),t1d(self%geom%nq1d,self%sf_n1,self%sf_n1)
+REAL(r8) :: u1(self%sf_n1,self%sf_n1,MAX(1,self%sf_nc1)),u2(self%sf_n1,MAX(1,self%sf_nc1),self%sf_n1)
+REAL(r8) :: u3c(MAX(1,self%sf_nc1),self%sf_n1,self%sf_n1)
+REAL(r8) :: u1f(MAX(1,self%sf_n1*self%sf_n1*self%sf_nc1)),u2f(MAX(1,self%sf_n1*self%sf_nc1*self%sf_n1))
+REAL(r8) :: u3f(MAX(1,self%sf_nc1*self%sf_n1*self%sf_n1))
+REAL(r8) :: v1(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d),v2(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: v3(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: c1(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d),c2(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: c3(self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: t2v(self%geom%nq1d,self%geom%nq1d,MAX(1,self%sf_nc1)),t2a(self%geom%nq1d,self%geom%nq1d,MAX(1,self%sf_nc1))
+REAL(r8) :: t2b(self%geom%nq1d,self%geom%nq1d,MAX(1,self%sf_nc1))
+REAL(r8) :: t1a(self%geom%nq1d,self%sf_n1,MAX(1,self%sf_nc1)),t1b(self%geom%nq1d,self%sf_n1,MAX(1,self%sf_nc1))
+REAL(r8) :: s2a(self%geom%nq1d,self%geom%nq1d,self%sf_n1),s2b(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: s1a(self%geom%nq1d,MAX(1,self%sf_nc1),self%sf_n1),s1b(self%geom%nq1d,MAX(1,self%sf_nc1),self%sf_n1)
+REAL(r8) :: r2a(self%geom%nq1d,self%geom%nq1d,self%sf_n1),r2b(self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: r1a(self%geom%nq1d,self%sf_n1,self%sf_n1)
+n1=self%sf_n1; nc1=self%sf_nc1; nq=self%geom%nq1d
+rw=0.d0
+IF(self%basis/=qcache_basis_hcurl)THEN
+  DO f=1,nfld
+    m=0
+    DO qx=1,nq
+      DO qy=1,nq
+        DO qz=1,nq
+          m=m+1
+          fv(qz,qy,qx)=flux_v(1,m,f)
+          g=self%geom%goff(cell)+(m-1)*self%geom%gstride(cell)
+          x=self%geom%gop(:,:,g)
+          fx(qz,qy,qx)=x(1,1)*flux_d(1,m,f)+x(2,1)*flux_d(2,m,f)+x(3,1)*flux_d(3,m,f)
+          fy(qz,qy,qx)=x(1,2)*flux_d(1,m,f)+x(2,2)*flux_d(2,m,f)+x(3,2)*flux_d(3,m,f)
+          fz(qz,qy,qx)=x(1,3)*flux_d(1,m,f)+x(2,3)*flux_d(2,m,f)+x(3,3)*flux_d(3,m,f)
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      t2vv(:,:,ix)=fv(:,:,1)*self%sf_b1(ix,1)+fx(:,:,1)*self%sf_d1(ix,1)
+      t2dv(:,:,ix)=fy(:,:,1)*self%sf_b1(ix,1)
+      t2vd(:,:,ix)=fz(:,:,1)*self%sf_b1(ix,1)
+      DO qx=2,nq
+        t2vv(:,:,ix)=t2vv(:,:,ix)+fv(:,:,qx)*self%sf_b1(ix,qx)+fx(:,:,qx)*self%sf_d1(ix,qx)
+        t2dv(:,:,ix)=t2dv(:,:,ix)+fy(:,:,qx)*self%sf_b1(ix,qx)
+        t2vd(:,:,ix)=t2vd(:,:,ix)+fz(:,:,qx)*self%sf_b1(ix,qx)
+      END DO
+    END DO
+    DO ix=1,n1
+      DO iy=1,n1
+        t1v(:,iy,ix)=t2vv(:,1,ix)*self%sf_b1(iy,1)+t2dv(:,1,ix)*self%sf_d1(iy,1)
+        t1d(:,iy,ix)=t2vd(:,1,ix)*self%sf_b1(iy,1)
+        DO qy=2,nq
+          t1v(:,iy,ix)=t1v(:,iy,ix)+t2vv(:,qy,ix)*self%sf_b1(iy,qy)+t2dv(:,qy,ix)*self%sf_d1(iy,qy)
+          t1d(:,iy,ix)=t1d(:,iy,ix)+t2vd(:,qy,ix)*self%sf_b1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      DO iy=1,n1
+        DO iz=1,n1
+          u3(iz,iy,ix)=DOT_PRODUCT(self%sf_b1t(:,iz),t1v(:,iy,ix)) &
+            +DOT_PRODUCT(self%sf_d1t(:,iz),t1d(:,iy,ix))
+        END DO
+      END DO
+    END DO
+    u=RESHAPE(u3,(/n1**3/))
+    DO k=1,self%sf_nnz
+      rw(self%sf_dof(k),f)=rw(self%sf_dof(k),f)+self%sf_val(k)*u(self%sf_idx(k))
+    END DO
+  END DO
+ELSE
+  DO f=1,nfld
+    m=0
+    DO qx=1,nq
+      DO qy=1,nq
+        DO qz=1,nq
+          m=m+1
+          g=self%geom%goff(cell)+(m-1)*self%geom%gstride(cell)
+          x=self%geom%gop(:,:,g); xc=self%geom%cgop(:,:,g)
+          v1(qz,qy,qx)=x(1,1)*flux_v(1,m,f)+x(2,1)*flux_v(2,m,f)+x(3,1)*flux_v(3,m,f)
+          v2(qz,qy,qx)=x(1,2)*flux_v(1,m,f)+x(2,2)*flux_v(2,m,f)+x(3,2)*flux_v(3,m,f)
+          v3(qz,qy,qx)=x(1,3)*flux_v(1,m,f)+x(2,3)*flux_v(2,m,f)+x(3,3)*flux_v(3,m,f)
+          c1(qz,qy,qx)=xc(1,1)*flux_d(1,m,f)+xc(2,1)*flux_d(2,m,f)+xc(3,1)*flux_d(3,m,f)
+          c2(qz,qy,qx)=xc(1,2)*flux_d(1,m,f)+xc(2,2)*flux_d(2,m,f)+xc(3,2)*flux_d(3,m,f)
+          c3(qz,qy,qx)=xc(1,3)*flux_d(1,m,f)+xc(2,3)*flux_d(2,m,f)+xc(3,3)*flux_d(3,m,f)
+        END DO
+      END DO
+    END DO
+    ! u1: val(v1) - dy^T(c1) - dz^T(c2)
+    DO ix=1,nc1
+      t2v(:,:,ix)=v1(:,:,1)*self%sf_bc1(ix,1)
+      t2a(:,:,ix)=-c1(:,:,1)*self%sf_bc1(ix,1)
+      t2b(:,:,ix)=-c2(:,:,1)*self%sf_bc1(ix,1)
+      DO qx=2,nq
+        t2v(:,:,ix)=t2v(:,:,ix)+v1(:,:,qx)*self%sf_bc1(ix,qx)
+        t2a(:,:,ix)=t2a(:,:,ix)-c1(:,:,qx)*self%sf_bc1(ix,qx)
+        t2b(:,:,ix)=t2b(:,:,ix)-c2(:,:,qx)*self%sf_bc1(ix,qx)
+      END DO
+    END DO
+    DO ix=1,nc1
+      DO iy=1,n1
+        t1a(:,iy,ix)=t2v(:,1,ix)*self%sf_b1(iy,1)+t2a(:,1,ix)*self%sf_d1(iy,1)
+        t1b(:,iy,ix)=t2b(:,1,ix)*self%sf_b1(iy,1)
+        DO qy=2,nq
+          t1a(:,iy,ix)=t1a(:,iy,ix)+t2v(:,qy,ix)*self%sf_b1(iy,qy)+t2a(:,qy,ix)*self%sf_d1(iy,qy)
+          t1b(:,iy,ix)=t1b(:,iy,ix)+t2b(:,qy,ix)*self%sf_b1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO ix=1,nc1
+      DO iy=1,n1
+        DO iz=1,n1
+          u1(iz,iy,ix)=DOT_PRODUCT(self%sf_b1t(:,iz),t1a(:,iy,ix))+DOT_PRODUCT(self%sf_d1t(:,iz),t1b(:,iy,ix))
+        END DO
+      END DO
+    END DO
+    ! u2: val(v2) + dx^T(c1) - dz^T(c3)
+    DO ix=1,n1
+      s2a(:,:,ix)=v2(:,:,1)*self%sf_b1(ix,1)+c1(:,:,1)*self%sf_d1(ix,1)
+      s2b(:,:,ix)=-c3(:,:,1)*self%sf_b1(ix,1)
+      DO qx=2,nq
+        s2a(:,:,ix)=s2a(:,:,ix)+v2(:,:,qx)*self%sf_b1(ix,qx)+c1(:,:,qx)*self%sf_d1(ix,qx)
+        s2b(:,:,ix)=s2b(:,:,ix)-c3(:,:,qx)*self%sf_b1(ix,qx)
+      END DO
+    END DO
+    DO ix=1,n1
+      DO iy=1,nc1
+        s1a(:,iy,ix)=s2a(:,1,ix)*self%sf_bc1(iy,1)
+        s1b(:,iy,ix)=s2b(:,1,ix)*self%sf_bc1(iy,1)
+        DO qy=2,nq
+          s1a(:,iy,ix)=s1a(:,iy,ix)+s2a(:,qy,ix)*self%sf_bc1(iy,qy)
+          s1b(:,iy,ix)=s1b(:,iy,ix)+s2b(:,qy,ix)*self%sf_bc1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      DO iy=1,nc1
+        DO iz=1,n1
+          u2(iz,iy,ix)=DOT_PRODUCT(self%sf_b1t(:,iz),s1a(:,iy,ix))+DOT_PRODUCT(self%sf_d1t(:,iz),s1b(:,iy,ix))
+        END DO
+      END DO
+    END DO
+    ! u3: val(v3) + dx^T(c2) + dy^T(c3)
+    DO ix=1,n1
+      r2a(:,:,ix)=v3(:,:,1)*self%sf_b1(ix,1)+c2(:,:,1)*self%sf_d1(ix,1)
+      r2b(:,:,ix)=c3(:,:,1)*self%sf_b1(ix,1)
+      DO qx=2,nq
+        r2a(:,:,ix)=r2a(:,:,ix)+v3(:,:,qx)*self%sf_b1(ix,qx)+c2(:,:,qx)*self%sf_d1(ix,qx)
+        r2b(:,:,ix)=r2b(:,:,ix)+c3(:,:,qx)*self%sf_b1(ix,qx)
+      END DO
+    END DO
+    DO ix=1,n1
+      DO iy=1,n1
+        r1a(:,iy,ix)=r2a(:,1,ix)*self%sf_b1(iy,1)+r2b(:,1,ix)*self%sf_d1(iy,1)
+        DO qy=2,nq
+          r1a(:,iy,ix)=r1a(:,iy,ix)+r2a(:,qy,ix)*self%sf_b1(iy,qy)+r2b(:,qy,ix)*self%sf_d1(iy,qy)
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      DO iy=1,n1
+        DO iz=1,nc1
+          u3c(iz,iy,ix)=DOT_PRODUCT(self%sf_bc1t(:,iz),r1a(:,iy,ix))
+        END DO
+      END DO
+    END DO
+    u1f=RESHAPE(u1,(/n1*n1*nc1/))
+    u2f=RESHAPE(u2,(/n1*nc1*n1/))
+    u3f=RESHAPE(u3c,(/nc1*n1*n1/))
+    DO k=self%sf_c0(1),self%sf_c0(2)-1
+      rw(self%sf_dof(k),f)=rw(self%sf_dof(k),f)+self%sf_val(k)*u1f(self%sf_idx(k))
+    END DO
+    DO k=self%sf_c0(2),self%sf_c0(3)-1
+      rw(self%sf_dof(k),f)=rw(self%sf_dof(k),f)+self%sf_val(k)*u2f(self%sf_idx(k))
+    END DO
+    DO k=self%sf_c0(3),self%sf_c0(4)-1
+      rw(self%sf_dof(k),f)=rw(self%sf_dof(k),f)+self%sf_val(k)*u3f(self%sf_idx(k))
+    END DO
+  END DO
+END IF
+CALL qcache_from_canon(self,cell,rw,res,nfld)
+END SUBROUTINE qcache_accum_cell_both_hex
+!------------------------------------------------------------------------------
+!> Batched hex sum-factorized test-function contraction for local Jacobian matrix assembly
+!!
+!! Computes `c(1:nce,1:n) = Ev * wv(1:colv,:)^T + Ed * wd(cold0+1:n,:)^T` using L1-cache-blocked
+!! 3-stage 1D tensor contractions with the column index innermost, then maps rows from the
+!! canonical frame to the cell's DOFs. Requires `self%%hex_sf_ok` to be true.
+!------------------------------------------------------------------------------
+SUBROUTINE fem_qcache_accum_mat(self,cell,wv,wd,ldw,n,colv,cold0,c)
+TYPE(oft_fem_qcache), INTENT(in) :: self !< Basis cache (hex with sum-factorization)
+INTEGER(i4), INTENT(in) :: cell !< Cell index
+INTEGER(i4), INTENT(in) :: ldw !< Leading dimension of `wv` and `wd`
+INTEGER(i4), INTENT(in) :: n !< Total columns to form
+INTEGER(i4), INTENT(in) :: colv !< Last column with value test-function terms (0 if none)
+INTEGER(i4), INTENT(in) :: cold0 !< Column offset before first derivative column (`cold0+1..n`)
+REAL(r8), INTENT(in) :: wv(ldw,*) !< Contracted trial-side value terms [ldw, nval*nqp]
+REAL(r8), INTENT(in) :: wd(ldw,*) !< Contracted trial-side derivative terms [ldw, nder*nqp]
+REAL(r8), INTENT(out) :: c(self%nce,n) !< Output local matrix [nce, n]
+INTEGER(i4), PARAMETER :: nb_max = 64
+INTEGER(i4) :: j0,j1,nb,j,k,r,m,g,qx,qy,qz,ix,iy,iz,n1,nc1,nq,nv,nd,off
+INTEGER(i4) :: i,s,ndof,d0,o,ro,rr,kind
+REAL(r8) :: x(3,3),xc(3,3),bval,dval,sval,acc
+LOGICAL :: has_v,has_d
+REAL(r8) :: rwt(nb_max,self%nce)
+REAL(r8) :: fv(nb_max,self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: fx(nb_max,self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: fy(nb_max,self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: fz(nb_max,self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: t2vv(nb_max,self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: t2dv(nb_max,self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: t2vd(nb_max,self%geom%nq1d,self%geom%nq1d,self%sf_n1)
+REAL(r8) :: t1v(nb_max,self%geom%nq1d,self%sf_n1,self%sf_n1)
+REAL(r8) :: t1d(nb_max,self%geom%nq1d,self%sf_n1,self%sf_n1)
+REAL(r8) :: us(nb_max,self%sf_n1**3)
+REAL(r8) :: v1(nb_max,self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: v2(nb_max,self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: v3(nb_max,self%geom%nq1d,self%geom%nq1d,self%geom%nq1d)
+REAL(r8) :: u1(nb_max,self%sf_n1*self%sf_n1*MAX(1,self%sf_nc1))
+REAL(r8) :: u2(nb_max,self%sf_n1*MAX(1,self%sf_nc1)*self%sf_n1)
+REAL(r8) :: u3(nb_max,MAX(1,self%sf_nc1)*self%sf_n1*self%sf_n1)
+n1=self%sf_n1; nc1=self%sf_nc1; nq=self%geom%nq1d
+DO j0=1,n,nb_max
+  j1=MIN(n,j0+nb_max-1)
+  nb=j1-j0+1
+  has_v=(j0<=colv)
+  has_d=(j1>cold0)
+  rwt(1:nb,:)=0.d0
+  IF(self%basis/=qcache_basis_hcurl)THEN
+    !---Scalar space (Lagrange or H^1)
+    IF(has_v)THEN
+      nv=MIN(j1,colv)-j0+1
+      m=0
+      DO qx=1,nq
+        DO qy=1,nq
+          DO qz=1,nq
+            m=m+1
+            fv(1:nv,qz,qy,qx)=wv(j0:j0+nv-1,m)
+            IF(nv<nb)fv(nv+1:nb,qz,qy,qx)=0.d0
+          END DO
+        END DO
+      END DO
+    END IF
+    IF(has_d)THEN
+      nd=MAX(1,cold0+1-j0)
+      m=0
+      DO qx=1,nq
+        DO qy=1,nq
+          DO qz=1,nq
+            m=m+1
+            g=self%geom%goff(cell)+(m-1)*self%geom%gstride(cell)
+            x=self%geom%gop(:,:,g)
+            off=(m-1)*3
+            IF(nd>1)THEN
+              fx(1:nd-1,qz,qy,qx)=0.d0
+              fy(1:nd-1,qz,qy,qx)=0.d0
+              fz(1:nd-1,qz,qy,qx)=0.d0
+            END IF
+            !$omp simd
+            DO j=nd,nb
+              k=j0+j-1
+              fx(j,qz,qy,qx)=x(1,1)*wd(k,off+1)+x(2,1)*wd(k,off+2)+x(3,1)*wd(k,off+3)
+              fy(j,qz,qy,qx)=x(1,2)*wd(k,off+1)+x(2,2)*wd(k,off+2)+x(3,2)*wd(k,off+3)
+              fz(j,qz,qy,qx)=x(1,3)*wd(k,off+1)+x(2,3)*wd(k,off+2)+x(3,3)*wd(k,off+3)
+            END DO
+          END DO
+        END DO
+      END DO
+    END IF
+    IF(has_v.AND.(.NOT.has_d))THEN
+      ! Value-only block
+      DO ix=1,n1
+        DO qy=1,nq
+          DO qz=1,nq
+            t2vv(1:nb,qz,qy,ix)=fv(1:nb,qz,qy,1)*self%sf_b1(ix,1)
+            DO qx=2,nq
+              bval=self%sf_b1(ix,qx)
+              t2vv(1:nb,qz,qy,ix)=t2vv(1:nb,qz,qy,ix)+fv(1:nb,qz,qy,qx)*bval
+            END DO
+          END DO
+        END DO
+      END DO
+      DO ix=1,n1
+        DO iy=1,n1
+          DO qz=1,nq
+            t1v(1:nb,qz,iy,ix)=t2vv(1:nb,qz,1,ix)*self%sf_b1(iy,1)
+            DO qy=2,nq
+              bval=self%sf_b1(iy,qy)
+              t1v(1:nb,qz,iy,ix)=t1v(1:nb,qz,iy,ix)+t2vv(1:nb,qz,qy,ix)*bval
+            END DO
+          END DO
+        END DO
+      END DO
+      r=0
+      DO ix=1,n1
+        DO iy=1,n1
+          DO iz=1,n1
+            r=r+1
+            us(1:nb,r)=t1v(1:nb,1,iy,ix)*self%sf_b1(iz,1)
+            DO qz=2,nq
+              bval=self%sf_b1(iz,qz)
+              us(1:nb,r)=us(1:nb,r)+t1v(1:nb,qz,iy,ix)*bval
+            END DO
+          END DO
+        END DO
+      END DO
+    ELSE
+      ! Derivative-only or fused value+derivative block
+      DO ix=1,n1
+        DO qy=1,nq
+          DO qz=1,nq
+            IF(has_v)THEN
+              t2vv(1:nb,qz,qy,ix)=fv(1:nb,qz,qy,1)*self%sf_b1(ix,1)+fx(1:nb,qz,qy,1)*self%sf_d1(ix,1)
+            ELSE
+              t2vv(1:nb,qz,qy,ix)=fx(1:nb,qz,qy,1)*self%sf_d1(ix,1)
+            END IF
+            t2dv(1:nb,qz,qy,ix)=fy(1:nb,qz,qy,1)*self%sf_b1(ix,1)
+            t2vd(1:nb,qz,qy,ix)=fz(1:nb,qz,qy,1)*self%sf_b1(ix,1)
+            DO qx=2,nq
+              bval=self%sf_b1(ix,qx); dval=self%sf_d1(ix,qx)
+              IF(has_v)THEN
+                t2vv(1:nb,qz,qy,ix)=t2vv(1:nb,qz,qy,ix)+fv(1:nb,qz,qy,qx)*bval+fx(1:nb,qz,qy,qx)*dval
+              ELSE
+                t2vv(1:nb,qz,qy,ix)=t2vv(1:nb,qz,qy,ix)+fx(1:nb,qz,qy,qx)*dval
+              END IF
+              t2dv(1:nb,qz,qy,ix)=t2dv(1:nb,qz,qy,ix)+fy(1:nb,qz,qy,qx)*bval
+              t2vd(1:nb,qz,qy,ix)=t2vd(1:nb,qz,qy,ix)+fz(1:nb,qz,qy,qx)*bval
+            END DO
+          END DO
+        END DO
+      END DO
+      DO ix=1,n1
+        DO iy=1,n1
+          DO qz=1,nq
+            t1v(1:nb,qz,iy,ix)=t2vv(1:nb,qz,1,ix)*self%sf_b1(iy,1)+t2dv(1:nb,qz,1,ix)*self%sf_d1(iy,1)
+            t1d(1:nb,qz,iy,ix)=t2vd(1:nb,qz,1,ix)*self%sf_b1(iy,1)
+            DO qy=2,nq
+              bval=self%sf_b1(iy,qy); dval=self%sf_d1(iy,qy)
+              t1v(1:nb,qz,iy,ix)=t1v(1:nb,qz,iy,ix)+t2vv(1:nb,qz,qy,ix)*bval+t2dv(1:nb,qz,qy,ix)*dval
+              t1d(1:nb,qz,iy,ix)=t1d(1:nb,qz,iy,ix)+t2vd(1:nb,qz,qy,ix)*bval
+            END DO
+          END DO
+        END DO
+      END DO
+      r=0
+      DO ix=1,n1
+        DO iy=1,n1
+          DO iz=1,n1
+            r=r+1
+            us(1:nb,r)=t1v(1:nb,1,iy,ix)*self%sf_b1(iz,1)+t1d(1:nb,1,iy,ix)*self%sf_d1(iz,1)
+            DO qz=2,nq
+              bval=self%sf_b1(iz,qz); dval=self%sf_d1(iz,qz)
+              us(1:nb,r)=us(1:nb,r)+t1v(1:nb,qz,iy,ix)*bval+t1d(1:nb,qz,iy,ix)*dval
+            END DO
+          END DO
+        END DO
+      END DO
+    END IF
+    DO k=1,self%sf_nnz
+      sval=self%sf_val(k)
+      rwt(1:nb,self%sf_dof(k))=rwt(1:nb,self%sf_dof(k))+sval*us(1:nb,self%sf_idx(k))
+    END DO
+  ELSE
+    !---H(Curl) space
+    IF(has_v)THEN
+      nv=MIN(j1,colv)-j0+1
+      m=0
+      DO qx=1,nq
+        DO qy=1,nq
+          DO qz=1,nq
+            m=m+1
+            g=self%geom%goff(cell)+(m-1)*self%geom%gstride(cell)
+            x=self%geom%gop(:,:,g)
+            off=(m-1)*3
+            !$omp simd
+            DO j=1,nv
+              k=j0+j-1
+              v1(j,qz,qy,qx)=x(1,1)*wv(k,off+1)+x(2,1)*wv(k,off+2)+x(3,1)*wv(k,off+3)
+              v2(j,qz,qy,qx)=x(1,2)*wv(k,off+1)+x(2,2)*wv(k,off+2)+x(3,2)*wv(k,off+3)
+              v3(j,qz,qy,qx)=x(1,3)*wv(k,off+1)+x(2,3)*wv(k,off+2)+x(3,3)*wv(k,off+3)
+            END DO
+            IF(nv<nb)THEN
+              v1(nv+1:nb,qz,qy,qx)=0.d0; v2(nv+1:nb,qz,qy,qx)=0.d0; v3(nv+1:nb,qz,qy,qx)=0.d0
+            END IF
+          END DO
+        END DO
+      END DO
+    ELSE
+      v1(1:nb,:,:,:)=0.d0; v2(1:nb,:,:,:)=0.d0; v3(1:nb,:,:,:)=0.d0
+    END IF
+    IF(has_d)THEN
+      nd=MAX(1,cold0+1-j0)
+      m=0
+      DO qx=1,nq
+        DO qy=1,nq
+          DO qz=1,nq
+            m=m+1
+            g=self%geom%goff(cell)+(m-1)*self%geom%gstride(cell)
+            xc=self%geom%cgop(:,:,g)
+            off=(m-1)*3
+            IF(nd>1)THEN
+              fx(1:nd-1,qz,qy,qx)=0.d0; fy(1:nd-1,qz,qy,qx)=0.d0; fz(1:nd-1,qz,qy,qx)=0.d0
+            END IF
+            !$omp simd
+            DO j=nd,nb
+              k=j0+j-1
+              fx(j,qz,qy,qx)=xc(1,1)*wd(k,off+1)+xc(2,1)*wd(k,off+2)+xc(3,1)*wd(k,off+3)
+              fy(j,qz,qy,qx)=xc(1,2)*wd(k,off+1)+xc(2,2)*wd(k,off+2)+xc(3,2)*wd(k,off+3)
+              fz(j,qz,qy,qx)=xc(1,3)*wd(k,off+1)+xc(2,3)*wd(k,off+2)+xc(3,3)*wd(k,off+3)
+            END DO
+          END DO
+        END DO
+      END DO
+    ELSE
+      fx(1:nb,:,:,:)=0.d0; fy(1:nb,:,:,:)=0.d0; fz(1:nb,:,:,:)=0.d0
+    END IF
+    ! u1: v1 - dy^T(c1) - dz^T(c2)  (c1=fx, c2=fy, c3=fz)
+    DO ix=1,nc1
+      DO qy=1,nq
+        DO qz=1,nq
+          bval=self%sf_bc1(ix,1)
+          t2vv(1:nb,qz,qy,ix)=v1(1:nb,qz,qy,1)*bval
+          t2dv(1:nb,qz,qy,ix)=-fx(1:nb,qz,qy,1)*bval
+          t2vd(1:nb,qz,qy,ix)=-fy(1:nb,qz,qy,1)*bval
+          DO qx=2,nq
+            bval=self%sf_bc1(ix,qx)
+            t2vv(1:nb,qz,qy,ix)=t2vv(1:nb,qz,qy,ix)+v1(1:nb,qz,qy,qx)*bval
+            t2dv(1:nb,qz,qy,ix)=t2dv(1:nb,qz,qy,ix)-fx(1:nb,qz,qy,qx)*bval
+            t2vd(1:nb,qz,qy,ix)=t2vd(1:nb,qz,qy,ix)-fy(1:nb,qz,qy,qx)*bval
+          END DO
+        END DO
+      END DO
+    END DO
+    DO ix=1,nc1
+      DO iy=1,n1
+        DO qz=1,nq
+          t1v(1:nb,qz,iy,ix)=t2vv(1:nb,qz,1,ix)*self%sf_b1(iy,1)+t2dv(1:nb,qz,1,ix)*self%sf_d1(iy,1)
+          t1d(1:nb,qz,iy,ix)=t2vd(1:nb,qz,1,ix)*self%sf_b1(iy,1)
+          DO qy=2,nq
+            bval=self%sf_b1(iy,qy); dval=self%sf_d1(iy,qy)
+            t1v(1:nb,qz,iy,ix)=t1v(1:nb,qz,iy,ix)+t2vv(1:nb,qz,qy,ix)*bval+t2dv(1:nb,qz,qy,ix)*dval
+            t1d(1:nb,qz,iy,ix)=t1d(1:nb,qz,iy,ix)+t2vd(1:nb,qz,qy,ix)*bval
+          END DO
+        END DO
+      END DO
+    END DO
+    r=0
+    DO ix=1,nc1
+      DO iy=1,n1
+        DO iz=1,n1
+          r=r+1
+          u1(1:nb,r)=t1v(1:nb,1,iy,ix)*self%sf_b1(iz,1)+t1d(1:nb,1,iy,ix)*self%sf_d1(iz,1)
+          DO qz=2,nq
+            bval=self%sf_b1(iz,qz); dval=self%sf_d1(iz,qz)
+            u1(1:nb,r)=u1(1:nb,r)+t1v(1:nb,qz,iy,ix)*bval+t1d(1:nb,qz,iy,ix)*dval
+          END DO
+        END DO
+      END DO
+    END DO
+    ! u2: v2 + dx^T(c1) - dz^T(c3)
+    DO ix=1,n1
+      DO qy=1,nq
+        DO qz=1,nq
+          t2vv(1:nb,qz,qy,ix)=v2(1:nb,qz,qy,1)*self%sf_b1(ix,1)+fx(1:nb,qz,qy,1)*self%sf_d1(ix,1)
+          t2vd(1:nb,qz,qy,ix)=-fz(1:nb,qz,qy,1)*self%sf_b1(ix,1)
+          DO qx=2,nq
+            bval=self%sf_b1(ix,qx); dval=self%sf_d1(ix,qx)
+            t2vv(1:nb,qz,qy,ix)=t2vv(1:nb,qz,qy,ix)+v2(1:nb,qz,qy,qx)*bval+fx(1:nb,qz,qy,qx)*dval
+            t2vd(1:nb,qz,qy,ix)=t2vd(1:nb,qz,qy,ix)-fz(1:nb,qz,qy,qx)*bval
+          END DO
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      DO iy=1,nc1
+        DO qz=1,nq
+          bval=self%sf_bc1(iy,1)
+          t1v(1:nb,qz,iy,ix)=t2vv(1:nb,qz,1,ix)*bval
+          t1d(1:nb,qz,iy,ix)=t2vd(1:nb,qz,1,ix)*bval
+          DO qy=2,nq
+            bval=self%sf_bc1(iy,qy)
+            t1v(1:nb,qz,iy,ix)=t1v(1:nb,qz,iy,ix)+t2vv(1:nb,qz,qy,ix)*bval
+            t1d(1:nb,qz,iy,ix)=t1d(1:nb,qz,iy,ix)+t2vd(1:nb,qz,qy,ix)*bval
+          END DO
+        END DO
+      END DO
+    END DO
+    r=0
+    DO ix=1,n1
+      DO iy=1,nc1
+        DO iz=1,n1
+          r=r+1
+          u2(1:nb,r)=t1v(1:nb,1,iy,ix)*self%sf_b1(iz,1)+t1d(1:nb,1,iy,ix)*self%sf_d1(iz,1)
+          DO qz=2,nq
+            bval=self%sf_b1(iz,qz); dval=self%sf_d1(iz,qz)
+            u2(1:nb,r)=u2(1:nb,r)+t1v(1:nb,qz,iy,ix)*bval+t1d(1:nb,qz,iy,ix)*dval
+          END DO
+        END DO
+      END DO
+    END DO
+    ! u3: v3 + dx^T(c2) + dy^T(c3)
+    DO ix=1,n1
+      DO qy=1,nq
+        DO qz=1,nq
+          t2vv(1:nb,qz,qy,ix)=v3(1:nb,qz,qy,1)*self%sf_b1(ix,1)+fy(1:nb,qz,qy,1)*self%sf_d1(ix,1)
+          t2dv(1:nb,qz,qy,ix)=fz(1:nb,qz,qy,1)*self%sf_b1(ix,1)
+          DO qx=2,nq
+            bval=self%sf_b1(ix,qx); dval=self%sf_d1(ix,qx)
+            t2vv(1:nb,qz,qy,ix)=t2vv(1:nb,qz,qy,ix)+v3(1:nb,qz,qy,qx)*bval+fy(1:nb,qz,qy,qx)*dval
+            t2dv(1:nb,qz,qy,ix)=t2dv(1:nb,qz,qy,ix)+fz(1:nb,qz,qy,qx)*bval
+          END DO
+        END DO
+      END DO
+    END DO
+    DO ix=1,n1
+      DO iy=1,n1
+        DO qz=1,nq
+          t1v(1:nb,qz,iy,ix)=t2vv(1:nb,qz,1,ix)*self%sf_b1(iy,1)+t2dv(1:nb,qz,1,ix)*self%sf_d1(iy,1)
+          DO qy=2,nq
+            bval=self%sf_b1(iy,qy); dval=self%sf_d1(iy,qy)
+            t1v(1:nb,qz,iy,ix)=t1v(1:nb,qz,iy,ix)+t2vv(1:nb,qz,qy,ix)*bval+t2dv(1:nb,qz,qy,ix)*dval
+          END DO
+        END DO
+      END DO
+    END DO
+    r=0
+    DO ix=1,n1
+      DO iy=1,n1
+        DO iz=1,nc1
+          r=r+1
+          u3(1:nb,r)=t1v(1:nb,1,iy,ix)*self%sf_bc1(iz,1)
+          DO qz=2,nq
+            bval=self%sf_bc1(iz,qz)
+            u3(1:nb,r)=u3(1:nb,r)+t1v(1:nb,qz,iy,ix)*bval
+          END DO
+        END DO
+      END DO
+    END DO
+    DO k=self%sf_c0(1),self%sf_c0(2)-1
+      sval=self%sf_val(k)
+      rwt(1:nb,self%sf_dof(k))=rwt(1:nb,self%sf_dof(k))+sval*u1(1:nb,self%sf_idx(k))
+    END DO
+    DO k=self%sf_c0(2),self%sf_c0(3)-1
+      sval=self%sf_val(k)
+      rwt(1:nb,self%sf_dof(k))=rwt(1:nb,self%sf_dof(k))+sval*u2(1:nb,self%sf_idx(k))
+    END DO
+    DO k=self%sf_c0(3),self%sf_c0(4)-1
+      sval=self%sf_val(k)
+      rwt(1:nb,self%sf_dof(k))=rwt(1:nb,self%sf_dof(k))+sval*u3(1:nb,self%sf_idx(k))
+    END DO
+  END IF
+  !---Map canonical rows to cell DOFs and transpose into c(1:nce, j0:j1)
+  DO i=1,self%nent
+    ndof=self%ent_ndof(i)
+    IF(ndof==0)CYCLE
+    d0=self%ent_dof0(i)
+    kind=0
+    IF(self%ent_orient(i)>0)THEN
+      s=self%geom%orient(self%ent_orient(i),cell)
+      kind=self%xf_kind(s,i)
+      o=self%xf_off(s,i)
+    END IF
+    SELECT CASE(kind)
+    CASE(0)
+      DO j=1,nb
+        DO r=1,ndof
+          c(d0+r,j0+j-1)=rwt(j,d0+r)
+        END DO
+      END DO
+    CASE(1)
+      DO j=1,nb
+        DO r=1,ndof
+          c(d0+r,j0+j-1)=self%xf_sgn(o+r)*rwt(j,d0+self%xf_perm(o+r))
+        END DO
+      END DO
+    CASE(2)
+      ro=self%xf_roff(s,i)
+      DO j=1,nb
+        DO r=1,ndof
+          acc=0.d0
+          DO rr=1,self%xf_nreg(s,i)
+            acc=acc+self%xf_mat(o+(rr-1)*ndof+r)*rwt(j,self%xf_reg(ro+rr))
+          END DO
+          c(d0+r,j0+j-1)=acc
+        END DO
+      END DO
+    END SELECT
+  END DO
+END DO
+END SUBROUTINE fem_qcache_accum_mat
 END MODULE fem_quad_cache

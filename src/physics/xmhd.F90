@@ -61,8 +61,9 @@ USE fem_base, ONLY: fem_max_levels, fem_common_linkage, oft_fem_type, oft_ml_fem
 USE fem_composite, ONLY: oft_fem_comp_type, oft_ml_fem_comp_type, oft_ml_fe_comp_vecspace, &
   fem_comp_mat_create_rect
 USE fem_quad_cache, ONLY: fem_cell_shared_flags, oft_qcache_geom, oft_fem_qcache, qcache_val, qcache_grad, &
-  qcache_curl, fem_qcache_interp_cell, fem_qcache_accum_cell, fem_qcache_work_size, fem_qcache_cell_rows, &
-  fem_qcache_eval_cell
+  qcache_curl, fem_qcache_interp_cell, fem_qcache_accum_cell, fem_qcache_interp_cell_both, &
+  fem_qcache_accum_cell_both, fem_qcache_accum_mat, fem_qcache_use_hex_sf, fem_qcache_work_size, &
+  fem_qcache_cell_rows, fem_qcache_eval_cell
 USE fem_utils, ONLY: fem_avg_bcc, fem_interp, cc_interp, cross_interp, &
   tensor_dot_interp, fem_partition, fem_dirichlet_diag, fem_dirichlet_vec, &
   fem_map_flag
@@ -537,6 +538,7 @@ LOGICAL :: xmhd_mfnk = .FALSE. !< Use Jacobian free non-linear advance
 !! point (reference implementation), 1 = quadrature-point cache (default), see
 !! \ref xmhd::xmhd_resid_qcache "xmhd_resid_qcache" and \ref xmhd::xmhd_jac_qcache "xmhd_jac_qcache"
 INTEGER(i4), PUBLIC :: xmhd_qcache = 1
+LOGICAL, PUBLIC :: xmhd_hex_sf = .TRUE. !< Enable hex tensor-product sum-factorization in quadrature cache
 !> Precomputed CSR positions of local Jacobian entries for native matrices: 0 = off (search every
 !! entry), 1 = on (see \ref xmhd::xmhd_jac_posmap_setup "xmhd_jac_posmap_setup")
 INTEGER(i4), PUBLIC :: xmhd_jac_posmap = 1
@@ -691,7 +693,7 @@ namelist/xmhd_options/xmhd_jcb,xmhd_advec,xmhd_adv_den,xmhd_adv_temp,xmhd_hall,x
   xmhd_monitor_div,xmhd_mfnk,xmhd_diss_centered,eta_hyper,d2_dens,gmres_ninner,gmres_maxits, &
   dt_max,xmhd_lin_bdf2,xmhd_lin_euler_start,vel_scale,temp_scale, &
   xmhd_si,xmhd_si_sound,xmhd_si_full,ew_forcing,ew_gamma,ew_alpha,ew_eta0,ew_eta_max, &
-  xmhd_qcache,xmhd_jac_posmap,xmhd_jac_posmap_maxmb,xmhd_coarse_quad
+  xmhd_qcache,xmhd_hex_sf,xmhd_jac_posmap,xmhd_jac_posmap_maxmb,xmhd_coarse_quad
 DEBUG_STACK_PUSH
 !------------------------------------------------------------------------------
 ! Set defaults
@@ -772,6 +774,7 @@ IF((xmhd_jac_posmap<0).OR.(xmhd_jac_posmap>1))CALL oft_abort('Invalid "xmhd_jac_
   'xmhd_read_settings',__FILE__)
 IF((xmhd_qcache<0).OR.(xmhd_qcache>1))CALL oft_abort('Invalid "xmhd_qcache" (0 or 1)', &
   'xmhd_read_settings',__FILE__)
+fem_qcache_use_hex_sf=xmhd_hex_sf
 CALL xmhd_setup_regions
 DEBUG_STACK_POP
 END SUBROUTINE xmhd_read_settings
@@ -2876,15 +2879,32 @@ END SUBROUTINE xmhd_jac_wform
 !! `Ed_s(nce,nder*nqp)` are the value and derivative components of the row-space test functions
 !! (\ref xmhd_jac_gemm_nt).
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_jac_contract(plan,p,wk)
+SUBROUTINE xmhd_jac_contract(plan,p,wk,jqc,cell)
 TYPE(xmhd_jac_plan), INTENT(in) :: plan !< Block structure
 INTEGER(i4), INTENT(in) :: p !< Cell kind (1 fluid, 2 solid)
 TYPE(xmhd_jac_work), INTENT(inout) :: wk(3) !< Work arrays per row space
+TYPE(xmhd_qcache_data), OPTIONAL, TARGET, INTENT(in) :: jqc !< Optional quadrature-point cache for hex sum-factorization
+INTEGER(i4), OPTIONAL, INTENT(in) :: cell !< Cell index (required if `jqc` is present)
 INTEGER(i4) :: s,m,n,colv,cold0,ldw
+TYPE(oft_fem_qcache), POINTER :: scache
 DO s=1,3
   m=plan%nce(s); n=plan%ntot(s,p)
   IF(n==0)CYCLE
   colv=plan%colv(s,p); cold0=plan%cold0(s,p); ldw=plan%ntmax(s)
+  IF(PRESENT(jqc).AND.PRESENT(cell).AND.fem_qcache_use_hex_sf)THEN
+    SELECT CASE(s)
+    CASE(1)
+      scache=>jqc%lag
+    CASE(2)
+      scache=>jqc%hcurl
+    CASE DEFAULT
+      scache=>jqc%hgrad
+    END SELECT
+    IF(scache%hex_sf_ok)THEN
+      CALL fem_qcache_accum_mat(scache,cell,wk(s)%wv,wk(s)%wd,ldw,n,colv,cold0,wk(s)%c)
+      CYCLE
+    END IF
+  END IF
   IF(colv>0)CALL xmhd_jac_gemm_nt(m,colv,plan%nval(s)*plan%nqp,wk(s)%ev,m,wk(s)%wv,ldw,0,0.d0,wk(s)%c,m,0)
   IF(n>colv)wk(s)%c(colv*m+1:n*m)=0.d0
   IF(n>cold0)CALL xmhd_jac_gemm_nt(m,n-cold0,plan%nder(s)*plan%nqp,wk(s)%ed,m,wk(s)%wd,ldw,cold0, &
@@ -4776,11 +4796,9 @@ DO ii=1,mesh%tloc_c(ip)%n
     hgc(jr,1)=fint%bgrad_loc(fqc%dofs_hgrad(jr,i))
   END DO
   !---Reconstruct fields at all quadrature points
-  CALL fem_qcache_interp_cell(fqc%lag,qcache_val,i,lc,nlf,lval,work)
-  CALL fem_qcache_interp_cell(fqc%lag,qcache_grad,i,lc,nlf,lgrd,work)
+  CALL fem_qcache_interp_cell_both(fqc%lag,i,lc,nlf,lval,lgrd,work)
   CALL fem_qcache_interp_cell(fqc%hgrad,qcache_grad,i,hgc,1,hgv,work)
-  CALL fem_qcache_interp_cell(fqc%hcurl,qcache_val,i,hcc,nhv,hcv,work)
-  CALL fem_qcache_interp_cell(fqc%hcurl,qcache_curl,i,hcc,nhv,hcj,work)
+  CALL fem_qcache_interp_cell_both(fqc%hcurl,i,hcc,nhv,hcv,hcj,work)
   !---Test/trial functions of the current level at all quadrature points
   CALL fem_qcache_cell_rows(jqc%lag,i,rl)
   CALL fem_qcache_cell_rows(jqc%hcurl,i,rc)
@@ -4825,7 +4843,7 @@ DO ii=1,mesh%tloc_c(ip)%n
     CALL xmhd_jac_qp(u0,cshp(:,m),det,jqc%he(i),eta_reg(mesh%reg(i)),xmhd_cell_solid(i),plan%co,D)
     CALL xmhd_jac_wform(plan,p,m,D,wk)
   END DO
-  CALL xmhd_jac_contract(plan,p,wk)
+  CALL xmhd_jac_contract(plan,p,wk,jqc,i)
   !---Scale, apply BCs and add
   DO k=1,plan%nfld
     SELECT CASE(plan%fsp(k))
@@ -6003,11 +6021,11 @@ DO ii=1,mesh%tloc_c(ip)%n
 !------------------------------------------------------------------------------
 ! Reconstruct fields at all quadrature points
 !------------------------------------------------------------------------------
-  CALL fem_qcache_interp_cell(qc%lag,qcache_val,i,lc,nlin,lval,work)
-  CALL fem_qcache_interp_cell(qc%lag,qcache_grad,i,lc(:,1:nlf),nlf,lgrd,work)
+  CALL fem_qcache_interp_cell_both(qc%lag,i,lc(:,1:nlf),nlf,lval(:,:,1:nlf),lgrd,work)
+  IF(nlin>nlf)CALL fem_qcache_interp_cell(qc%lag,qcache_val,i,lc(:,nlf+1:nlin),nlin-nlf,lval(:,:,nlf+1:nlin),work)
   CALL fem_qcache_interp_cell(qc%hgrad,qcache_grad,i,hgc,1,hgv,work)
-  CALL fem_qcache_interp_cell(qc%hcurl,qcache_val,i,hcc(:,1:nhv),nhv,hcv,work)
-  CALL fem_qcache_interp_cell(qc%hcurl,qcache_curl,i,hcc,nhc,hcj,work)
+  CALL fem_qcache_interp_cell_both(qc%hcurl,i,hcc(:,1:nhv),nhv,hcv,hcj(:,:,1:nhv),work)
+  IF(nhc>nhv)CALL fem_qcache_interp_cell(qc%hcurl,qcache_curl,i,hcc(:,nhv+1:nhc),nhc-nhv,hcj(:,:,nhv+1:nhc),work)
   !---Physical points and shaping factors
   IF(need_pt)THEN
     IF(ASSOCIATED(qc%geom%pt))THEN
@@ -6074,13 +6092,11 @@ DO ii=1,mesh%tloc_c(ip)%n
 !------------------------------------------------------------------------------
   IF(nla>0)THEN
     rl(:,1:nla)=0.d0
-    CALL fem_qcache_accum_cell(qc%lag,qcache_val,i,lfv(:,:,1:nla),nla,rl(:,1:nla),work)
-    CALL fem_qcache_accum_cell(qc%lag,qcache_grad,i,lfg(:,:,1:nla),nla,rl(:,1:nla),work)
+    CALL fem_qcache_accum_cell_both(qc%lag,i,lfv(:,:,1:nla),lfg(:,:,1:nla),nla,rl(:,1:nla),work)
   END IF
   IF(nha>0)THEN
     rc(:,1:nha)=0.d0
-    CALL fem_qcache_accum_cell(qc%hcurl,qcache_val,i,hfv(:,:,1:nha),nha,rc(:,1:nha),work)
-    CALL fem_qcache_accum_cell(qc%hcurl,qcache_curl,i,hfc(:,:,1:nha),nha,rc(:,1:nha),work)
+    CALL fem_qcache_accum_cell_both(qc%hcurl,i,hfv(:,:,1:nha),hfc(:,:,1:nha),nha,rc(:,1:nha),work)
   END IF
   IF(act(10))THEN
     rg=0.d0
@@ -6817,7 +6833,7 @@ do ii=1,mesh%tloc_c(ip)%n
       CALL xmhd_si_flux(u0%V,u0%dV,uref%B,dB0_si,uref%J,si_ca,si_cs,si_gp0,si_dp0, &
         xmhd_si_full,si_fvec,si_fmat)
       fl_v(1:3) = fl_v(1:3) + si_fvec
-      fl_g(:,1:3) = fl_g(:,1:3) + TRANSPOSE(si_fmat)
+      fl_g(:,1:3) = fl_g(:,1:3) + si_fmat
     END IF
     !---V
     IF(act(1))THEN
