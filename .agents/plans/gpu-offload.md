@@ -156,6 +156,8 @@ Still to do before those kernels can run on a GPU:
   precompute shaping factors per quadrature point.
 - The scatter skips atomics for cells inside a CPU thread partition. That is only valid for CPU
   threads; on a GPU every cell needs atomics or a coloring.
+- `xmhd_lag_rop` and the other `threadprivate` pointers are still there. They slow the NVHPC build down (end of Stage 3) and
+  must not be visible to GPU kernels (rule 9 in 3.5).
 - `dgemm` is called inside the cell loop. Batch over cells or use explicit loops.
 - Orientation handling and boundary conditions branch per cell. Group cells by kind, and apply
   boundary conditions in a separate pass.
@@ -361,7 +363,8 @@ now. Tested with ROCm 10.2.0 (LLVM 24.0.0git, `-fopenmp-targets=x86_64-unknown-l
    before the kernel is reached. AMD's OpenMP runtime can crash there (section 4).
 9. Put kernels in modules that use only `oft_local`. nvfortran does not compile a `target` region if a
    `threadprivate` variable is visible in its scope, even if it is not used there (TPR #31776, seen with
-   26.5, 26.9 and 26.11). `oft_base` and the FE and physics modules have such variables.
+   26.5, 26.9 and 26.11). `oft_base` and the FE and physics modules have such variables. They also cost time in CPU
+   code: nvfortran looks up every visible one on entry to each procedure (end of Stage 3).
 10. Give complex scalars that a kernel reads `map(to: a)`. As `firstprivate`, the default, their value is
    wrong on the device with the same nvfortran versions, usually without an error.
 11. Follow `AGENTS.md` (uppercase keywords, explicit KIND, Doxygen, ASCII). Never edit
@@ -804,12 +807,57 @@ GCC build with cuDSS and vectors on the host. ILU on 32 cores, against one A100 
   factors need 40.6 GB and do not fit. For heating at 1e-10, ILU needed a larger `ittarget` than the example has.
 - **What is left** in an ordinary step is mostly the residual on the CPU (WP 5.1).
 - **NVHPC with vectors on the GPU** is slower than the GCC build: 0.23 s against 0.20 s on average for tilt. Within the
-  NVHPC build, vectors on the GPU save only 0-4% of a step, so the loss is probably in the CPU code (residual and
-  assembly) *(inferred)*. Profile this before WP 5.1. Until then, GCC with cuDSS is the faster build for MUG.
+  NVHPC build, vectors on the GPU save only 0-4% of a step. The loss is in the CPU residual; see the profile below. Until
+  that is fixed, GCC with cuDSS is the faster build for MUG.
 - **Vector operations** (3.2) run where fewer vectors have to be moved. The GPU wins from about 70,000 entries for `maxpy`
   and 300,000 for `mdot`, and never for a single `dot` up to 3M. `gpu_min_vec_size` (default 100,000) sets the limit.
   A GMRES iteration on the Spheromak_tilt matrix takes 0.7-0.9 ms, against 6 ms on 32 threads.
 - **Use:** the three 3D examples have a second input file, `oft_in_gpu.xml`. ILU stays the default (D4).
+
+**Why NVHPC is slower: profile of Spheromak_tilt, 28 December 2026.** From the report of the work session. Milliseconds per
+step with 32 threads and one A100, from builds with added timers, which add about 10 ms to an NVHPC step:
+
+| | GCC, ordinary | NVHPC, ordinary | GCC, rebuild | NVHPC, rebuild |
+|---|---|---|---|---|
+| Residual, 6 evaluations | 106 | 156 | 121 | 156 |
+| - computing | 81 | 107 | 89 | 106 |
+| - waiting for the lock | 6 | 33 | 7 | 34 |
+| - update, idle, setup and finish | 19 | 16 | 26 | 16 |
+| cuDSS solves | 24 | 24 | 23 | 21 |
+| cuDSS factorization | 0 | 0 | 787 | 758 |
+| Jacobian assembly | 0 | 0 | 486 | 449 |
+| Vector operations, transfers, rest | 3 | 2 | 20 | 16 |
+| Step | 133 | 182 | 1437 | 1399 |
+
+The whole difference is in the cell loop of `xmhd_errmatrix_apply`, and has two causes:
+
+1. **`threadprivate` lookups.** On entry to every procedure, nvfortran calls its runtime for each `threadprivate` variable in
+   any module the procedure can see, used or not. An unrelated `ONLY` list does not prevent it. In `xmhd` that is 13 calls of
+   about 5 ns, also in small procedures called at every quadrature point. gfortran makes none.
+2. **`critical(xmhderr_red)`,** entered once per cell. The update inside it takes twice as long with NVHPC, and on 32 threads
+   this becomes a queue.
+
+Ordinary step in seconds without timers, from throwaway copies (two runs each, equal within 0.002):
+
+| Variant | NVHPC | GCC |
+|---|---|---|
+| Unchanged | 0.171 | 0.132 |
+| No lookups | 0.166 | - |
+| Atomic updates instead of the lock | 0.151 | - |
+| Both | **0.112** | 0.134 |
+| Atomic updates and `-march=native` | - | 0.102 |
+
+With both changes, the NVHPC average with rebuilds falls from 0.231 to 0.173 s. Iteration counts and recorded energies do not
+change. The test suite was not run on these copies, and only Spheromak_tilt was measured. No compiler flag or environment
+setting helped NVHPC. The GCC result with `-march=native` shows that NVHPC is not the faster compiler once the lock is gone.
+
+- **Lock: no separate fix.** PR 549 removes it from `xmhd.F90` and `xmhd_lag.F90` with its colored blocks. PR 457 removes it from
+  `xmhd.F90` only, with atomics for cells on the boundary of a thread partition. The two conflict there, so whichever merges
+  second must keep one of them.
+- **Lookups: first step of WP 5.1.** Neither PR addresses them. The experiment changed 17 files (about 340 lines), so do this
+  after PR 457 merges. It used fixed thread slots, which are not safe in nested parallel regions. GPU kernels need these
+  variables out of their scope in any case (rule 9 in 3.5).
+- **Limit for WP 5.1:** the residual is about 80% of an ordinary step. Everything else takes about 25 ms.
 
 *Tests.* On the A100 with NVHPC 26.9, the eight MUG tests with LU on the GPU pass, and `lin_alg` and `base` have only
 the three known failures (WP 0.5). On macOS with GCC 16.2, builds with `none` and with `shadow` (offload forced on)
@@ -842,7 +890,7 @@ instead of storing whole batches.
 
 | WP | Task | Files | HW | Size | Needs |
 |---|---|---|---|---|---|
-| 5.1 | 3D residual: settings structure, tabulated `res_profile`, precomputed shaping factors, then offload `xmhd_resid_qp` and its cell loop | `xmhd.F90` | H, then N/A | L | 4.2 |
+| 5.1 | 3D residual: first remove the `threadprivate` lookups (profile at the end of Stage 3) and repeat the timing, then settings structure, tabulated `res_profile`, precomputed shaping factors, then offload `xmhd_resid_qp` and its cell loop | `xmhd.F90` | H, then N/A | L | 4.2 |
 | 5.2 | Fully resident matrix-free Newton-Krylov | `deriv_matrices.F90`, `native_solvers.F90` | N, A | M | 3.3, 5.1 |
 | 5.3 | 3D Jacobian: offload `xmhd_jac_qp`, batched products and scatter | `xmhd.F90` | N, A | L | 5.1 |
 | 5.4 | Port `xmhd_lag` to the cache on the CPU, then offload it | `xmhd_lag.F90` | H, then N/A | L | 5.3 |
@@ -861,7 +909,8 @@ CPU path, never be ignored.
   7.7 s). WP 3.3 alone reaches 1.21 s with FP32 factors.
 
 Both limits are met before any physics runs on the GPU, so set new ones for this stage once PR 457 and PR 549 are merged
-and the baselines are repeated (D6).
+and the baselines are repeated (D6). For Spheromak_tilt, about 25 ms per ordinary step is not residual, which limits what 5.1
+can reach.
 
 ### Not planned now
 
