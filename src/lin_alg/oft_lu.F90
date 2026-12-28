@@ -717,6 +717,60 @@ INTERFACE
   INTEGER(c_int), VALUE, INTENT(in) :: matching !< Row permutation from MC64 matching (0 -> none, 1 -> default)
   INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success)
   END SUBROUTINE oft_strumpack_sparse
+!------------------------------------------------------------------------------
+!> Interface to single-precision (FP32) sparse (multifrontal) LU factorization from STRUMPACK
+!------------------------------------------------------------------------------
+  SUBROUTINE oft_strumpack_sparse_s(iopt,n,nnz,nrhs,values,colind,rowptr,b,ldb, &
+    f_factors,comp_type,rel_tol,abs_tol,leaf_size,max_rank,min_sep_size, &
+    verbose,matching,info) BIND(C,NAME="oft_strumpack_sparse_s_c")
+  IMPORT c_int, c_double, c_ptr
+  INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (see @ref oft_strumpack_sparse)
+  INTEGER(c_int), VALUE, INTENT(in) :: n !< Number of rows
+  INTEGER(c_int), VALUE, INTENT(in) :: nnz !< Number of non-zeros
+  INTEGER(c_int), VALUE, INTENT(in) :: nrhs !< Number of RHS to solve
+  REAL(c_double), DIMENSION(nnz), INTENT(in) :: values !< Matrix values in CRS format [nnz]
+  INTEGER(c_int), DIMENSION(nnz), INTENT(in) :: colind !< Column indices in CRS format (0-based) [nnz]
+  INTEGER(c_int), DIMENSION(n+1), INTENT(in) :: rowptr !< Row pointer into colind (0-based) [n+1]
+  INTEGER(c_int), VALUE, INTENT(in) :: ldb !< Lowest dimension of vector `b` [n]
+  REAL(c_double), DIMENSION(ldb,nrhs), INTENT(inout) :: b !< Right hand side -> overwritten with solution [ldb,nrhs]
+  TYPE(c_ptr), INTENT(inout) :: f_factors !< Pointer to STRUMPACK internal data storage
+  INTEGER(c_int), VALUE, INTENT(in) :: comp_type !< Compression type (0 -> none, 1 -> HSS, 2 -> BLR, -1 -> default)
+  REAL(c_double), VALUE, INTENT(in) :: rel_tol !< Relative compression tolerance (<=0 -> default)
+  REAL(c_double), VALUE, INTENT(in) :: abs_tol !< Absolute compression tolerance (<=0 -> default)
+  INTEGER(c_int), VALUE, INTENT(in) :: leaf_size !< Size of leaf/tile blocks (<=0 -> default)
+  INTEGER(c_int), VALUE, INTENT(in) :: max_rank !< Maximum rank of compressed blocks (<=0 -> default)
+  INTEGER(c_int), VALUE, INTENT(in) :: min_sep_size !< Minimum separator size for compression (<=0 -> default)
+  INTEGER(c_int), VALUE, INTENT(in) :: verbose !< Print STRUMPACK information (0 -> no, 1 -> yes)
+  INTEGER(c_int), VALUE, INTENT(in) :: matching !< Row permutation from MC64 matching (0 -> none, 1 -> default)
+  INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success)
+  END SUBROUTINE oft_strumpack_sparse_s
+!------------------------------------------------------------------------------
+!> Interface to mixed-precision (FP32 factor + FP64 GMRES-IR) sparse LU from STRUMPACK
+!------------------------------------------------------------------------------
+  SUBROUTINE oft_strumpack_sparse_mp(iopt,n,nnz,nrhs,values,colind,rowptr,b,ldb, &
+    f_factors,comp_type,rel_tol,abs_tol,leaf_size,max_rank,min_sep_size, &
+    verbose,matching,info) BIND(C,NAME="oft_strumpack_sparse_mp_c")
+  IMPORT c_int, c_double, c_ptr
+  INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (see @ref oft_strumpack_sparse)
+  INTEGER(c_int), VALUE, INTENT(in) :: n !< Number of rows
+  INTEGER(c_int), VALUE, INTENT(in) :: nnz !< Number of non-zeros
+  INTEGER(c_int), VALUE, INTENT(in) :: nrhs !< Number of RHS to solve
+  REAL(c_double), DIMENSION(nnz), INTENT(in) :: values !< Matrix values in CRS format [nnz]
+  INTEGER(c_int), DIMENSION(nnz), INTENT(in) :: colind !< Column indices in CRS format (0-based) [nnz]
+  INTEGER(c_int), DIMENSION(n+1), INTENT(in) :: rowptr !< Row pointer into colind (0-based) [n+1]
+  INTEGER(c_int), VALUE, INTENT(in) :: ldb !< Lowest dimension of vector `b` [n]
+  REAL(c_double), DIMENSION(ldb,nrhs), INTENT(inout) :: b !< Right hand side -> overwritten with solution [ldb,nrhs]
+  TYPE(c_ptr), INTENT(inout) :: f_factors !< Pointer to STRUMPACK internal data storage
+  INTEGER(c_int), VALUE, INTENT(in) :: comp_type !< Compression type (0 -> none, 1 -> HSS, 2 -> BLR, -1 -> default)
+  REAL(c_double), VALUE, INTENT(in) :: rel_tol !< Relative compression tolerance (<=0 -> default)
+  REAL(c_double), VALUE, INTENT(in) :: abs_tol !< Absolute compression tolerance (<=0 -> default)
+  INTEGER(c_int), VALUE, INTENT(in) :: leaf_size !< Size of leaf/tile blocks (<=0 -> default)
+  INTEGER(c_int), VALUE, INTENT(in) :: max_rank !< Maximum rank of compressed blocks (<=0 -> default)
+  INTEGER(c_int), VALUE, INTENT(in) :: min_sep_size !< Minimum separator size for compression (<=0 -> default)
+  INTEGER(c_int), VALUE, INTENT(in) :: verbose !< Print STRUMPACK information (0 -> no, 1 -> yes)
+  INTEGER(c_int), VALUE, INTENT(in) :: matching !< Row permutation from MC64 matching (0 -> none, 1 -> default)
+  INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success)
+  END SUBROUTINE oft_strumpack_sparse_mp
 #ifdef HAVE_STRUMPACK_MPI
 !------------------------------------------------------------------------------
 !> Interface to distributed sparse (multifrontal) LU factorization from STRUMPACK
@@ -750,6 +804,34 @@ INTERFACE
   INTEGER(c_int), VALUE, INTENT(in) :: matching !< Row permutation from MC64 matching (0 -> none, 1 -> default)
   INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success)
   END SUBROUTINE oft_strumpack_dist
+!------------------------------------------------------------------------------
+!> Interface to single-precision (FP32) distributed sparse (multifrontal) LU factorization from STRUMPACK
+!------------------------------------------------------------------------------
+  SUBROUTINE oft_strumpack_dist_s(iopt,n,nnz_loc,m_loc,values,colind,rowptr,dist,b, &
+    comm,f_factors,comp_type,rel_tol,abs_tol,leaf_size,max_rank,min_sep_size, &
+    verbose,matching,info) BIND(C,NAME="oft_strumpack_dist_s_c")
+  IMPORT c_int, c_double, c_ptr
+  INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (see @ref oft_strumpack_dist)
+  INTEGER(c_int), VALUE, INTENT(in) :: n !< Global number of rows
+  INTEGER(c_int), VALUE, INTENT(in) :: nnz_loc !< Number of non-zeros in locally-owned rows
+  INTEGER(c_int), VALUE, INTENT(in) :: m_loc !< Number of locally-owned rows
+  REAL(c_double), DIMENSION(*), INTENT(in) :: values !< Matrix values in CRS format [nnz_loc]
+  INTEGER(c_int), DIMENSION(*), INTENT(in) :: colind !< Global column indices in CRS format (1-based) [nnz_loc]
+  INTEGER(c_int), DIMENSION(*), INTENT(in) :: rowptr !< Local row pointer into colind (1-based) [m_loc+1]
+  INTEGER(c_int), DIMENSION(*), INTENT(in) :: dist !< First global row (0-based) on each process [nprocs+1]
+  REAL(c_double), DIMENSION(*), INTENT(inout) :: b !< Right hand side -> overwritten with solution [m_loc]
+  INTEGER(c_int), INTENT(in) :: comm !< Fortran MPI communicator handle
+  TYPE(c_ptr), INTENT(inout) :: f_factors !< Pointer to STRUMPACK internal data storage
+  INTEGER(c_int), VALUE, INTENT(in) :: comp_type !< Compression type (0 -> none, 1 -> HSS, 2 -> BLR, -1 -> default)
+  REAL(c_double), VALUE, INTENT(in) :: rel_tol !< Relative compression tolerance (<=0 -> default)
+  REAL(c_double), VALUE, INTENT(in) :: abs_tol !< Absolute compression tolerance (<=0 -> default)
+  INTEGER(c_int), VALUE, INTENT(in) :: leaf_size !< Size of leaf/tile blocks (<=0 -> default)
+  INTEGER(c_int), VALUE, INTENT(in) :: max_rank !< Maximum rank of compressed blocks (<=0 -> default)
+  INTEGER(c_int), VALUE, INTENT(in) :: min_sep_size !< Minimum separator size for compression (<=0 -> default)
+  INTEGER(c_int), VALUE, INTENT(in) :: verbose !< Print STRUMPACK information (0 -> no, 1 -> yes)
+  INTEGER(c_int), VALUE, INTENT(in) :: matching !< Row permutation from MC64 matching (0 -> none, 1 -> default)
+  INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success)
+  END SUBROUTINE oft_strumpack_dist_s
 #endif
 #endif
 !------------------------------------------------------------------------------
@@ -998,9 +1080,6 @@ IF(.NOT.self%initialized)THEN
     CASE("strumpack")
 #if !defined(HAVE_STRUMPACK)
       CALL oft_abort('OFT not compiled with STRUMPACK','lusolver_apply',__FILE__)
-#else
-      IF(self%factor_single)CALL oft_abort('Single-precision (FP32) not yet supported for STRUMPACK', &
-        'lusolver_apply',__FILE__)
 #endif
     CASE("mkl")
 #ifdef HAVE_MKL
@@ -1072,7 +1151,7 @@ IF(self%nrhs>1)THEN
   END DO
 END IF
 ldb=A_native%nr
-IF(self%factor_single)THEN
+IF(self%factor_single.AND.(TRIM(self%package)/="strumpack"))THEN
   IF(self%refactor)THEN
     self%a_scale=0.d0
     DO i=1,A_native%nnz
@@ -1283,21 +1362,22 @@ CASE("superd")
 #endif
   CASE("strumpack")
 #ifdef HAVE_STRUMPACK
-    IF(self%iter_refine)CALL oft_abort('Iterative refinement not supported (STRUMPACK)','lusolver_apply',__FILE__)
+    IF(self%iter_refine.AND.(.NOT.self%factor_single))CALL oft_abort( &
+      'Iterative refinement requires single_prec=T (mixed precision) for STRUMPACK','lusolver_apply',__FILE__)
     IF(self%refactor)THEN
       !---Full factorization if requested or the non-zero pattern has changed
       CALL strumpack_set_graph(self%strumpack_struct,A_native,graph_changed)
       mode=3
       IF(self%update_graph.OR.graph_changed)mode=1
       CALL strumpack_sparse_call(self%strumpack_struct,mode,A_native%nr,A_native%nnz,nrhs, &
-        mat_vals,vals,ldb,self%row_perm,ierr)
+        mat_vals,vals,ldb,self%row_perm,self%factor_single,self%iter_refine,ierr)
       IF(ierr/=0)CALL oft_abort('Factorization failed (STRUMPACK)','lusolver_apply',__FILE__)
       self%refactor=.FALSE.
       self%update_graph=.FALSE.
     END IF
     mode=2
     CALL strumpack_sparse_call(self%strumpack_struct,mode,A_native%nr,A_native%nnz,nrhs, &
-      mat_vals,vals,ldb,self%row_perm,ierr)
+      mat_vals,vals,ldb,self%row_perm,self%factor_single,self%iter_refine,ierr)
     IF(ierr/=0)CALL oft_abort('Solve failed (STRUMPACK)','lusolver_apply',__FILE__)
 #else
     CALL oft_abort('OFT not compiled with STRUMPACK','lusolver_apply',__FILE__)
@@ -1422,7 +1502,7 @@ CASE("superd")
   CASE DEFAULT
     CALL oft_abort('Unknown factorization package','lusolver_apply',__FILE__)
 END SELECT
-IF(self%factor_single)THEN
+IF(self%factor_single.AND.(TRIM(self%package)/="strumpack"))THEN
   DO i=1,nrhs
     IF(b_scale(i)>0.d0)THEN
       sol_scale=b_scale(i)/self%a_scale
@@ -1522,7 +1602,7 @@ TYPE(xml_node) :: current_node
 CHARACTER(LEN=:), ALLOCATABLE :: factor_package
 CHARACTER(LEN=3) :: fac_type
 INTEGER(i4) :: ierr
-LOGICAL :: row_perm
+LOGICAL :: row_perm,iter_refine
 DEBUG_STACK_PUSH
 !---
 CALL xml_get_element(solver_node,"package",current_node,ierr)
@@ -1549,6 +1629,12 @@ IF(ierr==0)THEN
   CALL xml_read_content(current_node,row_perm,iostat=ierr)
   IF(ierr/=0)CALL oft_xml_abort("Error reading `row_perm` node","lusolver_setup_xml",__FILE__)
   self%row_perm=row_perm
+END IF
+CALL xml_get_element(solver_node,"iter_refine",current_node,ierr)
+IF(ierr==0)THEN
+  CALL xml_read_content(current_node,iter_refine,iostat=ierr)
+  IF(ierr/=0)CALL oft_xml_abort("Error reading `iter_refine` node","lusolver_setup_xml",__FILE__)
+  self%iter_refine=iter_refine
 END IF
 #ifdef HAVE_STRUMPACK
 !---STRUMPACK options
@@ -1663,7 +1749,7 @@ END SUBROUTINE strumpack_set_graph
 !------------------------------------------------------------------------------
 !> Call STRUMPACK sparse solver interface using stored graph and options
 !------------------------------------------------------------------------------
-SUBROUTINE strumpack_sparse_call(self,mode,n,nnz,nrhs,values,b,ldb,row_perm,info)
+SUBROUTINE strumpack_sparse_call(self,mode,n,nnz,nrhs,values,b,ldb,row_perm,single_prec,iter_refine,info)
 TYPE(strumpack_struc), INTENT(inout) :: self
 INTEGER(i4), INTENT(in) :: mode !< Operation (see @ref oft_strumpack_sparse)
 INTEGER(i4), INTENT(in) :: n !< Number of rows
@@ -1673,18 +1759,40 @@ REAL(r8), INTENT(in) :: values(nnz) !< Matrix values in CRS format [nnz]
 INTEGER(i4), INTENT(in) :: ldb !< Lowest dimension of `b`
 REAL(r8), INTENT(inout) :: b(ldb,nrhs) !< Right hand side -> overwritten with solution [ldb,nrhs]
 LOGICAL(c_bool), INTENT(in) :: row_perm !< Permute rows (MC64 matching) before factorization?
+LOGICAL, INTENT(in) :: single_prec !< Factor and solve in single precision (FP32)?
+LOGICAL(c_bool), INTENT(in) :: iter_refine !< Use mixed-precision FP32 factors + FP64 GMRES-IR?
 INTEGER(i4), INTENT(out) :: info !< Solver return status (0 -> success)
 INTEGER(i4) :: idummy(1)
 DEBUG_STACK_PUSH
 IF(mode==4)THEN
   idummy=0
-  CALL oft_strumpack_sparse(mode,0,0,0,values,idummy,idummy,b,1,self%f_factors, &
-    self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
-    self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),info)
+  IF(single_prec.AND.LOGICAL(iter_refine))THEN
+    CALL oft_strumpack_sparse_mp(mode,0,0,0,values,idummy,idummy,b,1,self%f_factors, &
+      self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
+      self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),info)
+  ELSE IF(single_prec)THEN
+    CALL oft_strumpack_sparse_s(mode,0,0,0,values,idummy,idummy,b,1,self%f_factors, &
+      self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
+      self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),info)
+  ELSE
+    CALL oft_strumpack_sparse(mode,0,0,0,values,idummy,idummy,b,1,self%f_factors, &
+      self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
+      self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),info)
+  END IF
 ELSE
-  CALL oft_strumpack_sparse(mode,n,nnz,nrhs,values,self%lc,self%kr,b,ldb,self%f_factors, &
-    self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
-    self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),info)
+  IF(single_prec.AND.LOGICAL(iter_refine))THEN
+    CALL oft_strumpack_sparse_mp(mode,n,nnz,nrhs,values,self%lc,self%kr,b,ldb,self%f_factors, &
+      self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
+      self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),info)
+  ELSE IF(single_prec)THEN
+    CALL oft_strumpack_sparse_s(mode,n,nnz,nrhs,values,self%lc,self%kr,b,ldb,self%f_factors, &
+      self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
+      self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),info)
+  ELSE
+    CALL oft_strumpack_sparse(mode,n,nnz,nrhs,values,self%lc,self%kr,b,ldb,self%f_factors, &
+      self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
+      self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),info)
+  END IF
 END IF
 DEBUG_STACK_POP
 END SUBROUTINE strumpack_sparse_call
@@ -1800,7 +1908,7 @@ SELECT CASE(TRIM(self%init_package))
 #ifdef HAVE_STRUMPACK
   CASE("strumpack")
     mode=4
-    CALL strumpack_sparse_call(self%strumpack_struct,mode,nrhs,nrhs,nrhs,rvals,rvals,1,self%row_perm,ierr)
+    CALL strumpack_sparse_call(self%strumpack_struct,mode,nrhs,nrhs,nrhs,rvals,rvals,1,self%row_perm,self%factor_single,self%iter_refine,ierr)
     IF(ASSOCIATED(self%strumpack_struct%kr))DEALLOCATE(self%strumpack_struct%kr,self%strumpack_struct%lc)
     self%strumpack_struct%f_factors=C_NULL_PTR
 #endif
@@ -2057,8 +2165,10 @@ IF(.NOT.self%initialized)THEN
         CALL oft_abort('Single-precision (FP32) not yet supported for MUMPS', &
           'lusolver_apply_dist',__FILE__)
       CASE("strumpack")
-        CALL oft_abort('Single-precision (FP32) not yet supported for STRUMPACK', &
+#ifndef HAVE_STRUMPACK_MPI
+        CALL oft_abort('OFT not compiled with MPI support for STRUMPACK', &
           'lusolver_apply_dist',__FILE__)
+#endif
       CASE DEFAULT
         CALL oft_abort('Distributed solves require "superd", "mumps", or "strumpack" package', &
           'lusolver_apply_dist',__FILE__)
@@ -2342,23 +2452,46 @@ SELECT CASE(mode)
     ALLOCATE(dist_rows(oft_env%nprocs+1))
     dist_rows(1:oft_env%nprocs)=self%dist%displs
     dist_rows(oft_env%nprocs+1)=self%dist%ng
-    CALL oft_strumpack_dist(mode,self%dist%ng,self%dist%nnz,self%dist%nloc,self%dist%vals, &
-      self%dist%lc,self%dist%kr,dist_rows,b,fcomm, &
-      self%strumpack_struct%f_factors,self%strumpack_struct%comp_type,self%strumpack_struct%comp_rel_tol, &
-      self%strumpack_struct%comp_abs_tol,self%strumpack_struct%leaf_size,self%strumpack_struct%max_rank, &
-      self%strumpack_struct%min_sep_size,MERGE(1,0,self%strumpack_struct%verbose),MERGE(1,0,LOGICAL(self%row_perm)),info)
+    IF(self%factor_single)THEN
+      CALL oft_strumpack_dist_s(mode,self%dist%ng,self%dist%nnz,self%dist%nloc,self%dist%vals, &
+        self%dist%lc,self%dist%kr,dist_rows,b,fcomm, &
+        self%strumpack_struct%f_factors,self%strumpack_struct%comp_type,self%strumpack_struct%comp_rel_tol, &
+        self%strumpack_struct%comp_abs_tol,self%strumpack_struct%leaf_size,self%strumpack_struct%max_rank, &
+        self%strumpack_struct%min_sep_size,MERGE(1,0,self%strumpack_struct%verbose),MERGE(1,0,LOGICAL(self%row_perm)),info)
+    ELSE
+      CALL oft_strumpack_dist(mode,self%dist%ng,self%dist%nnz,self%dist%nloc,self%dist%vals, &
+        self%dist%lc,self%dist%kr,dist_rows,b,fcomm, &
+        self%strumpack_struct%f_factors,self%strumpack_struct%comp_type,self%strumpack_struct%comp_rel_tol, &
+        self%strumpack_struct%comp_abs_tol,self%strumpack_struct%leaf_size,self%strumpack_struct%max_rank, &
+        self%strumpack_struct%min_sep_size,MERGE(1,0,self%strumpack_struct%verbose),MERGE(1,0,LOGICAL(self%row_perm)),info)
+    END IF
     DEALLOCATE(dist_rows)
   CASE(2)
-    CALL oft_strumpack_dist(mode,self%dist%ng,self%dist%nnz,self%dist%nloc,self%dist%vals, &
-      self%dist%lc,self%dist%kr,idummy,b,fcomm, &
-      self%strumpack_struct%f_factors,self%strumpack_struct%comp_type,self%strumpack_struct%comp_rel_tol, &
-      self%strumpack_struct%comp_abs_tol,self%strumpack_struct%leaf_size,self%strumpack_struct%max_rank, &
-      self%strumpack_struct%min_sep_size,MERGE(1,0,self%strumpack_struct%verbose),MERGE(1,0,LOGICAL(self%row_perm)),info)
+    IF(self%factor_single)THEN
+      CALL oft_strumpack_dist_s(mode,self%dist%ng,self%dist%nnz,self%dist%nloc,self%dist%vals, &
+        self%dist%lc,self%dist%kr,idummy,b,fcomm, &
+        self%strumpack_struct%f_factors,self%strumpack_struct%comp_type,self%strumpack_struct%comp_rel_tol, &
+        self%strumpack_struct%comp_abs_tol,self%strumpack_struct%leaf_size,self%strumpack_struct%max_rank, &
+        self%strumpack_struct%min_sep_size,MERGE(1,0,self%strumpack_struct%verbose),MERGE(1,0,LOGICAL(self%row_perm)),info)
+    ELSE
+      CALL oft_strumpack_dist(mode,self%dist%ng,self%dist%nnz,self%dist%nloc,self%dist%vals, &
+        self%dist%lc,self%dist%kr,idummy,b,fcomm, &
+        self%strumpack_struct%f_factors,self%strumpack_struct%comp_type,self%strumpack_struct%comp_rel_tol, &
+        self%strumpack_struct%comp_abs_tol,self%strumpack_struct%leaf_size,self%strumpack_struct%max_rank, &
+        self%strumpack_struct%min_sep_size,MERGE(1,0,self%strumpack_struct%verbose),MERGE(1,0,LOGICAL(self%row_perm)),info)
+    END IF
   CASE DEFAULT
-    CALL oft_strumpack_dist(mode,0,0,0,b,idummy,idummy,idummy,b,fcomm, &
-      self%strumpack_struct%f_factors,self%strumpack_struct%comp_type,self%strumpack_struct%comp_rel_tol, &
-      self%strumpack_struct%comp_abs_tol,self%strumpack_struct%leaf_size,self%strumpack_struct%max_rank, &
-      self%strumpack_struct%min_sep_size,MERGE(1,0,self%strumpack_struct%verbose),MERGE(1,0,LOGICAL(self%row_perm)),info)
+    IF(self%factor_single)THEN
+      CALL oft_strumpack_dist_s(mode,0,0,0,b,idummy,idummy,idummy,b,fcomm, &
+        self%strumpack_struct%f_factors,self%strumpack_struct%comp_type,self%strumpack_struct%comp_rel_tol, &
+        self%strumpack_struct%comp_abs_tol,self%strumpack_struct%leaf_size,self%strumpack_struct%max_rank, &
+        self%strumpack_struct%min_sep_size,MERGE(1,0,self%strumpack_struct%verbose),MERGE(1,0,LOGICAL(self%row_perm)),info)
+    ELSE
+      CALL oft_strumpack_dist(mode,0,0,0,b,idummy,idummy,idummy,b,fcomm, &
+        self%strumpack_struct%f_factors,self%strumpack_struct%comp_type,self%strumpack_struct%comp_rel_tol, &
+        self%strumpack_struct%comp_abs_tol,self%strumpack_struct%leaf_size,self%strumpack_struct%max_rank, &
+        self%strumpack_struct%min_sep_size,MERGE(1,0,self%strumpack_struct%verbose),MERGE(1,0,LOGICAL(self%row_perm)),info)
+    END IF
 END SELECT
 DEBUG_STACK_POP
 END SUBROUTINE strumpack_dist_call

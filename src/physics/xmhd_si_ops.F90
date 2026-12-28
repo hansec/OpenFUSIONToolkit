@@ -42,7 +42,7 @@ IMPLICIT NONE
 #include "local.h"
 PRIVATE
 REAL(r8), PARAMETER, PUBLIC :: XMHD_DEF_LIN_RTOL = 1.d-14 !< Default relative linear solver tolerance for xMHD
-PUBLIC :: xmhd_si_coeffs, xmhd_si_local, xmhd_si_flux, xmhd_sv_res_atten, xmhd_validate_si_ew
+PUBLIC :: xmhd_si_coeffs, xmhd_si_local, xmhd_si_qp_D, xmhd_si_flux, xmhd_sv_res_atten, xmhd_validate_si_ew
 CONTAINS
 !------------------------------------------------------------------------------
 !> Validate semi-implicit, relative linear tolerance, and Eisenstat-Walker settings
@@ -246,6 +246,72 @@ DO jc=1,nce
   END DO
 END DO
 END SUBROUTINE xmhd_si_local
+!------------------------------------------------------------------------------
+!> Build the 12x12 quadrature-point coefficient tensor for the SI / S_V operator
+!!
+!! Assembles `D_si(12, 12)` in the `(V1, dV1/dx, dV1/dy, dV1/dz, V2, ..., V3, ...)`
+!! ordering of \ref xmhd::xmhd_jac_qp "xmhd_jac_qp" so that contracting against
+!! Lagrange basis values and gradients reproduces @ref xmhd_si_local to round-off.
+!------------------------------------------------------------------------------
+PURE SUBROUTINE xmhd_si_qp_D(B0,dB0,J0,ca,cs,gp0,dp0,full,D_si)
+REAL(r8), INTENT(in) :: B0(3) !< Background magnetic field \f$ \mathbf{B}_0 \f$
+REAL(r8), INTENT(in) :: dB0(3,3) !< Background magnetic gradient `dB0(dir, comp)`
+REAL(r8), INTENT(in) :: J0(3) !< Background normalized current \f$ \mathbf{J}_0 = \nabla \times \mathbf{B}_0 \f$
+REAL(r8), INTENT(in) :: ca !< Magnetic wave quadrature prefactor
+REAL(r8), INTENT(in) :: cs !< Acoustic wave quadrature prefactor
+REAL(r8), INTENT(in) :: gp0 !< Clamped effective background pressure \f$ \gamma_{\text{eff}} p_0 \ge 0 \f$
+REAL(r8), INTENT(in) :: dp0(3) !< Equilibrium pressure gradient \f$ \nabla p_0 \f$
+LOGICAL, INTENT(in) :: full !< Include equilibrium current and pressure-gradient terms?
+REAL(r8), INTENT(out) :: D_si(12,12) !< 12x12 quadrature-point coefficient tensor
+INTEGER(i4) :: vm,vj,d,r,c,c0
+REAL(r8) :: Qmat(3,12),jxq(3)
+D_si=0.d0
+IF((ca<=0.d0).AND.(cs<=0.d0))RETURN
+IF(ca>0.d0)THEN
+  Qmat=0.d0
+  DO vm=1,3
+    c0=4*(vm-1)
+    Qmat(1:3,c0+1)=-dB0(vm,1:3)
+    DO d=1,3
+      Qmat(vm,c0+1+d)=Qmat(vm,c0+1+d)+B0(d)
+    END DO
+    Qmat(1:3,c0+1+vm)=Qmat(1:3,c0+1+vm)-B0(1:3)
+  END DO
+  DO c=1,12
+    DO r=1,12
+      D_si(r,c)=ca*(Qmat(1,r)*Qmat(1,c)+Qmat(2,r)*Qmat(2,c)+Qmat(3,r)*Qmat(3,c))
+    END DO
+  END DO
+  IF(full)THEN
+    DO c=1,12
+      jxq=cross_product(J0,Qmat(:,c))
+      D_si(1,c)=D_si(1,c)-ca*jxq(1)
+      D_si(5,c)=D_si(5,c)-ca*jxq(2)
+      D_si(9,c)=D_si(9,c)-ca*jxq(3)
+    END DO
+  END IF
+END IF
+IF(cs>0.d0)THEN
+  IF(gp0>0.d0)THEN
+    DO vm=1,3
+      c=4*(vm-1)+1+vm
+      DO vj=1,3
+        r=4*(vj-1)+1+vj
+        D_si(r,c)=D_si(r,c)+cs*gp0
+      END DO
+    END DO
+  END IF
+  IF(full)THEN
+    DO vm=1,3
+      c=4*(vm-1)+1
+      DO vj=1,3
+        r=4*(vj-1)+1+vj
+        D_si(r,c)=D_si(r,c)+cs*dp0(vm)
+      END DO
+    END DO
+  END IF
+END IF
+END SUBROUTINE xmhd_si_qp_D
 !------------------------------------------------------------------------------
 !> Evaluate quadrature-point vector and flux contributions of the SI operator
 !!

@@ -86,7 +86,7 @@ USE oft_hcurl_grad_operators, ONLY: oft_hcurl_grad_rinterp, oft_hcurl_grad_cinte
 USE diagnostic, ONLY: tfluxfun, vec_energy, weighted_vec_energy, scal_energy, &
   scal_int, field_probe
 USE mhd_utils
-USE xmhd_si_ops, ONLY: XMHD_DEF_LIN_RTOL, xmhd_si_coeffs, xmhd_si_local, xmhd_si_flux, &
+USE xmhd_si_ops, ONLY: XMHD_DEF_LIN_RTOL, xmhd_si_coeffs, xmhd_si_local, xmhd_si_qp_D, xmhd_si_flux, &
   xmhd_sv_res_atten, xmhd_validate_si_ew
 USE xmhd_schur, ONLY: xmhd_parse_schur_xml, xmhd_setup_schur_pre, attach_mat_cell_ovl, &
   xmhd_mat_add_rect, schur_n_apply, schur_t_apply, schur_t_b_solve, schur_t_v_solve
@@ -552,6 +552,14 @@ LOGICAL, PUBLIC :: xmhd_coarse_quad = .FALSE.
 LOGICAL, PUBLIC :: xmhd_qcheck_solid = .FALSE. !< Equivalence check only: mark a subset of cells as solid
 LOGICAL, PUBLIC :: xmhd_qcheck_negsrc = .FALSE. !< Equivalence check only: set a floor source pattern
 LOGICAL, PUBLIC :: xmhd_qcheck_jac = .TRUE. !< Equivalence check only: also compare the Jacobian implementations (\ref xmhd_jac_check)
+!---Solver & preconditioner acceleration toggles (SP-1, SP-2, SP-3; all default off)
+REAL(r8), PUBLIC :: xmhd_drag = 0.d0 !< Steady-state background drag gamma_d [1/s] (SP-1a)
+REAL(r8), PUBLIC :: xmhd_drag_stab = 0.d0 !< Defect-corrected drag on (V^{n+1}-V^n) [1/s] (SP-1b, vanishes at steady state)
+REAL(r8), PUBLIC :: xmhd_nu_stab = 0.d0 !< Defect-corrected Sobolev/H1 viscosity on (V^{n+1}-V^n) [m^2/s] (SP-1b, vanishes at steady state)
+REAL(r8), PUBLIC :: xmhd_sv_tau_r = -1.d0 !< S_V resistive parabolization scale tau_R [s] (<0: cell atten, 0: unattenuated, >0: 1/(1+dt/tau_R)) (SP-2)
+LOGICAL, PUBLIC :: xmhd_sv_full = .FALSE. !< Include equilibrium J0xQ and grad(p0) terms in Block-Schur S_V (SP-2)
+LOGICAL, PUBLIC :: xmhd_pure_newton = .FALSE. !< Pure steady-state Newton (dt -> inf: zero V mass, gauge-only B mass) (SP-3)
+REAL(r8), PUBLIC :: xmhd_pure_newton_mass_b = 1.d-6 !< Tiny B_c gauge mass weight when xmhd_pure_newton=T (SP-3)
 !---Interpolator cache variables
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: xmhd_lag_rop => NULL()
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: xmhd_lag_gop => NULL()
@@ -723,7 +731,8 @@ namelist/xmhd_options/xmhd_jcb,xmhd_advec,xmhd_adv_den,xmhd_adv_temp,xmhd_hall,x
   xmhd_monitor_div,xmhd_mfnk,xmhd_diss_centered,eta_hyper,d2_dens,gmres_ninner,gmres_maxits, &
   dt_max,xmhd_lin_bdf2,xmhd_lin_euler_start,vel_scale,temp_scale, &
   xmhd_si,xmhd_si_sound,xmhd_si_full,ew_forcing,ew_gamma,ew_alpha,ew_eta0,ew_eta_max, &
-  xmhd_qcache,xmhd_hex_sf,xmhd_jac_posmap,xmhd_jac_posmap_maxmb,xmhd_coarse_quad
+  xmhd_qcache,xmhd_hex_sf,xmhd_jac_posmap,xmhd_jac_posmap_maxmb,xmhd_coarse_quad, &
+  xmhd_drag,xmhd_drag_stab,xmhd_nu_stab,xmhd_sv_tau_r,xmhd_sv_full,xmhd_pure_newton,xmhd_pure_newton_mass_b
 DEBUG_STACK_PUSH
 !------------------------------------------------------------------------------
 ! Set defaults
@@ -2168,7 +2177,7 @@ END SUBROUTINE xmhd_jac_add_cross
 !! routine reads module settings only, uses no allocation and no type-bound calls, so it can be called from
 !! any threaded loop.
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_jac_qp(u0,shp,det,he,eta_cell,solid,co,D,eta_ov,lam_q)
+SUBROUTINE xmhd_jac_qp(u0,shp,det,he,eta_cell,solid,co,D,eta_ov,lam_q,eta_out)
 TYPE(xmhd_loc_values), INTENT(inout) :: u0 !< Fields from \ref xmhd_interp_unpack (floors applied on output)
 REAL(r8), INTENT(in) :: shp(4) !< Shaping factors from \ref xmhd_shaping_eval
 REAL(r8), INTENT(in) :: det !< Jacobian determinant times quadrature weight
@@ -2179,11 +2188,17 @@ INTEGER(i4), INTENT(in) :: co(:) !< First row/column of each field in `D` minus 
 REAL(r8), INTENT(out) :: D(:,:) !< Coefficient tensor [ncomp,ncomp]
 REAL(r8), OPTIONAL, INTENT(in) :: eta_ov !< Optional local resistivity override [m^2/s]
 REAL(r8), OPTIONAL, INTENT(in) :: lam_q !< Optional local bootstrap drive mu0*lambda_bs [1/m]
+REAL(r8), OPTIONAL, INTENT(out) :: eta_out !< Optional effective local resistivity [m^2/s]
 INTEGER(i4), PARAMETER :: lev_cevita(3,6)=RESHAPE([1,2,3, 1,3,2, 2,3,1, 2,1,3, 3,1,2, 3,2,1],[3,6])
 INTEGER(i4) :: a,b,i,j,l,iB,iG,iN,iT,iTe,iN2,iJ2,iV(3),vi,vj,vk,vl,vm,vlc,ic
 REAL(r8) :: tgam_fac,v0_mag,dvT(3,3),divv,bmag,bhat(3),eta_curr,nu_tmp(2),diff_tmp,chi_temp(4)
-REAL(r8) :: c1,c2,c3,c4,c1u,u,uvec(3),um(3),umat(3,3),ten1(3,3),c_gyro,kd,coef,r,rate
+REAL(r8) :: c1,c2,c3,c4,c1u,u,uvec(3),um(3),umat(3,3),ten1(3,3),c_gyro,kd,coef,r,rate,mass_wt_b,mass_wt_v
 D=0.d0
+mass_wt_b=1.d0; mass_wt_v=1.d0
+IF(xmhd_pure_newton)THEN
+  mass_wt_b=xmhd_pure_newton_mass_b
+  mass_wt_v=0.d0
+END IF
 iB=co(1); iG=co(2); iV=co(3:5); iN=co(6); iT=co(7)
 iTe=-1; iN2=-1; iJ2=-1
 IF(xmhd_two_temp)iTe=co(te_ind)
@@ -2205,11 +2220,12 @@ IF(den_floor>0.d0)u0%N=MAX(den_floor,u0%N)
 !------------------------------------------------------------------------------
 IF(solid)THEN
   eta_curr=eta_cell*shp(1)
+  IF(PRESENT(eta_out))eta_out=eta_curr
   c1=eta_curr*jac_dt*det
   DO a=1,3
-    D(iB+a,iB+a)=det ! (1,1) values
+    D(iB+a,iB+a)=mass_wt_b*det ! (1,1) values
     D(iB+3+a,iB+3+a)=c1 ! (1,1) curls
-    D(iB+a,iG+a)=det ! (1,2)
+    D(iB+a,iG+a)=mass_wt_b*det ! (1,2)
     D(iG+a,iB+a)=det ! (2,1)
     D(iG+a,iG+a)=det ! (2,2)
   END DO
@@ -2233,6 +2249,7 @@ IF(eta_temp>0.d0)THEN
   END IF
 END IF
 eta_curr = eta_curr*shp(1)
+IF(PRESENT(eta_out))eta_out=eta_curr
 !---Viscous diffusion
 nu_tmp(1) = nu_par
 nu_tmp(2) = nu_visc
@@ -2272,7 +2289,7 @@ IF(xmhd_adv_b)THEN
     um = um - u0%J*c2
   END IF
   DO a=1,3
-    D(iB+a,iB+a)=det
+    D(iB+a,iB+a)=mass_wt_b*det
     D(iB+3+a,iB+3+a)=c3
     IF(PRESENT(lam_q))THEN
       IF(lam_q/=0.d0)D(iB+3+a,iB+a)=-c3*lam_q
@@ -2292,7 +2309,7 @@ IF(xmhd_adv_b)THEN
   END IF
   !---dB_c/dt(B_g) (1,2)
   DO a=1,3
-    D(iB+a,iG+a)=det
+    D(iB+a,iG+a)=mass_wt_b*det
     IF(PRESENT(lam_q))THEN
       IF(lam_q/=0.d0)D(iB+3+a,iG+a)=-c3*lam_q
     END IF
@@ -2366,7 +2383,7 @@ IF(xmhd_linear)c2 = jac_dt*det
 c4 = 0.5d0*nu_tmp(1)*c2
 c2 = nu_tmp(2)*c2
 DO a=1,3
-  D(iV(a)+1,iV(a)+1)=det
+  D(iV(a)+1,iV(a)+1)=mass_wt_v*det + (xmhd_drag + xmhd_drag_stab)*jac_dt*det
   IF(xmhd_advec)THEN
     DO b=1,3
       D(iV(a)+1,iV(b)+1)=D(iV(a)+1,iV(b)+1)+dvT(a,b)*jac_dt*det
@@ -2402,6 +2419,13 @@ SELECT CASE(visc_itype)
       END DO
     END DO
 END SELECT
+IF(xmhd_nu_stab>0.d0)THEN
+  DO a=1,3
+    DO i=1,3
+      D(iV(a)+1+i,iV(a)+1+i)=D(iV(a)+1+i,iV(a)+1+i)+xmhd_nu_stab*jac_dt*det
+    END DO
+  END DO
+END IF
 !---Parallel viscosity: (3 b_j (b . grad(phi)) - d_j phi) (2 b_m (b . grad(psi)) - 2/3 d_m psi)
 IF(nu_tmp(1)>0.d0)THEN
   DO vj=1,3
@@ -3408,10 +3432,12 @@ class(oft_vector), pointer :: tmp
 real(r8) :: goptmp(3,4),vol,b(1,1),eta_curr,u,c1,c2,c3,c4,divv,tgam_fac,fulltmp(40)
 real(r8) :: bhat(3),dvT(3,3),pt(3),diff_tmp,c_gyro,krok_delta
 real(r8) :: he,v0_mag,cgop(3,6),uten(3,3,3)
-logical :: curved,build_si,si_ref,build_J,build_jvb,build_jvs,build_jbv,build_jsv
+logical :: curved,build_si,si_ref,build_J,build_jvb,build_jvs,build_jbv,build_jsv,use_qc,jac_nolock
 class(oft_matrix), pointer :: Jac,Jac_B,Jac_V,Jac_S,Jac_VB,Jac_VS,Jac_BV,Jac_SV
 type(oft_quad_type), pointer :: quad
 type(xmhd_loc_values) :: u0,uref
+TYPE(xmhd_jac_plan) :: plan
+TYPE(xmhd_qcache_data), POINTER :: jqc,fqc
 DEBUG_STACK_PUSH
 NULLIFY(lam_loc,eta_loc)
 IF(ASSOCIATED(eq_lam_mu_field).AND.(xmhd_level==xmhd_nlevels))CALL eq_lam_mu_field%get_local(lam_loc)
@@ -3529,6 +3555,66 @@ END IF
 !------------------------------------------------------------------------------
 ! Construct matrix
 !------------------------------------------------------------------------------
+use_qc=.FALSE.
+NULLIFY(jqc,fqc)
+IF(xmhd_qcache==1)THEN
+  SELECT TYPE(fullin)
+  CLASS IS(xmhd_interp)
+    fqc=>oft_xmhd_ops_ML(xmhd_nlevels)%qc
+    jqc=>oft_xmhd_ops%qc
+    IF(ASSOCIATED(jqc))THEN
+      IF(ASSOCIATED(jqc%rec))fqc=>jqc%rec
+    END IF
+    IF(xmhd_qcache_valid(jqc).AND.ASSOCIATED(fqc))THEN
+      use_qc=ASSOCIATED(jqc%geom,fqc%geom).AND.ASSOCIATED(fqc%lag_fe,fullin%lag_rep) &
+        .AND.ASSOCIATED(fqc%hcurl_fe,fullin%curl_rep).AND.ASSOCIATED(fqc%hgrad_fe,fullin%grad_rep)
+      IF(use_qc.AND.si_ref)THEN
+        SELECT TYPE(refin)
+        CLASS IS(xmhd_interp)
+          ! Compatible with quadrature cache
+        CLASS DEFAULT
+          use_qc=.FALSE.
+        END SELECT
+      END IF
+    END IF
+  END SELECT
+END IF
+IF(use_qc)THEN
+  CALL xmhd_setup_cell_shared()
+  jac_nolock=.FALSE.
+  IF(build_J)THEN
+    SELECT TYPE(Jac)
+      CLASS IS(oft_native_matrix)
+        jac_nolock=.TRUE.
+    END SELECT
+  END IF
+  CALL xmhd_jac_plan_setup(plan,oft_lagrange%nce,oft_hcurl%nce,oft_hgrad%nce,jqc%geom%nqp)
+  IF(build_J)THEN
+    IF(xmhd_jac_posmap>0)THEN
+      IF(.NOT.xmhd_jac_posmap_valid(oft_xmhd_ops))CALL xmhd_jac_posmap_setup(oft_xmhd_ops,plan)
+    ELSE
+      CALL xmhd_jac_posmap_delete(oft_xmhd_ops)
+    END IF
+  END IF
+  SELECT TYPE(fullin)
+  CLASS IS(xmhd_interp)
+    IF(si_ref)THEN
+      SELECT TYPE(refin)
+      CLASS IS(xmhd_interp)
+        CALL xmhd_jac_schur_qcache(plan,jqc,fqc,fullin,build_si,si_ref,build_J, &
+          build_jvb,build_jvs,build_jbv,build_jsv,nb_f,ns_f,b0_lag_ptr,bref_lag_ptr, &
+          lam_loc,eta_loc,Jac,Jac_B,Jac_V,Jac_S,Jac_VB,Jac_VS,Jac_BV,Jac_SV, &
+          jac_nolock,tlocks,tlocks_b,tlocks_v,tlocks_s,rint=refin)
+      END SELECT
+    ELSE
+      CALL xmhd_jac_schur_qcache(plan,jqc,fqc,fullin,build_si,si_ref,build_J, &
+        build_jvb,build_jvs,build_jbv,build_jsv,nb_f,ns_f,b0_lag_ptr,bref_lag_ptr, &
+        lam_loc,eta_loc,Jac,Jac_B,Jac_V,Jac_S,Jac_VB,Jac_VS,Jac_BV,Jac_SV, &
+        jac_nolock,tlocks,tlocks_b,tlocks_v,tlocks_s)
+    END IF
+  END SELECT
+  CALL xmhd_jac_plan_delete(plan)
+ELSE
 !$omp parallel private(det,j_lag,j_hgrad,j_hcurl,lag_rop,lag_gop,hgrad_rop,hcurl_rop, &
 !$omp hcurl_cop,curved,goptmp,vol,j,m,jr,jc,bhat,he,v0_mag,dvT,eta_curr,u,uvec,umat, &
 !$omp mtmp,mtmp_solid,mtmp_sv,mtmp_b,mtmp_b_solid,mtmp_s,mtmp_jvb,mtmp_jvs,mtmp_jbv,mtmp_jsv, &
@@ -3951,7 +4037,11 @@ do ii=1,mesh%tloc_c(ip)%n
     c2 = nu_tmp(2)*c2
     !---Advection and mass
     do jc=1,oft_lagrange%nce
-      u =  lag_rop(jc)*det
+      IF(xmhd_pure_newton)THEN
+        u = lag_rop(jc)*(xmhd_drag + xmhd_drag_stab)*jac_dt*det
+      ELSE
+        u = lag_rop(jc)*(det + (xmhd_drag + xmhd_drag_stab)*jac_dt*det)
+      END IF
       IF(xmhd_advec)THEN
         u = u + DOT_PRODUCT(u0%V,lag_gop(:,jc))*jac_dt*det
         umat = dvT*lag_rop(jc)*jac_dt*det
@@ -3990,7 +4080,7 @@ do ii=1,mesh%tloc_c(ip)%n
               !$omp simd
               DO jr=1,oft_lagrange%nce
                 mtmp(2+vj,2+vj)%m(jr,jc) = mtmp(2+vj,2+vj)%m(jr,jc) &
-                  + c2*lag_gopt(jr,vi)*lag_gop(vi,jc)
+                  + (c2 + xmhd_nu_stab*jac_dt*det)*lag_gopt(jr,vi)*lag_gop(vi,jc)
               END DO
             END DO
           END DO
@@ -4442,7 +4532,11 @@ do ii=1,mesh%tloc_c(ip)%n
         xmhd_adv_den,xmhd_adv_temp,m_ion,temp_gamma,k_boltz,jac_dt,det, &
         xmhd_schur_sv_scale,xmhd_schur_sv_scale,c_sv,c_cs,gp0_sv,dp0_sv)
       IF(c_sv>0.d0)THEN
-        c_sv=c_sv*xmhd_sv_res_atten(eta_curr,jac_dt,goptmp,mesh%cell_np)
+        IF(xmhd_sv_tau_r>0.d0)THEN
+          c_sv=c_sv/(1.d0+jac_dt/xmhd_sv_tau_r)
+        ELSE IF(xmhd_sv_tau_r<0.d0)THEN
+          c_sv=c_sv*xmhd_sv_res_atten(eta_curr,jac_dt,goptmp,mesh%cell_np)
+        END IF
         DO vj=1,3
           dB0_sv(:,vj)=MATMUL(lag_gop,b0_lag_ptr(j_lag,vj))
         END DO
@@ -4450,7 +4544,7 @@ do ii=1,mesh%tloc_c(ip)%n
         dB0_sv=0.d0
       END IF
       CALL xmhd_si_local(oft_lagrange%nce,lag_rop,lag_gop,lag_gopt, &
-        u0%B,dB0_sv,u0%J,c_sv,c_cs,gp0_sv,dp0_sv,.FALSE.,mtmp_sv)
+        u0%B,dB0_sv,u0%J,c_sv,c_cs,gp0_sv,dp0_sv,xmhd_sv_full,mtmp_sv)
     END IF
 !------------------------------------------------------------------------------
 ! End quadrature loop
@@ -4563,6 +4657,7 @@ IF(xmhd_use_schur)THEN
   IF(build_jsv)DEALLOCATE(mtmp_jsv)
 END IF
 !$omp end parallel
+END IF
 IF(ALLOCATED(b0_lag_loc))DEALLOCATE(b0_lag_loc)
 IF(ALLOCATED(bref_lag_loc))DEALLOCATE(bref_lag_loc)
 NULLIFY(b0_lag_ptr,bref_lag_ptr)
@@ -4951,6 +5046,490 @@ DEALLOCATE(rl,rc,rg,D,work,lc,hcc,hgc,cpt,cshp,lval,lgrd,hgv,hcv,hcj,mloc,iloc)
 IF(ASSOCIATED(lam_loc))DEALLOCATE(lam_loc)
 IF(ASSOCIATED(eta_loc))DEALLOCATE(eta_loc)
 END SUBROUTINE xmhd_jac_qcache
+!------------------------------------------------------------------------------
+!> Block-Schur and semi-implicit Jacobian cell loop on the quadrature-point cache (`xmhd_qcache=1`)
+!!
+!! Uses \ref fem_quad_cache (including hex 3D tensor-product sum-factorization via
+!! \ref fem_quad_cache::fem_qcache_accum_mat "fem_qcache_accum_mat") to assemble the
+!! coupled Jacobian and/or Block-Schur operators (`J_BB`, `S_V`, `J_SS`, and off-diagonal
+!! couplings) together with the semi-implicit operator (\ref xmhd_si_ops::xmhd_si_qp_D).
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_jac_schur_qcache(plan,jqc,fqc,fint,build_si,si_ref,build_J, &
+  build_jvb,build_jvs,build_jbv,build_jsv,nb_f,ns_f,b0_lag_ptr,bref_lag_ptr, &
+  lam_loc,eta_loc,Jac,Jac_B,Jac_V,Jac_S,Jac_VB,Jac_VS,Jac_BV,Jac_SV, &
+  jac_nolock,tlocks,tlocks_b,tlocks_v,tlocks_s,rint)
+TYPE(xmhd_jac_plan), INTENT(in) :: plan !< Block structure
+TYPE(xmhd_qcache_data), INTENT(in) :: jqc !< Cache of the current level (test/trial spaces)
+TYPE(xmhd_qcache_data), INTENT(in) :: fqc !< Cache of the finest level (field reconstruction)
+TYPE(xmhd_interp), INTENT(in) :: fint !< Interpolator holding the local values of the fields
+LOGICAL, INTENT(in) :: build_si !< Add semi-implicit operator to velocity Jacobian?
+LOGICAL, INTENT(in) :: si_ref !< Evaluate semi-implicit operator at reference state `rint`?
+LOGICAL, INTENT(in) :: build_J !< Assemble full monolithic Jacobian `Jac`?
+LOGICAL, INTENT(in) :: build_jvb,build_jvs,build_jbv,build_jsv !< Assemble Schur coupling blocks?
+INTEGER(i4), INTENT(in) :: nb_f,ns_f !< Number of B and scalar fields in Schur split
+REAL(r8), POINTER, INTENT(in) :: b0_lag_ptr(:,:),bref_lag_ptr(:,:) !< Projected B on Lagrange space
+REAL(r8), POINTER, INTENT(in) :: lam_loc(:),eta_loc(:) !< Optional local bootstrap / resistivity overrides
+CLASS(oft_matrix), POINTER, INTENT(inout) :: Jac,Jac_B,Jac_V,Jac_S,Jac_VB,Jac_VS,Jac_BV,Jac_SV
+LOGICAL, INTENT(in) :: jac_nolock !< Native matrix supports lock-free adds for unshared cells?
+INTEGER(KIND=omp_lock_kind), ALLOCATABLE, INTENT(inout) :: tlocks(:),tlocks_b(:),tlocks_v(:),tlocks_s(:)
+TYPE(xmhd_interp), OPTIONAL, INTENT(in) :: rint !< Optional reference-state interpolator for `si_ref`
+INTEGER(i4) :: ii,i,ip,m,k,p,jr,jc,g,vi,vj,vm,dir,off,kk,nql,nqh,nqc,nqp,ncel,nlf,nlin,nhv,kte,kn2,klam,keta,wsize,co3
+INTEGER(i4) :: n_sv_cols,nr_sv
+INTEGER(i4), ALLOCATABLE :: rl(:),rc(:),rg(:)
+REAL(r8), ALLOCATABLE :: D(:,:),work(:),lc(:,:),hcc(:,:),hgc(:,:),cshp(:,:)
+REAL(r8), ALLOCATABLE :: lval(:,:,:),lgrd(:,:,:),hgv(:,:,:),hcv(:,:,:),hcj(:,:,:)
+REAL(r8), ALLOCATABLE :: lc_ref(:,:),hcc_ref(:,:),hgc_ref(:,:)
+REAL(r8), ALLOCATABLE :: lval_ref(:,:,:),lgrd_ref(:,:,:),hgv_ref(:,:,:),hcv_ref(:,:,:),hcj_ref(:,:,:)
+REAL(r8), ALLOCATABLE :: lc_b0(:,:),lc_bref(:,:),dB0_sv_q(:,:,:),dB0_si_q(:,:,:)
+REAL(r8), ALLOCATABLE :: wv_sv(:,:),wd_sv(:,:)
+REAL(r8), ALLOCATABLE, TARGET :: c_sv_buf(:,:)
+REAL(r8) :: vals(40),vals_ref(40),det,eta_ov,eta_curr,lam_q,si_loc,goptmp(3,4)
+REAL(r8) :: si_ca,si_cs,si_gp0,si_dp0(3),c_sv,c_cs,gp0_sv,dp0_sv(3)
+REAL(r8) :: D_si(12,12),D_sv(12,12),dB0_tmp(3,3),dr(4)
+LOGICAL :: shaping,have_b0,have_bref,same_bref,do_sv,use_sf_lag
+TYPE(xmhd_loc_values) :: u0,uref
+TYPE(xmhd_jac_work) :: wk(3)
+TYPE(oft_local_mat), ALLOCATABLE :: mloc(:,:,:),mtmp_sv(:,:),mtmp_b(:,:),mtmp_b_solid(:,:),mtmp_s(:,:)
+TYPE(oft_local_mat), ALLOCATABLE :: mtmp_jvb(:,:),mtmp_jvs(:,:),mtmp_jbv(:,:),mtmp_jsv(:,:)
+TYPE(oft_1d_int), ALLOCATABLE :: iloc(:),iloc_b(:),iloc_v(:),iloc_s(:)
+nql=fqc%lag%nce; nqh=fqc%hgrad%nce; nqc=fqc%hcurl%nce; nqp=fqc%geom%nqp
+ncel=jqc%lag%nce
+shaping=xmhd_shaping_active()
+co3=plan%co(3)
+have_b0=ASSOCIATED(b0_lag_ptr)
+have_bref=ASSOCIATED(bref_lag_ptr)
+same_bref=have_b0.AND.have_bref.AND.ASSOCIATED(bref_lag_ptr,b0_lag_ptr)
+do_sv=xmhd_use_schur
+use_sf_lag=jqc%lag%hex_sf_ok.AND.fem_qcache_use_hex_sf
+nlf=5; kte=0; kn2=0
+IF(xmhd_two_temp)THEN
+  nlf=nlf+1; kte=nlf
+END IF
+IF(n2_ind>0)THEN
+  nlf=nlf+1; kn2=nlf
+END IF
+nlin=nlf; klam=0; keta=0
+IF(ASSOCIATED(lam_loc))THEN
+  nlin=nlin+1; klam=nlin
+END IF
+IF(ASSOCIATED(eta_loc))THEN
+  nlin=nlin+1; keta=nlin
+END IF
+nhv=1
+IF(j2_ind>0)nhv=2
+wsize=MAX(fem_qcache_work_size(fqc%lag,nlin),fem_qcache_work_size(fqc%hcurl,nhv), &
+  fem_qcache_work_size(fqc%hgrad,1),fem_qcache_work_size(jqc%lag,3))
+n_sv_cols=9*ncel
+!$omp parallel private(ii,i,ip,m,k,p,jr,jc,g,vi,vj,vm,dir,off,kk,rl,rc,rg,D,work, &
+!$omp lc,hcc,hgc,cshp,lval,lgrd,hgv,hcv,hcj,lc_ref,hcc_ref,hgc_ref, &
+!$omp lval_ref,lgrd_ref,hgv_ref,hcv_ref,hcj_ref,lc_b0,lc_bref,dB0_sv_q,dB0_si_q, &
+!$omp wv_sv,wd_sv,c_sv_buf,vals,vals_ref,det,eta_ov,eta_curr,lam_q,si_loc,goptmp, &
+!$omp si_ca,si_cs,si_gp0,si_dp0,c_sv,c_cs,gp0_sv,dp0_sv,D_si,D_sv,dB0_tmp,dr, &
+!$omp u0,uref,wk,mloc,mtmp_sv,mtmp_b,mtmp_b_solid,mtmp_s,mtmp_jvb,mtmp_jvs,mtmp_jbv,mtmp_jsv, &
+!$omp iloc,iloc_b,iloc_v,iloc_s,nr_sv)
+ALLOCATE(rl(ncel),rc(jqc%hcurl%nce),rg(jqc%hgrad%nce))
+ALLOCATE(D(plan%nct,plan%nct),work(wsize))
+ALLOCATE(lc(nql,nlin),hcc(nqc,nhv),hgc(nqh,1),cshp(4,nqp))
+ALLOCATE(lval(1,nqp,nlin),lgrd(3,nqp,nlf),hgv(3,nqp,1),hcv(3,nqp,nhv),hcj(3,nqp,nhv))
+IF(si_ref.AND.build_si)THEN
+  ALLOCATE(lc_ref(nql,nlf),hcc_ref(nqc,1),hgc_ref(nqh,1))
+  ALLOCATE(lval_ref(1,nqp,nlf),lgrd_ref(3,nqp,nlf),hgv_ref(3,nqp,1),hcv_ref(3,nqp,1),hcj_ref(3,nqp,1))
+END IF
+IF(have_b0)ALLOCATE(lc_b0(ncel,3),dB0_sv_q(3,nqp,3))
+IF(have_bref.AND.(.NOT.same_bref))ALLOCATE(lc_bref(ncel,3),dB0_si_q(3,nqp,3))
+ALLOCATE(mloc(plan%nfld,plan%nfld,2),iloc(plan%nfld))
+CALL xmhd_jac_work_alloc(plan,wk,mloc)
+IF(do_sv)THEN
+  ALLOCATE(wv_sv(n_sv_cols,nqp),wd_sv(n_sv_cols,3*nqp),c_sv_buf(ncel,n_sv_cols))
+  ALLOCATE(mtmp_sv(3,3),mtmp_b(nb_f,nb_f),mtmp_b_solid(nb_f,nb_f),iloc_b(nb_f),iloc_v(3))
+  DO vj=1,3
+    DO vm=1,3
+      off=((vj-1)*3+(vm-1))*ncel
+      mtmp_sv(vj,vm)%m=>c_sv_buf(:,off+1:off+ncel)
+    END DO
+  END DO
+  DO vj=1,nb_f
+    DO vi=1,nb_f
+      mtmp_b(vi,vj)%m=>mloc(xmhd_schur_b_fields(vi),xmhd_schur_b_fields(vj),1)%m
+    END DO
+  END DO
+  mtmp_b_solid(1,1)%m=>mloc(1,1,2)%m; mtmp_b_solid(1,2)%m=>mloc(1,2,2)%m
+  mtmp_b_solid(2,1)%m=>mloc(2,1,2)%m; mtmp_b_solid(2,2)%m=>mloc(2,2,2)%m
+  IF(xmhd_schur_has_s)THEN
+    ALLOCATE(mtmp_s(ns_f,ns_f),iloc_s(ns_f))
+    DO vj=1,ns_f
+      DO vi=1,ns_f
+        mtmp_s(vi,vj)%m=>mloc(xmhd_schur_s_fields(vi),xmhd_schur_s_fields(vj),1)%m
+      END DO
+    END DO
+  END IF
+  IF(build_jvb)THEN
+    ALLOCATE(mtmp_jvb(3,nb_f))
+    DO vj=1,nb_f
+      DO vi=1,3
+        mtmp_jvb(vi,vj)%m=>mloc(2+vi,xmhd_schur_b_fields(vj),1)%m
+      END DO
+    END DO
+  END IF
+  IF(build_jvs)THEN
+    ALLOCATE(mtmp_jvs(3,ns_f))
+    DO vj=1,ns_f
+      DO vi=1,3
+        mtmp_jvs(vi,vj)%m=>mloc(2+vi,xmhd_schur_s_fields(vj),1)%m
+      END DO
+    END DO
+  END IF
+  IF(build_jbv)THEN
+    ALLOCATE(mtmp_jbv(nb_f,3))
+    DO vj=1,3
+      DO vi=1,nb_f
+        mtmp_jbv(vi,vj)%m=>mloc(xmhd_schur_b_fields(vi),2+vj,1)%m
+      END DO
+    END DO
+  END IF
+  IF(build_jsv)THEN
+    ALLOCATE(mtmp_jsv(ns_f,3))
+    DO vj=1,3
+      DO vi=1,ns_f
+        mtmp_jsv(vi,vj)%m=>mloc(xmhd_schur_s_fields(vi),2+vj,1)%m
+      END DO
+    END DO
+  END IF
+END IF
+cshp=1.d0
+!$omp do schedule(static)
+DO ip=1,mesh%nparts
+DO ii=1,mesh%tloc_c(ip)%n
+  i=mesh%tloc_c(ip)%v(ii)
+  p=1
+  IF(xmhd_cell_solid(i))p=2
+  !---Gather fine-level field coefficients
+  DO jr=1,nql
+    k=fqc%dofs_lag(jr,i)
+    lc(jr,1:5)=fint%lf_loc(k,1:5)
+    IF(kte>0)lc(jr,kte)=fint%Te_loc(k)
+    IF(kn2>0)lc(jr,kn2)=fint%N2_loc(k)
+    IF(klam>0)lc(jr,klam)=lam_loc(k)
+    IF(keta>0)lc(jr,keta)=eta_loc(k)
+  END DO
+  DO jr=1,nqc
+    k=fqc%dofs_hcurl(jr,i)
+    hcc(jr,1)=fint%bcurl_loc(k)
+    IF(j2_ind>0)hcc(jr,2)=fint%J2_loc(k)
+  END DO
+  DO jr=1,nqh
+    hgc(jr,1)=fint%bgrad_loc(fqc%dofs_hgrad(jr,i))
+  END DO
+  !---Reconstruct fields at all quadrature points
+  CALL fem_qcache_interp_cell_both(fqc%lag,i,lc(:,1:nlf),nlf,lval(:,:,1:nlf),lgrd,work)
+  IF(nlin>nlf)CALL fem_qcache_interp_cell(fqc%lag,qcache_val,i,lc(:,nlf+1:nlin),nlin-nlf,lval(:,:,nlf+1:nlin),work)
+  CALL fem_qcache_interp_cell(fqc%hgrad,qcache_grad,i,hgc,1,hgv,work)
+  CALL fem_qcache_interp_cell_both(fqc%hcurl,i,hcc,nhv,hcv,hcj,work)
+  IF(si_ref.AND.build_si.AND.(p==1))THEN
+    DO jr=1,nql
+      k=fqc%dofs_lag(jr,i)
+      lc_ref(jr,1:5)=rint%lf_loc(k,1:5)
+      IF(kte>0)lc_ref(jr,kte)=rint%Te_loc(k)
+      IF(kn2>0)lc_ref(jr,kn2)=rint%N2_loc(k)
+    END DO
+    DO jr=1,nqc
+      hcc_ref(jr,1)=rint%bcurl_loc(fqc%dofs_hcurl(jr,i))
+    END DO
+    DO jr=1,nqh
+      hgc_ref(jr,1)=rint%bgrad_loc(fqc%dofs_hgrad(jr,i))
+    END DO
+    CALL fem_qcache_interp_cell_both(fqc%lag,i,lc_ref,nlf,lval_ref,lgrd_ref,work)
+    CALL fem_qcache_interp_cell(fqc%hgrad,qcache_grad,i,hgc_ref,1,hgv_ref,work)
+    CALL fem_qcache_interp_cell_both(fqc%hcurl,i,hcc_ref,1,hcv_ref,hcj_ref,work)
+  END IF
+  IF(p==1)THEN
+    IF(have_b0)THEN
+      DO jr=1,ncel
+        lc_b0(jr,1:3)=b0_lag_ptr(jqc%dofs_lag(jr,i),1:3)
+      END DO
+      CALL fem_qcache_interp_cell(jqc%lag,qcache_grad,i,lc_b0,3,dB0_sv_q,work)
+    END IF
+    IF(have_bref.AND.(.NOT.same_bref))THEN
+      DO jr=1,ncel
+        lc_bref(jr,1:3)=bref_lag_ptr(jqc%dofs_lag(jr,i),1:3)
+      END DO
+      CALL fem_qcache_interp_cell(jqc%lag,qcache_grad,i,lc_bref,3,dB0_si_q,work)
+    END IF
+  END IF
+  !---Test/trial functions of the current level at all quadrature points
+  CALL fem_qcache_cell_rows(jqc%lag,i,rl)
+  CALL fem_qcache_cell_rows(jqc%hcurl,i,rc)
+  CALL fem_qcache_cell_rows(jqc%hgrad,i,rg)
+  CALL fem_qcache_eval_cell(jqc%lag,qcache_val,i,wk(1)%ev,rl)
+  CALL fem_qcache_eval_cell(jqc%lag,qcache_grad,i,wk(1)%ed,rl)
+  CALL fem_qcache_eval_cell(jqc%hcurl,qcache_val,i,wk(2)%ev,rc)
+  CALL fem_qcache_eval_cell(jqc%hcurl,qcache_curl,i,wk(2)%ed,rc)
+  CALL fem_qcache_eval_cell(jqc%hgrad,qcache_grad,i,wk(3)%ed,rg)
+  IF(shaping)THEN
+    DO m=1,nqp
+      CALL xmhd_shaping_eval(fqc%geom%pt(:,m,i),cshp(:,m))
+    END DO
+  END IF
+  !---Pointwise physics, SI tensor, S_V tensor, and trial contraction
+  DO m=1,nqp
+    vals(1:5)=lval(1,m,1:5)
+    vals(6:8)=lgrd(:,m,1); vals(9:11)=lgrd(:,m,2); vals(12:14)=lgrd(:,m,3)
+    vals(15:17)=lgrd(:,m,4); vals(18:20)=lgrd(:,m,5)
+    vals(21:23)=hgv(:,m,1)+hcv(:,m,1)
+    vals(24:26)=hcj(:,m,1)
+    IF(kte>0)THEN
+      vals(27)=lval(1,m,kte); vals(28:30)=lgrd(:,m,kte)
+    END IF
+    IF(kn2>0)THEN
+      vals(31)=lval(1,m,kn2); vals(32:34)=lgrd(:,m,kn2)
+    END IF
+    IF(j2_ind>0)THEN
+      vals(35:37)=hcv(:,m,2); vals(38:40)=hcj(:,m,2)
+    END IF
+    CALL xmhd_interp_unpack(vals,u0)
+    g=jqc%geom%goff(i)+(m-1)*jqc%geom%gstride(i)
+    det=jqc%geom%det(g)*jqc%geom%wts(m)
+    eta_ov=-1.d0; lam_q=0.d0
+    IF(keta>0)eta_ov=lval(1,m,keta)
+    IF(klam>0)lam_q=lval(1,m,klam)
+    CALL xmhd_jac_qp(u0,cshp(:,m),det,jqc%he(i),eta_reg(mesh%reg(i)),(p==2),plan%co,D,eta_ov,lam_q,eta_out=eta_curr)
+    !---Semi-implicit contribution into D(V, V)
+    IF(build_si.AND.(p==1))THEN
+      IF(si_ref)THEN
+        vals_ref=0.d0
+        vals_ref(1:5)=lval_ref(1,m,1:5)
+        vals_ref(15:17)=lgrd_ref(:,m,4); vals_ref(18:20)=lgrd_ref(:,m,5)
+        vals_ref(21:23)=hgv_ref(:,m,1)+hcv_ref(:,m,1)
+        vals_ref(24:26)=hcj_ref(:,m,1)
+        IF(kte>0)THEN
+          vals_ref(27)=lval_ref(1,m,kte); vals_ref(28:30)=lgrd_ref(:,m,kte)
+        END IF
+        CALL xmhd_interp_unpack(vals_ref,uref)
+        IF(den_floor>0.d0)uref%N=MAX(den_floor,uref%N)
+        IF(temp_floor>0.d0)THEN
+          uref%Ti=MAX(temp_floor,uref%Ti)
+          uref%Te=MAX(temp_floor,uref%Te)
+        END IF
+      ELSE
+        uref=u0
+      END IF
+      si_loc=xmhd_si
+      IF(xmhd_si_sol_scale.AND.ASSOCIATED(eta_loc))si_loc=xmhd_si*MIN(1.0_r8,eta/MAX(eta_curr,1.0d-12))
+      CALL xmhd_si_coeffs(uref%N,uref%Ti,uref%Te,uref%dN,uref%dTi,uref%dTe,xmhd_jcb,xmhd_adv_b, &
+        xmhd_adv_den,xmhd_adv_temp,m_ion,temp_gamma,k_boltz,jac_dt,det, &
+        si_loc,xmhd_si_sound,si_ca,si_cs,si_gp0,si_dp0)
+      IF(si_ca>0.d0)THEN
+        IF(same_bref)THEN
+          dB0_tmp=dB0_sv_q(:,m,:)
+        ELSE
+          dB0_tmp=dB0_si_q(:,m,:)
+        END IF
+      ELSE
+        dB0_tmp=0.d0
+      END IF
+      CALL xmhd_si_qp_D(uref%B,dB0_tmp,uref%J,si_ca,si_cs,si_gp0,si_dp0,xmhd_si_full,D_si)
+      D(co3+1:co3+12,co3+1:co3+12)=D(co3+1:co3+12,co3+1:co3+12)+D_si
+    END IF
+    CALL xmhd_jac_wform(plan,p,m,D,wk)
+    !---Parabolized velocity Schur operator S_V
+    IF(do_sv.AND.(p==1))THEN
+      CALL xmhd_si_coeffs(u0%N,u0%Ti,u0%Te,u0%dN,u0%dTi,u0%dTe,xmhd_jcb,xmhd_adv_b, &
+        xmhd_adv_den,xmhd_adv_temp,m_ion,temp_gamma,k_boltz,jac_dt,det, &
+        xmhd_schur_sv_scale,xmhd_schur_sv_scale,c_sv,c_cs,gp0_sv,dp0_sv)
+      IF(c_sv>0.d0)THEN
+        IF(xmhd_sv_tau_r>0.d0)THEN
+          c_sv=c_sv/(1.d0+jac_dt/xmhd_sv_tau_r)
+        ELSE IF(xmhd_sv_tau_r<0.d0)THEN
+          IF(mesh%cell_np==8)THEN
+            goptmp(:,1:3)=jqc%geom%gop(:,1:3,g)
+            goptmp(:,4)=0.d0
+          ELSE
+            goptmp(:,2:4)=jqc%geom%gop(:,1:3,g)
+            goptmp(:,1)=-(goptmp(:,2)+goptmp(:,3)+goptmp(:,4))
+          END IF
+          c_sv=c_sv*xmhd_sv_res_atten(eta_curr,jac_dt,goptmp,mesh%cell_np)
+        END IF
+        dB0_tmp=dB0_sv_q(:,m,:)
+      ELSE
+        dB0_tmp=0.d0
+      END IF
+      CALL xmhd_si_qp_D(u0%B,dB0_tmp,u0%J,c_sv,c_cs,gp0_sv,dp0_sv,xmhd_sv_full,D_sv)
+      DO vj=1,3
+        DO vm=1,3
+          off=((vj-1)*3+(vm-1))*ncel
+          nr_sv=4*(vj-1)+1
+          dr=D_sv(nr_sv,4*(vm-1)+1:4*(vm-1)+4)
+          IF(ALL(dr==0.d0))THEN
+            wv_sv(off+1:off+ncel,m)=0.d0
+          ELSE
+            !$omp simd
+            DO jc=1,ncel
+              wv_sv(off+jc,m)=dr(1)*wk(1)%ev(jc,1,m)+dr(2)*wk(1)%ed(jc,1,m) &
+                +dr(3)*wk(1)%ed(jc,2,m)+dr(4)*wk(1)%ed(jc,3,m)
+            END DO
+          END IF
+          DO dir=1,3
+            kk=dir+(m-1)*3
+            dr=D_sv(nr_sv+dir,4*(vm-1)+1:4*(vm-1)+4)
+            IF(ALL(dr==0.d0))THEN
+              wd_sv(off+1:off+ncel,kk)=0.d0
+            ELSE
+              !$omp simd
+              DO jc=1,ncel
+                wd_sv(off+jc,kk)=dr(1)*wk(1)%ev(jc,1,m)+dr(2)*wk(1)%ed(jc,1,m) &
+                  +dr(3)*wk(1)%ed(jc,2,m)+dr(4)*wk(1)%ed(jc,3,m)
+              END DO
+            END IF
+          END DO
+        END DO
+      END DO
+    END IF
+  END DO
+  CALL xmhd_jac_contract(plan,p,wk,jqc,i)
+  IF(do_sv.AND.(p==1))THEN
+    IF(use_sf_lag)THEN
+      CALL fem_qcache_accum_mat(jqc%lag,i,wv_sv,wd_sv,n_sv_cols,n_sv_cols,n_sv_cols,0,c_sv_buf)
+    ELSE
+      CALL xmhd_jac_gemm_nt(ncel,n_sv_cols,nqp,wk(1)%ev,ncel,wv_sv,n_sv_cols,0,0.d0,c_sv_buf,ncel,0)
+      CALL xmhd_jac_gemm_nt(ncel,n_sv_cols,3*nqp,wk(1)%ed,ncel,wd_sv,n_sv_cols,0,1.d0,c_sv_buf,ncel,0)
+    END IF
+  END IF
+  !---Row/column scaling for scaled fields (V, n, T, N2, J2)
+  DO m=1,plan%nfld
+    IF(ASSOCIATED(mloc(3,m,p)%m).AND.(m/=3))mloc(3,m,p)%m=mloc(3,m,p)%m/vel_scale
+    IF(ASSOCIATED(mloc(m,3,p)%m).AND.(m/=3))mloc(m,3,p)%m=mloc(m,3,p)%m*vel_scale
+    IF(ASSOCIATED(mloc(4,m,p)%m).AND.(m/=4))mloc(4,m,p)%m=mloc(4,m,p)%m/vel_scale
+    IF(ASSOCIATED(mloc(m,4,p)%m).AND.(m/=4))mloc(m,4,p)%m=mloc(m,4,p)%m*vel_scale
+    IF(ASSOCIATED(mloc(5,m,p)%m).AND.(m/=5))mloc(5,m,p)%m=mloc(5,m,p)%m/vel_scale
+    IF(ASSOCIATED(mloc(m,5,p)%m).AND.(m/=5))mloc(m,5,p)%m=mloc(m,5,p)%m*vel_scale
+    IF(ASSOCIATED(mloc(6,m,p)%m).AND.(m/=6))mloc(6,m,p)%m=mloc(6,m,p)%m/den_scale
+    IF(ASSOCIATED(mloc(m,6,p)%m).AND.(m/=6))mloc(m,6,p)%m=mloc(m,6,p)%m*den_scale
+    IF(ASSOCIATED(mloc(7,m,p)%m).AND.(m/=7))mloc(7,m,p)%m=mloc(7,m,p)%m/temp_scale
+    IF(ASSOCIATED(mloc(m,7,p)%m).AND.(m/=7))mloc(m,7,p)%m=mloc(m,7,p)%m*temp_scale
+    IF((te_ind>0).AND.(m/=te_ind))THEN
+      IF(ASSOCIATED(mloc(te_ind,m,p)%m))mloc(te_ind,m,p)%m=mloc(te_ind,m,p)%m/temp_scale
+      IF(ASSOCIATED(mloc(m,te_ind,p)%m))mloc(m,te_ind,p)%m=mloc(m,te_ind,p)%m*temp_scale
+    END IF
+    IF((n2_ind>0).AND.(m/=n2_ind))THEN
+      IF(ASSOCIATED(mloc(n2_ind,m,p)%m))mloc(n2_ind,m,p)%m=mloc(n2_ind,m,p)%m/n2_scale
+      IF(ASSOCIATED(mloc(m,n2_ind,p)%m))mloc(m,n2_ind,p)%m=mloc(m,n2_ind,p)%m*n2_scale
+    END IF
+    IF((j2_ind>0).AND.(m/=j2_ind))THEN
+      IF(ASSOCIATED(mloc(j2_ind,m,p)%m))mloc(j2_ind,m,p)%m=mloc(j2_ind,m,p)%m/j2_scale
+      IF(ASSOCIATED(mloc(m,j2_ind,p)%m))mloc(m,j2_ind,p)%m=mloc(m,j2_ind,p)%m*j2_scale
+    END IF
+  END DO
+  !---Apply Dirichlet BCs
+  CALL xmhd_rep%mat_zero_local_rows(mloc(:,:,p),oft_xmhd_ops%b1_bc(jqc%dofs_hcurl(:,i)),1)
+  CALL xmhd_rep%mat_zero_local_rows(mloc(:,:,p),oft_xmhd_ops%b2_bc(jqc%dofs_hgrad(:,i)),2)
+  IF(p==1)THEN
+    CALL xmhd_rep%mat_zero_local_rows(mloc(:,:,1),oft_xmhd_ops%n_bc(jqc%dofs_lag(:,i)),6)
+    CALL xmhd_rep%mat_zero_local_rows(mloc(:,:,1),oft_xmhd_ops%t_bc(jqc%dofs_lag(:,i)),7)
+    IF(xmhd_two_temp)CALL xmhd_rep%mat_zero_local_rows(mloc(:,:,1),oft_xmhd_ops%t_bc(jqc%dofs_lag(:,i)),te_ind)
+    IF(do_sv)THEN
+      DO vj=1,3
+        DO vi=1,3
+          mtmp_sv(vi,vj)%m=mtmp_sv(vi,vj)%m+mloc(2+vi,2+vj,1)%m
+        END DO
+      END DO
+    END IF
+    CALL lag_vbc_local(oft_lagrange,jqc%dofs_lag(:,i),oft_xmhd_ops%v_bc_type,mloc(:,:,1),row_offset=2)
+    IF(do_sv)CALL lag_vbc_local(oft_lagrange,jqc%dofs_lag(:,i),oft_xmhd_ops%v_bc_type,mtmp_sv)
+    CALL xmhd_rep%mat_zero_local_rows(mloc(:,:,1),(oft_xmhd_ops%v_bc_type(jqc%dofs_lag(:,i))==1),3)
+    CALL xmhd_rep%mat_zero_local_rows(mloc(:,:,1),(ABS(oft_xmhd_ops%v_bc_type(jqc%dofs_lag(:,i)))==1),4)
+    CALL xmhd_rep%mat_zero_local_rows(mloc(:,:,1),(ABS(oft_xmhd_ops%v_bc_type(jqc%dofs_lag(:,i)))==1),5)
+    IF(do_sv)THEN
+      CALL ML_schur_V%current_level%mat_zero_local_rows(mtmp_sv,(oft_xmhd_ops%v_bc_type(jqc%dofs_lag(:,i))==1),1)
+      CALL ML_schur_V%current_level%mat_zero_local_rows(mtmp_sv,(ABS(oft_xmhd_ops%v_bc_type(jqc%dofs_lag(:,i)))==1),2)
+      CALL ML_schur_V%current_level%mat_zero_local_rows(mtmp_sv,(ABS(oft_xmhd_ops%v_bc_type(jqc%dofs_lag(:,i)))==1),3)
+    END IF
+    IF(mesh%periodic%revolved)THEN
+      CALL lagrange_vector_packblock(oft_lagrange,mloc(3:5,3:5,1),jqc%dofs_lag(:,i))
+      IF(do_sv)CALL lagrange_vector_packblock(oft_lagrange,mtmp_sv,jqc%dofs_lag(:,i))
+      DO m=1,plan%nfld
+        IF(m>=3.AND.m<=5)CYCLE
+        IF(ASSOCIATED(mloc(m,3,1)%m))CALL lagrange_vector_packcols(oft_lagrange,mloc(m,3:5,1),jqc%dofs_lag(:,i))
+        IF(ASSOCIATED(mloc(3,m,1)%m))CALL lagrange_vector_packrows(oft_lagrange,mloc(3:5,m,1),jqc%dofs_lag(:,i))
+      END DO
+    END IF
+  END IF
+  !---Set DOF maps and add local blocks to global matrices
+  IF(build_J)THEN
+    DO k=1,plan%nfld
+      SELECT CASE(plan%fsp(k))
+      CASE(1)
+        iloc(k)%v=>jqc%dofs_lag(:,i)
+      CASE(2)
+        iloc(k)%v=>jqc%dofs_hcurl(:,i)
+      CASE(3)
+        iloc(k)%v=>jqc%dofs_hgrad(:,i)
+      END SELECT
+    END DO
+    IF(ASSOCIATED(oft_xmhd_ops%pm))THEN
+      SELECT TYPE(Jac)
+      CLASS IS(oft_native_matrix)
+        IF(jac_nolock.AND.(.NOT.jqc%geom%cell_shared(i)))THEN
+          CALL xmhd_jac_add_native(Jac,oft_xmhd_ops%pm,plan,mloc(:,:,p),iloc,i)
+        ELSE
+          CALL xmhd_jac_add_native(Jac,oft_xmhd_ops%pm,plan,mloc(:,:,p),iloc,i,tlocks)
+        END IF
+      CLASS DEFAULT
+        CALL xmhd_jac_reset_ind(mloc(:,:,p))
+        CALL xmhd_rep%mat_add_local(Jac,mloc(:,:,p),iloc,tlocks)
+      END SELECT
+    ELSE
+      CALL xmhd_jac_reset_ind(mloc(:,:,p))
+      IF(jac_nolock.AND.(.NOT.jqc%geom%cell_shared(i)))THEN
+        CALL xmhd_rep%mat_add_local(Jac,mloc(:,:,p),iloc)
+      ELSE
+        CALL xmhd_rep%mat_add_local(Jac,mloc(:,:,p),iloc,tlocks)
+      END IF
+    END IF
+  END IF
+  IF(do_sv)THEN
+    iloc_b(1)%v=>jqc%dofs_hcurl(:,i); iloc_b(2)%v=>jqc%dofs_hgrad(:,i)
+    IF(nb_f>2)iloc_b(3)%v=>jqc%dofs_hcurl(:,i)
+    iloc_v(1)%v=>jqc%dofs_lag(:,i); iloc_v(2)%v=>jqc%dofs_lag(:,i); iloc_v(3)%v=>jqc%dofs_lag(:,i)
+    IF(xmhd_schur_has_s)THEN
+      DO vi=1,ns_f
+        iloc_s(vi)%v=>jqc%dofs_lag(:,i)
+      END DO
+    END IF
+    IF(p==2)THEN
+      CALL xmhd_jac_reset_ind(mtmp_b_solid)
+      CALL ML_schur_B%current_level%mat_add_local(Jac_B,mtmp_b_solid,iloc_b,tlocks_b)
+    ELSE
+      CALL xmhd_jac_reset_ind(mtmp_b)
+      CALL ML_schur_B%current_level%mat_add_local(Jac_B,mtmp_b,iloc_b,tlocks_b)
+      CALL xmhd_jac_reset_ind(mtmp_sv)
+      CALL ML_schur_V%current_level%mat_add_local(Jac_V,mtmp_sv,iloc_v,tlocks_v)
+      IF(xmhd_schur_has_s)THEN
+        CALL xmhd_jac_reset_ind(mtmp_s)
+        CALL ML_schur_S%current_level%mat_add_local(Jac_S,mtmp_s,iloc_s,tlocks_s)
+      END IF
+      IF(build_jvb)CALL xmhd_mat_add_rect(Jac_VB,mtmp_jvb,iloc_v,iloc_b,3,nb_f,tlocks_v)
+      IF(build_jvs)CALL xmhd_mat_add_rect(Jac_VS,mtmp_jvs,iloc_v,iloc_s,3,ns_f,tlocks_v)
+      IF(build_jbv)CALL xmhd_mat_add_rect(Jac_BV,mtmp_jbv,iloc_b,iloc_v,nb_f,3,tlocks_b)
+      IF(build_jsv)CALL xmhd_mat_add_rect(Jac_SV,mtmp_jsv,iloc_s,iloc_v,ns_f,3,tlocks_s)
+    END IF
+  END IF
+END DO
+END DO
+CALL xmhd_jac_work_free(wk,mloc)
+DEALLOCATE(rl,rc,rg,D,work,lc,hcc,hgc,cshp,lval,lgrd,hgv,hcv,hcj,mloc,iloc)
+IF(ALLOCATED(lc_ref))DEALLOCATE(lc_ref,hcc_ref,hgc_ref,lval_ref,lgrd_ref,hgv_ref,hcv_ref,hcj_ref)
+IF(ALLOCATED(lc_b0))DEALLOCATE(lc_b0,dB0_sv_q)
+IF(ALLOCATED(lc_bref))DEALLOCATE(lc_bref,dB0_si_q)
+IF(do_sv)THEN
+  DEALLOCATE(wv_sv,wd_sv,c_sv_buf,mtmp_sv,mtmp_b,mtmp_b_solid,iloc_b,iloc_v)
+  IF(xmhd_schur_has_s)DEALLOCATE(mtmp_s,iloc_s)
+  IF(build_jvb)DEALLOCATE(mtmp_jvb)
+  IF(build_jvs)DEALLOCATE(mtmp_jvs)
+  IF(build_jbv)DEALLOCATE(mtmp_jbv)
+  IF(build_jsv)DEALLOCATE(mtmp_jsv)
+END IF
+!$omp end parallel
+END SUBROUTINE xmhd_jac_schur_qcache
 !------------------------------------------------------------------------------
 !> Setup and allocate operators used in xMHD advance
 !------------------------------------------------------------------------------
@@ -5619,7 +6198,7 @@ END SUBROUTINE xmhd_resid_masks
 !! called from any threaded loop.
 !------------------------------------------------------------------------------
 SUBROUTINE xmhd_resid_qp(u0,np_prev,v_prev,jp_prev,pt,shp,det,dt,he,eta_cell,solid,back_step, &
-  neg_src,nflag,diag_vals,neg_vols,fl_v,fl_g,fh_v,fh_c,fg_g,eta_ov,lam_q,gp_ext,has_p,do_diag)
+  neg_src,nflag,diag_vals,neg_vols,fl_v,fl_g,fh_v,fh_c,fg_g,eta_ov,lam_q,gp_ext,has_p,do_diag,be_dt)
 TYPE(xmhd_loc_values), INTENT(inout) :: u0 !< Fields from \ref xmhd_interp_unpack (floors applied on output)
 REAL(r8), INTENT(in) :: np_prev !< Density at start of step, unscaled (used if `back_step`)
 REAL(r8), INTENT(in) :: v_prev(3) !< Velocity at start of step, unscaled (used if `back_step` and upwinding)
@@ -5646,7 +6225,9 @@ REAL(r8), OPTIONAL, INTENT(in) :: lam_q !< Optional local bootstrap drive mu0*la
 REAL(r8), OPTIONAL, INTENT(in) :: gp_ext(3) !< Optional external pressure gradient [Pa/m]
 LOGICAL, OPTIONAL, INTENT(in) :: has_p !< External pressure gradient active?
 LOGICAL, OPTIONAL, INTENT(in) :: do_diag !< Force diagnostic accumulation (eg. BE RHS)?
+REAL(r8), OPTIONAL, INTENT(in) :: be_dt !< Backward-Euler dt for defect-corrected stabilizers (SP-1b)
 INTEGER(i4) :: j,ptind(2)
+REAL(r8) :: mass_wt_b,mass_wt_v,stab_dt
 REAL(r8) :: divv,bmag,bhat(3),vad(3),vad_mag,np0q,jp0q(3),floor_tmp(3),eta_curr,nu_tmp(2)
 REAL(r8) :: diff_tmp,chi_temp(4),pt_r,uvec(3),umat(3,3),u,c1,ten1(3,3),ten2(3,3),ten3(3,3)
 fl_v=0.d0; fl_g=0.d0; fh_v=0.d0; fh_c=0.d0; fg_g=0.d0
@@ -5731,11 +6312,22 @@ IF(solid)THEN
   IF(xmhd_adv_b)THEN
     !---Eta J
     eta_curr=eta_cell*shp(1)
+    mass_wt_b=1.d0
+    IF(xmhd_pure_newton)mass_wt_b=xmhd_pure_newton_mass_b
     fh_c(:,1) = eta_curr*u0%J*dt*det
-    fh_v(:,1) = u0%B*det
+    fh_v(:,1) = mass_wt_b*u0%B*det
     fg_g = u0%B*det
   END IF
   RETURN
+END IF
+mass_wt_b=1.d0; mass_wt_v=1.d0
+IF(xmhd_pure_newton)THEN
+  mass_wt_b=xmhd_pure_newton_mass_b
+  mass_wt_v=0.d0
+END IF
+stab_dt=ABS(dt)
+IF(PRESENT(do_diag).AND.PRESENT(be_dt))THEN
+  IF(do_diag)stab_dt=ABS(be_dt)
 END IF
 !------------------------------------------------------------------------------
 ! Compute F_bc (u)
@@ -5775,7 +6367,7 @@ IF(xmhd_adv_b)THEN
     END IF
   END IF
   fh_c(:,1) = uvec*det
-  fh_v(:,1) = u0%B*det
+  fh_v(:,1) = mass_wt_b*u0%B*det
   !---Hyper-resistivity
   IF((dt>0.d0).AND.(j2_ind>0))THEN
     fh_v(:,2) = u0%J2*det
@@ -5792,6 +6384,8 @@ END IF ! Advance B
 uvec = 0.d0; umat = 0.d0
 !---JxB
 IF(xmhd_jcb)uvec = uvec - cross_product(u0%J,u0%B)/(u0%N*m_ion*mu0)
+!---Background drag (SP-1a)
+IF(xmhd_drag>0.d0)uvec = uvec + xmhd_drag*u0%V
 !---Gravity
 uvec(3) = uvec(3) + g_accel
 !---Advection
@@ -5868,7 +6462,9 @@ IF((dt>0.d0).OR.xmhd_diss_centered)THEN
 END IF
 !---Mass and scale (gradient flux of V_k is row k of TRANSPOSE(umat))
 fl_g(:,1:3) = umat*dt*det
-fl_v(1:3) = (uvec*dt + u0%V)*det
+fl_v(1:3) = (uvec*dt + mass_wt_v*u0%V)*det
+IF(xmhd_drag_stab>0.d0)fl_v(1:3) = fl_v(1:3) + (xmhd_drag_stab*stab_dt*det)*u0%V
+IF(xmhd_nu_stab>0.d0)fl_g(:,1:3) = fl_g(:,1:3) + (xmhd_nu_stab*stab_dt*det)*u0%dV
 !------------------------------------------------------------------------------
 ! Compute F_n (u)
 !------------------------------------------------------------------------------
@@ -6249,7 +6845,7 @@ DO ii=1,mesh%tloc_c(ip)%n
     IF(kp>0)gp_ext=lgrd(:,m,kp)
     CALL xmhd_resid_qp(u0,np_prev,v_prev,jp_prev,cpt(:,m),cshp(:,m),det,dt,qc%he(i),eta_reg(mesh%reg(i)), &
       xmhd_cell_solid(i),back_step,neg_source(:,i),neg_flag(:,i),diag_vals,neg_vols,fl_v,fl_g,fh_v,fh_c,fg_g, &
-      eta_ov,lam_q,gp_ext,has_p,do_diag)
+      eta_ov,lam_q,gp_ext,has_p,do_diag,be_dt)
     !---Semi-implicit increment term s*dt^2*W_ref(V)
     IF(do_si.AND.act(1).AND.(.NOT.xmhd_cell_solid(i)))THEN
       IF(has_siref)THEN
@@ -7015,7 +7611,7 @@ do ii=1,mesh%tloc_c(ip)%n
     IF(ASSOCIATED(p_loc))gp_ext=MATMUL(lag_gop,p_loc(j_lag))
     CALL xmhd_resid_qp(u0,np_prev,v_prev,jp_prev,pt,shp,det,self%dt,he,eta_reg(mesh%reg(i)), &
       xmhd_cell_solid(i),back_step,neg_source(:,i),neg_flag(:,i),diag_vals,neg_vols,fl_v,fl_g,fh_v,fh_c,fg_g, &
-      eta_ov,lam_q,gp_ext,ASSOCIATED(p_loc),self%be_rhs)
+      eta_ov,lam_q,gp_ext,ASSOCIATED(p_loc),self%be_rhs,self%be_dt)
 !------------------------------------------------------------------------------
 ! Add contributions
 !------------------------------------------------------------------------------
