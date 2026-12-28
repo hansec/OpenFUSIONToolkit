@@ -2199,7 +2199,7 @@ CLASS(oft_bjprecond), INTENT(inout) :: self !< Solver object
 CLASS(oft_vector), INTENT(inout) :: u !< Guess (input), Solution (output)
 CLASS(oft_vector), INTENT(inout) :: g !< RHS (input), Residual (output)
 !---
-LOGICAL :: thread_safe,color_avail,lcopy
+LOGICAL :: thread_safe,color_avail,lcopy,new_mat
 INTEGER(i4) :: i,j,k,ngroups,ncolors
 INTEGER(i4), POINTER, DIMENSION(:) :: part,part_tmp,sflag
 TYPE(oft_native_vector) :: uloc
@@ -2569,21 +2569,38 @@ ELSE
     CALL self%ulocs(1)%sync_host()
     CALL u%restore_local(self%ulocs(1)%v)
   ELSE
-    IF(self%update_slice)CALL self%alocals(1)%update_slice
+    IF(self%update_slice)THEN
+      !---Extract the local matrix again if the matrix or its non-zero pattern was replaced
+      new_mat=.NOT.ASSOCIATED(self%alocals(1)%parent,A_native)
+      IF(.NOT.new_mat)new_mat=.NOT.ASSOCIATED(self%alocals(1)%parent_pattern,A_native%pattern)
+      IF(new_mat)THEN
+        CALL self%alocals(1)%delete
+        CALL self%alocals(1)%setup(self%A,u)
+      END IF
+      CALL self%alocals(1)%update_slice
+    END IF
     !---Setup local vectors
     CALL native_vector_setup_local(self%glocs(1),g%nslice,self%local_stitch(1))
     CALL native_vector_setup_local(self%ulocs(1),u%nslice,self%local_stitch(1))
-    !---Get local slice for solve
-    CALL g%get_slice(self%glocs(1)%v)
-    CALL u%get_slice(self%ulocs(1)%v)
-    CALL self%glocs(1)%host_changed()
-    CALL self%ulocs(1)%host_changed()
-    !---Solve sub-system
     self%solvers(1)%s%A=>self%alocals(1)
-    CALL self%solvers(1)%s%apply(self%ulocs(1),self%glocs(1))
-    !---Replace local slice into solution
-    CALL self%ulocs(1)%sync_host()
-    CALL u%restore_slice(self%ulocs(1)%v)
+    IF((g%nslice==g%n).AND.(g%ng==INT(g%n,i8)))THEN
+      !---Vectors are the same without other processes or periodic entries, so values can stay on the GPU
+      CALL self%glocs(1)%copy(g)
+      CALL self%ulocs(1)%copy(u)
+      CALL self%solvers(1)%s%apply(self%ulocs(1),self%glocs(1))
+      CALL u%copy(self%ulocs(1))
+    ELSE
+      !---Get local slice for solve
+      CALL g%get_slice(self%glocs(1)%v)
+      CALL u%get_slice(self%ulocs(1)%v)
+      CALL self%glocs(1)%host_changed()
+      CALL self%ulocs(1)%host_changed()
+      !---Solve sub-system
+      CALL self%solvers(1)%s%apply(self%ulocs(1),self%glocs(1))
+      !---Replace local slice into solution
+      CALL self%ulocs(1)%sync_host()
+      CALL u%restore_slice(self%ulocs(1)%v)
+    END IF
   END IF
 END IF
 self%update_slice=.FALSE.

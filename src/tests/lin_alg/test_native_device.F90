@@ -132,6 +132,8 @@ SUBROUTINE check_transfers(nup,ndown,msg)
 INTEGER(i4), INTENT(in) :: nup,ndown
 CHARACTER(LEN=*), INTENT(in) :: msg
 CALL check((oft_dev_stats%nupload==nup).AND.(oft_dev_stats%ndownload==ndown),msg)
+IF((oft_dev_stats%nupload/=nup).OR.(oft_dev_stats%ndownload/=ndown))WRITE(*,'(A,2I6,A,2I6)') &
+  '  Transfers to and from the device:',INT(oft_dev_stats%nupload,i4),INT(oft_dev_stats%ndownload,i4),', expected:',nup,ndown
 CALL oft_dev_reset_stats
 END SUBROUTINE check_transfers
 ! Is a value neither NaN nor infinite? Uses the exponent bits, as compilers may assume there are no NaNs
@@ -220,12 +222,16 @@ USE multigrid_build, ONLY: multigrid_construct
 USE oft_la_base
 USE oft_native_la
 USE oft_lu, ONLY: oft_lusolver, oft_ilusolver
+USE oft_solver_base, ONLY: oft_solver
+#ifdef HAVE_CUDSS
+USE oft_lu, ONLY: oft_cudss_stats
+#endif
 USE oft_stitching, ONLY: oft_seam, destory_seam, oft_stitch_active
 USE fem_base, ONLY: oft_ml_fem_type
 USE fem_composite, ONLY: oft_ml_fem_comp_type
 USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_lag_operators, ONLY: oft_lag_getlop
-USE oft_native_solvers, ONLY: oft_native_cg_solver, oft_diag_scale, oft_identity_inv
+USE oft_native_solvers, ONLY: oft_native_cg_solver, oft_diag_scale, oft_identity_inv, oft_bjprecond
 USE test_native_device_checks
 USE test_native_device_kernels, ONLY: k_scale_r, k_copy_r, pattern_matches
 USE test_native_device_real, ONLY: put_r => put, compare_r => compare, test_vectors_r => test_vectors, &
@@ -303,6 +309,9 @@ CLASS IS(oft_native_matrix)
     CALL test_gmres_r(lop,u)
     CALL test_gmres_c(lop,u)
     CALL test_cg(lop)
+  CASE(10) ! LU solvers
+    CALL test_lu(lop,.FALSE.)
+    CALL test_lu(lop,.TRUE.)
   END SELECT
 CLASS DEFAULT
   CALL oft_abort('Native matrix required','test_native_device',__FILE__)
@@ -942,6 +951,174 @@ CALL a%delete
 CALL xr%delete; CALL g0%delete
 DEALLOCATE(a,xr,g0)
 END SUBROUTINE test_cg
+! LU solver (cuDSS if available), directly and in block-Jacobi with one block, with vectors on the host and on the
+! device. The solutions must agree, and nothing may be moved once the vectors are on the device
+SUBROUTINE test_lu(source,single)
+CLASS(oft_native_matrix), INTENT(inout) :: source
+LOGICAL, INTENT(in) :: single
+INTEGER(i4) :: i,k,isolve,irun,limit
+REAL(r8) :: tol
+LOGICAL :: dev_solve
+CHARACTER(LEN=60) :: msg
+CLASS(oft_vector), POINTER :: x,xr,g,g0
+CLASS(oft_matrix), POINTER :: a
+CLASS(oft_solver), POINTER :: solver
+REAL(r8), POINTER, CONTIGUOUS :: vs(:),va(:)
+TYPE(oft_lusolver) :: lu
+lu%package='lapack'
+dev_solve=.FALSE.
+#if defined(HAVE_CUDSS)
+IF(oft_env%use_gpu)lu%package='cudss'
+#if defined(OFT_GPU_NVIDIA)
+dev_solve=oft_env%use_gpu
+#endif
+#endif
+lu%single_prec=single
+tol=MERGE(1.d-3,1.d-10,single)
+limit=oft_env%gpu_min_vec_size
+CALL u%new(xr); CALL u%new(g0); CALL u%new(g)
+CALL put_r(g0,g,1,0)
+CALL g%delete
+DEALLOCATE(g)
+CALL native_matrix_share(source,a)
+CALL source%borrow_vals(vs,OFT_ACCESS_READ)
+SELECT TYPE(a)
+CLASS IS(oft_native_matrix)
+  DO isolve=1,2
+    WRITE(msg,'(3A)')TRIM(lu%package),MERGE(' FP32',' FP64',single),MERGE(' in block-Jacobi','                ',isolve==2)
+    IF((isolve==1).AND.(oft_env%nprocs>1))CYCLE
+    IF(isolve==1)THEN
+      ALLOCATE(solver, source=lu)
+    ELSE
+      ALLOCATE(oft_bjprecond::solver)
+      SELECT TYPE(solver)
+      CLASS IS(oft_bjprecond)
+        solver%nlocal=1
+        ALLOCATE(solver%pre, source=lu)
+      END SELECT
+    END IF
+    solver%A=>a
+    DO k=1,3 ! New values, without repeating the analysis
+      CALL a%borrow_vals(va,OFT_ACCESS_WRITE)
+      DO i=1,source%nnz
+        va(i)=vs(i)*(1.d0+0.02d0*k*COS(REAL(i,r8)))
+      END DO
+      DO i=1,source%nr
+        va(source%kr(i):source%kr(i+1)-1)=va(source%kr(i):source%kr(i+1)-1) &
+          *MERGE(1.5d0,1.d0,source%lc(source%kr(i):source%kr(i+1)-1)==i)
+      END DO
+      CALL a%release_vals(va,OFT_ACCESS_WRITE)
+      CALL a%assemble(xr)
+      CALL solver%update(.FALSE.)
+      DO irun=0,MERGE(4,0,oft_env%use_gpu) ! Host, device (3 times), and host as the vectors are too small
+        oft_env%gpu_min_vec_size=MERGE(0,u%n+1,(irun>0).AND.(irun<4))
+        IF(irun<2)THEN
+          CALL u%new(x); CALL u%new(g)
+          CALL g0%borrow_local(va,OFT_ACCESS_READ)
+          CALL g%restore_local(va)
+          CALL g0%release_local(va,OFT_ACCESS_READ,.FALSE.)
+          IF(irun==1)THEN ! Leave the values only on the device, as in a Krylov solver
+            SELECT TYPE(g)
+            CLASS IS(oft_native_vector)
+              CALL g%borrow_device(va,OFT_ACCESS_READWRITE)
+              CALL g%release_device(va,OFT_ACCESS_READWRITE)
+            END SELECT
+          END IF
+        END IF
+        IF(irun>0)CALL x%set(0.d0)
+        CALL oft_dev_reset_stats
+        CALL solver%apply(x,g)
+        IF(irun==0)THEN
+          CALL xr%copy(x)
+          CALL x%delete; CALL g%delete
+          DEALLOCATE(x,g)
+          CYCLE
+        END IF
+        IF(dev_solve.AND.(oft_env%nprocs==1))THEN
+          IF(irun==2.OR.irun==3)CALL check_transfers(0,0,TRIM(msg)//' without transfers')
+          IF(irun==4)THEN ! Only the right hand side is needed on the host
+            CALL check((oft_dev_stats%nupload==0).AND.(oft_dev_stats%ndownload>0),TRIM(msg)//' below the size limit')
+          END IF
+        END IF
+        CALL near_check(x,xr,tol,TRIM(msg)//' solution')
+      END DO
+      IF(oft_env%use_gpu)THEN
+        CALL x%delete; CALL g%delete
+        DEALLOCATE(x,g)
+      END IF
+#ifdef HAVE_CUDSS
+      IF(isolve==1)CALL check_analyses(solver,TRIM(msg))
+      SELECT TYPE(solver)
+      CLASS IS(oft_bjprecond)
+        CALL check_analyses(solver%solvers(1)%s,TRIM(msg))
+      END SELECT
+#endif
+    END DO
+    IF((isolve==2).AND.(oft_env%nprocs==1))CALL check_new_matrix(solver,msg,tol)
+    CALL solver%delete
+    DEALLOCATE(solver)
+  END DO
+END SELECT
+CALL source%release_vals(vs,OFT_ACCESS_READ)
+oft_env%gpu_min_vec_size=limit
+CALL a%delete
+CALL xr%delete; CALL g0%delete
+DEALLOCATE(a,xr,g0)
+END SUBROUTINE test_lu
+#ifdef HAVE_CUDSS
+! Only one analysis for matrices with the same pattern
+SUBROUTINE check_analyses(solver,msg)
+CLASS(oft_solver), INTENT(in) :: solver
+CHARACTER(LEN=*), INTENT(in) :: msg
+REAL(r8) :: stats(12)
+SELECT TYPE(solver)
+CLASS IS(oft_lusolver)
+  IF(TRIM(solver%package)/='cudss')RETURN
+  CALL oft_cudss_stats(solver%cudss_struct%f_factors,stats)
+  CALL check(NINT(stats(5))==1,msg//' repeats the analysis')
+END SELECT
+END SUBROUTINE check_analyses
+#endif
+! Give block-Jacobi a matrix with another pattern (tridiagonal), only followed by `update(.FALSE.)`
+SUBROUTINE check_new_matrix(solver,msg,tol)
+CLASS(oft_solver), INTENT(inout) :: solver
+CHARACTER(LEN=*), INTENT(in) :: msg
+REAL(r8), INTENT(in) :: tol
+INTEGER(i4) :: i,k,n
+CLASS(oft_vector), POINTER :: x,g,r
+TYPE(oft_native_matrix), TARGET :: b
+n=u%n
+b%nr=n; b%nc=n; b%nrg=n; b%ncg=n; b%nnz=3*n-2
+b%nrslice=n; b%ncslice=n
+b%ni=1; b%nj=1
+ALLOCATE(b%kr(n+1),b%lc(b%nnz),b%M(b%nnz))
+k=0
+DO i=1,n
+  b%kr(i)=k+1
+  IF(i>1)THEN
+    k=k+1; b%lc(k)=i-1; b%M(k)=-1.d0
+  END IF
+  k=k+1; b%lc(k)=i; b%M(k)=3.d0
+  IF(i<n)THEN
+    k=k+1; b%lc(k)=i+1; b%M(k)=-0.5d0
+  END IF
+END DO
+b%kr(n+1)=k+1
+CALL u%new(x); CALL u%new(g); CALL u%new(r)
+SELECT TYPE(u)
+CLASS IS(oft_native_vector)
+  b%i_map=>u%map; b%j_map=>u%map
+END SELECT
+CALL r%set(1.d0)
+CALL b%apply(r,g) ! Exact solution is 1
+solver%A=>b
+CALL solver%update(.FALSE.)
+CALL x%set(0.d0)
+CALL solver%apply(x,g)
+CALL near_check(x,r,tol,TRIM(msg)//' with a new matrix')
+CALL x%delete; CALL g%delete; CALL r%delete
+DEALLOCATE(x,g,r)
+END SUBROUTINE check_new_matrix
 ! Misuse that must stop the run
 SUBROUTINE test_misuse(source,test_id)
 CLASS(oft_native_matrix), INTENT(inout) :: source

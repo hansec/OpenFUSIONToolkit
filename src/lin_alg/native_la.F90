@@ -30,7 +30,7 @@
 !! Vector operations (`add`, `mult`, `scale`, `copy`, `maxpy`, `dot`, `mdot`, `norm`, `sum`) run on
 !! the side where fewer of the vectors they read have to be moved to, and on the device if both
 !! are equal. They are never moved to the device if all values are only on the host. Vectors
-!! with less than `oft_env%gpu_min_size` entries stay on the host. `set` changes every copy that
+!! with less than `oft_env%gpu_min_vec_size` entries stay on the host. `set` changes every copy that
 !! is current. Random values, single blocks and values shared between processes (`stitch`) are
 !! processed on the host. See @ref native_dev_choice.
 !!
@@ -53,7 +53,7 @@ USE, INTRINSIC :: iso_c_binding, ONLY: c_int, c_int8_t
 USE oft_local
 USE oft_base
 USE oft_device, ONLY: oft_dev_array, oft_dev_create, oft_dev_delete, oft_dev_get, oft_dev_to_device, &
-  oft_dev_to_host, oft_dev_device_changed, oft_dev_host_changed, oft_dev_use, oft_dev_current
+  oft_dev_to_host, oft_dev_device_changed, oft_dev_host_changed, oft_dev_use, oft_dev_use_vec, oft_dev_current
 USE oft_sort, ONLY: search_array, sort_array
 USE oft_stitching, ONLY: oft_seam, oft_global_stitch, oft_stitch_active, oft_stitch_check, seam_free_plan, &
   seam_build_own
@@ -771,14 +771,14 @@ END SUBROUTINE native_dev_reads_cvec
 !! - a single vector that is changed on the host in every iteration is moved once per iteration,
 !!   and does not pull the others back.
 !!
-!! Always `.FALSE.` without GPU offload, below `oft_env%gpu_min_size` entries, or if a vector is
+!! Always `.FALSE.` without GPU offload, below `oft_env%gpu_min_vec_size` entries, or if a vector is
 !! not a native vector.
 !---------------------------------------------------------------------------------
 FUNCTION native_dev_choice(votes,n) RESULT(use_dev)
 TYPE(native_dev_votes), INTENT(in) :: votes !< Transfers needed by operation
 INTEGER(i4), INTENT(in) :: n !< Number of local entries
 LOGICAL :: use_dev !< Run on the device?
-use_dev=votes%native.AND.(n>0).AND.(votes%nup<=votes%ndown).AND.oft_dev_use(n)
+use_dev=votes%native.AND.(n>0).AND.(votes%nup<=votes%ndown).AND.oft_dev_use_vec(n)
 END FUNCTION native_dev_choice
 !---------------------------------------------------------------------------------
 !> Finish writing values obtained with @ref native_get_rvals

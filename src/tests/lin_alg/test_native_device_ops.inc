@@ -531,12 +531,12 @@ CALL y%add(s,val(1.d0),z)
 CALL check_transfers(0,0,PREFIX//'replacement by a vector on the device')
 !---Small vectors stay on the host
 CALL put(x,r,1,1); CALL put(y,r,2,1)
-i=oft_env%gpu_min_size
-oft_env%gpu_min_size=x%n+1
+i=oft_env%gpu_min_vec_size
+oft_env%gpu_min_vec_size=x%n+1
 CALL oft_dev_reset_stats
 CALL x%add(val(1.d0),val(1.d0),y)
 CALL check_transfers(0,2,PREFIX//'add of vectors below the size limit')
-oft_env%gpu_min_size=i
+oft_env%gpu_min_vec_size=i
 CALL x%delete; CALL r%delete; CALL y%delete; CALL z%delete
 DEALLOCATE(x,r,y,z)
 END SUBROUTINE test_vector_transfers

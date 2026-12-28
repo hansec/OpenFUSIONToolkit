@@ -243,6 +243,14 @@ def test_ilu_mkl():
     and matrices without a pattern, also rebuilt in place with the same size. Skipped without MKL.'''
     assert run_ilu(1, 10) is not None
 
+@pytest.mark.coverage
+def test_lu_pattern():
+    '''Direct LU solver with every package of the build on matrices built directly: solves to round-off
+    after value changes, and after changes of the pattern or size, or of the structure in place, that are
+    only followed by update(.FALSE.). The analysis of cuDSS is only repeated if the pattern has changed
+    or on request (number of analyses). Without a GPU, builds with cuDSS stop at its part.'''
+    assert run_ilu(1, 14) is not None
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("nthreads", (1, 4))
 def test_lu_cudss(nthreads):

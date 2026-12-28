@@ -20,6 +20,7 @@ oft_in_template = """
  test_run=T
  omp_nthreads=2
  use_gpu=T
+ gpu_min_vec_size=0
 /
 """
 

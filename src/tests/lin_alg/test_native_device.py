@@ -21,6 +21,7 @@ oft_in_template = """
  test_run=T
  omp_nthreads={3}
  use_gpu={0}
+ gpu_min_vec_size=0
 /
 
 &mesh_options
@@ -41,7 +42,8 @@ oft_in_template = """
 """
 
 test_ids = [pytest.param(1, id='vectors'), pytest.param(2, id='matrices'), pytest.param(3, id='dense'),
-            pytest.param(8, id='sizes'), pytest.param(9, id='solvers')]
+            pytest.param(8, id='sizes'), pytest.param(9, id='solvers'),
+            pytest.param(10, id='lu')]
 
 
 def run_native_device(test_id, use_gpu, nprocs=1, nthreads=2, expect_abort=None):

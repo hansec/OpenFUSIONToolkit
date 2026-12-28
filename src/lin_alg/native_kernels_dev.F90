@@ -265,6 +265,127 @@ END DO
 END SUBROUTINE k_dense_identity
 END MODULE oft_native_kernels_dev_dense_c8
 !---------------------------------------------------------------------------------
+!> Device kernels that scale the vectors of LU solves (see @ref oft_lu::cudss_solve_dev
+!! "cudss_solve_dev")
+!!
+!! The factors are of a matrix with scaled rows and columns, and may be in single precision.
+!---------------------------------------------------------------------------------
+MODULE oft_native_kernels_dev_lu
+USE oft_local, ONLY: i4, r4, r8
+IMPLICIT NONE
+PRIVATE
+PUBLIC :: nkd_lu_rhs, nkd_lu_sol
+!---------------------------------------------------------------------------------
+!> Scale the right hand side for a solve
+!---------------------------------------------------------------------------------
+INTERFACE nkd_lu_rhs
+  MODULE PROCEDURE lu_rhs_r8
+  MODULE PROCEDURE lu_rhs_r4
+END INTERFACE nkd_lu_rhs
+!---------------------------------------------------------------------------------
+!> Scale and check the solution of a solve
+!---------------------------------------------------------------------------------
+INTERFACE nkd_lu_sol
+  MODULE PROCEDURE lu_sol_r8
+  MODULE PROCEDURE lu_sol_r4
+END INTERFACE nkd_lu_sol
+CONTAINS
+!---------------------------------------------------------------------------------
+!> Scale the right hand side for a solve in double precision
+!---------------------------------------------------------------------------------
+SUBROUTINE lu_rhs_r8(n,scale,g,b,gmax)
+INTEGER(i4), INTENT(in) :: n !< Number of rows
+REAL(r8), INTENT(in) :: scale(n) !< Row scale factors [n]
+REAL(r8), INTENT(in) :: g(n) !< Right hand side [n]
+REAL(r8), INTENT(out) :: b(n) !< Scaled right hand side [n]
+REAL(r8), INTENT(out) :: gmax !< Largest magnitude in `g`
+INTEGER(i4) :: i
+gmax=0.d0
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(to: scale,g) map(from: b) map(tofrom: gmax) reduction(max:gmax)
+#else
+!$omp parallel do reduction(max:gmax)
+#endif
+DO i=1,n
+  gmax=MAX(gmax,ABS(g(i)))
+  b(i)=scale(i)*g(i)
+END DO
+END SUBROUTINE lu_rhs_r8
+!---------------------------------------------------------------------------------
+!> Scale the right hand side for a solve in single precision
+!---------------------------------------------------------------------------------
+SUBROUTINE lu_rhs_r4(n,gmax,scale,g,b)
+INTEGER(i4), INTENT(in) :: n !< Number of rows
+REAL(r8), INTENT(in) :: gmax !< Largest magnitude in `g`, to divide by
+REAL(r8), INTENT(in) :: scale(n) !< Row scale factors [n]
+REAL(r8), INTENT(in) :: g(n) !< Right hand side [n]
+REAL(r4), INTENT(out) :: b(n) !< Scaled right hand side [n]
+INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(to: scale,g) map(from: b)
+#else
+!$omp parallel do
+#endif
+DO i=1,n
+  b(i)=REAL(scale(i)*(g(i)/gmax),r4)
+END DO
+END SUBROUTINE lu_rhs_r4
+!---------------------------------------------------------------------------------
+!> Scale and check the solution of a solve in double precision, in place
+!---------------------------------------------------------------------------------
+SUBROUTINE lu_sol_r8(n,scale,x,xmax,nbad)
+INTEGER(i4), INTENT(in) :: n !< Number of rows
+REAL(r8), INTENT(in) :: scale(n) !< Column scale factors [n]
+REAL(r8), INTENT(inout) :: x(n) !< Solution [n]
+REAL(r8), INTENT(out) :: xmax !< Largest finite magnitude in the solution
+INTEGER(i4), INTENT(out) :: nbad !< Number of values that are not finite
+INTEGER(i4) :: i
+REAL(r8) :: tmp
+xmax=0.d0
+nbad=0
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do private(tmp) map(to: scale) map(tofrom: x,xmax,nbad) &
+!$omp& reduction(max:xmax) reduction(+:nbad)
+#else
+!$omp parallel do private(tmp) reduction(max:xmax) reduction(+:nbad)
+#endif
+DO i=1,n
+  tmp=scale(i)*x(i)
+  IF(ABS(tmp)<=HUGE(tmp))THEN
+    xmax=MAX(xmax,ABS(tmp))
+  ELSE
+    nbad=nbad+1
+  END IF
+  x(i)=tmp
+END DO
+END SUBROUTINE lu_sol_r8
+!---------------------------------------------------------------------------------
+!> Scale and check the solution of a solve in single precision
+!---------------------------------------------------------------------------------
+SUBROUTINE lu_sol_r4(n,fac,scale,x4,x,nbad)
+INTEGER(i4), INTENT(in) :: n !< Number of rows
+REAL(r8), INTENT(in) :: fac !< Factor for all values
+REAL(r8), INTENT(in) :: scale(n) !< Column scale factors [n]
+REAL(r4), INTENT(in) :: x4(n) !< Solution of the scaled system [n]
+REAL(r8), INTENT(out) :: x(n) !< Solution [n]
+INTEGER(i4), INTENT(out) :: nbad !< Number of values that are not finite
+INTEGER(i4) :: i
+REAL(r8) :: tmp
+nbad=0
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do private(tmp) map(to: scale,x4) map(from: x) map(tofrom: nbad) &
+!$omp& reduction(+:nbad)
+#else
+!$omp parallel do private(tmp) reduction(+:nbad)
+#endif
+DO i=1,n
+  tmp=scale(i)*REAL(x4(i),r8)
+  IF(.NOT.(ABS(tmp)<=HUGE(tmp)))nbad=nbad+1
+  x(i)=tmp*fac
+END DO
+END SUBROUTINE lu_sol_r4
+END MODULE oft_native_kernels_dev_lu
+!---------------------------------------------------------------------------------
 !> Device kernels of the native linear algebra backend, for all value types
 !---------------------------------------------------------------------------------
 MODULE oft_native_kernels_dev

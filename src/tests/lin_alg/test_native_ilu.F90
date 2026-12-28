@@ -66,6 +66,8 @@
 !!   after value, pattern and size changes, several right hand sides, single-precision (FP32)
 !!   factors with refinement, copies, package changes and use from several threads.
 !! - 13: cuDSS with a singular matrix (aborts).
+!! - 14: Direct LU solver with every available package on local matrices built directly: new
+!!   values, and pattern and size changes that are not announced (`update(.FALSE.)`).
 !!
 !! Cases 7, 8 and 11, and case 2 or 3 with `ilu_pkg='super'`, print `SKIP TEST` without SuperLU,
 !! and case 9 without the single-precision SuperLU routines. Cases 12 and 13 print `SKIP TEST`
@@ -88,6 +90,9 @@ USE oft_native_la, ONLY: oft_native_matrix, oft_native_vector, oft_native_patter
 USE oft_native_solvers, ONLY: oft_bjprecond, oft_schwarz_precond, oft_native_gmres_solver
 USE oft_solver_base, ONLY: oft_solver
 USE oft_lu, ONLY: oft_ilusolver, oft_lusolver
+#ifdef HAVE_CUDSS
+USE oft_lu, ONLY: oft_cudss_stats
+#endif
 USE oft_native_kernels, ONLY: nk_ilu0_factor, nk_ilu0_solve, nk_ilu0_sched_values, &
   native_ilu_sched, native_level_sched, native_ilu_sched_build, native_ilu_sched_free, &
   native_ilu_sched_stats, native_ilu_sched_active, native_ilu_level_rows
@@ -224,6 +229,29 @@ SELECT CASE(case_id)
     CALL test_cudss_threads()
   CASE(13)
     CALL test_cudss_singular()
+  CASE(14)
+    CALL test_lu_pattern('lapack')
+#ifdef HAVE_SUPERLU
+    CALL test_lu_pattern('super')
+#endif
+#ifdef HAVE_SUPERLU_DIST
+    CALL test_lu_pattern('superd')
+#endif
+#ifdef HAVE_UMFPACK
+    CALL test_lu_pattern('umfpack')
+#endif
+#ifdef HAVE_STRUMPACK
+    CALL test_lu_pattern('strumpack')
+#endif
+#ifdef HAVE_MUMPS
+    CALL test_lu_pattern('mumps')
+#endif
+#ifdef HAVE_MKL
+    CALL test_lu_pattern('mkl')
+#endif
+#ifdef HAVE_CUDSS
+    CALL test_lu_pattern('cudss')
+#endif
   CASE DEFAULT
     CALL oft_abort('Unknown test case','main',__FILE__)
 END SELECT
@@ -2198,6 +2226,86 @@ CALL check('LU delete frees sec_rhs',.NOT.ASSOCIATED(lu3%sec_rhs))
 DEALLOCATE(rhs)
 CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
 END SUBROUTINE test_package_switch
+! Direct LU solver with one of the packages. New values keep the analysis; a new pattern or size,
+! or a structure changed in place, is found without being announced (update without new_pattern)
+SUBROUTINE test_lu_pattern(package)
+CHARACTER(LEN=*), INTENT(in) :: package
+TYPE(oft_native_matrix), POINTER :: A,A2,A3
+TYPE(oft_native_vector), POINTER :: u,g,u2,g2
+TYPE(oft_lusolver) :: lu
+REAL(r8), POINTER :: rhs(:,:)
+INTEGER(i4) :: i,k
+A=>make_grid(12,1.d0)
+u=>make_vec(A%nr); g=>make_vec(A%nr)
+CALL fill_rhs(g)
+lu%package=package
+lu%A=>A
+CALL lu%apply(u,g)
+CALL check(package//': first solve',rel_resid(A,u%v,g%v)<1.d-12)
+CALL check_analyses(lu,1,package//': first solve')
+!---Same pattern: the analysis is kept unless a new one is requested
+DO k=1,3
+  DO i=1,A%nnz
+    A%M(i)=A%M(i)*(1.d0+0.2d0*SIN(REAL(i*k,r8)))
+  END DO
+  CALL lu%update(k==3)
+  u%v=0.d0
+  CALL lu%apply(u,g)
+  CALL check(package//': new values',rel_resid(A,u%v,g%v)<1.d-12)
+  CALL check_analyses(lu,1+k/3,package//': new values')
+END DO
+!---Another pattern, and back, with storage for more right hand sides that belongs to the caller
+ALLOCATE(lu%sec_rhs(A%nr,1))
+rhs=>lu%sec_rhs
+A2=>make_banded(A%nr,3,1.d0)
+DO k=1,2
+  lu%A=>A2
+  IF(k==2)lu%A=>A
+  CALL lu%update(.FALSE.)
+  u%v=0.d0
+  CALL lu%apply(u,g)
+  IF(k==1)CALL check(package//': new pattern',rel_resid(A2,u%v,g%v)<1.d-12)
+  IF(k==2)CALL check(package//': first pattern again',rel_resid(A,u%v,g%v)<1.d-12)
+  CALL check_analyses(lu,2+k,package//': new pattern')
+  CALL check(package//': storage of the caller is kept',ASSOCIATED(lu%sec_rhs,rhs))
+END DO
+!---Smaller matrix
+A3=>make_grid(9,2.d0)
+u2=>make_vec(A3%nr); g2=>make_vec(A3%nr)
+CALL fill_rhs(g2)
+lu%A=>A3
+CALL lu%update(.FALSE.)
+CALL lu%apply(u2,g2)
+CALL check(package//': new size',rel_resid(A3,u2%v,g2%v)<1.d-12)
+CALL lu%delete
+CALL free_mat(A3); CALL free_vec(u2); CALL free_vec(g2)
+CALL free_mat(A2)
+!---Structure changed in place without a pattern object: move an entry of the first row
+A2=>make_banded(A%nr,1,1.d0,no_pattern=.TRUE.)
+lu%A=>A2
+u%v=0.d0
+CALL lu%apply(u,g)
+CALL check(package//': no pattern object',rel_resid(A2,u%v,g%v)<1.d-12)
+A2%lc(2)=A%nr
+CALL lu%update(.FALSE.)
+u%v=0.d0
+CALL lu%apply(u,g)
+CALL check(package//': structure changed in place',rel_resid(A2,u%v,g%v)<1.d-12)
+CALL lu%delete
+CALL free_mat(A2); CALL free_mat(A); CALL free_vec(u); CALL free_vec(g)
+END SUBROUTINE test_lu_pattern
+! Check the number of analyses made by a solver (only known for cuDSS)
+SUBROUTINE check_analyses(lu,n,msg)
+TYPE(oft_lusolver), INTENT(in) :: lu
+INTEGER(i4), INTENT(in) :: n
+CHARACTER(LEN=*), INTENT(in) :: msg
+#ifdef HAVE_CUDSS
+REAL(r8) :: stats(12)
+IF(TRIM(lu%package)/='cudss')RETURN
+CALL oft_cudss_stats(lu%cudss_struct%f_factors,stats)
+CALL check(msg//' (number of analyses)',NINT(stats(5))==n)
+#endif
+END SUBROUTINE check_analyses
 ! Direct LU solves on the GPU with cuDSS on matrices built directly (with fill, unlike the
 ! banded ones). Refactoring after value changes keeps the analysis; a new pattern or size,
 ! or a structure rebuilt in place, is found without being announced (update without
