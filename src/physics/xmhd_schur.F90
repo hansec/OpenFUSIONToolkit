@@ -90,6 +90,10 @@ CONTAINS
   PROCEDURE :: delete => schur_pre_delete
 END TYPE oft_xmhd_schur_pre
 PUBLIC :: xmhd_parse_schur_xml, xmhd_setup_schur_pre, attach_mat_cell_ovl, xmhd_mat_add_rect
+INTEGER(i4), PUBLIC :: schur_n_apply = 0 !< Number of Block-Schur preconditioner applications
+REAL(r8), PUBLIC :: schur_t_apply = 0.d0 !< Cumulative wall time in schur_pre_apply [s]
+REAL(r8), PUBLIC :: schur_t_b_solve = 0.d0 !< Cumulative wall time in B-block solver/LU backsolves [s]
+REAL(r8), PUBLIC :: schur_t_v_solve = 0.d0 !< Cumulative wall time in V-block solver/LU backsolves [s]
 CONTAINS
 !------------------------------------------------------------------------------
 !> Attach a cell overlap builder (native) and optional coloring to a composite matrix
@@ -501,7 +505,9 @@ CLASS(oft_vector), INTENT(inout) :: u !< Output preconditioned vector
 CLASS(oft_vector), INTENT(inout) :: g !< Input residual vector
 INTEGER(i4), PARAMETER :: v_sub_idx(3) = (/1, 2, 3/)
 INTEGER(i4) :: b_sub_idx(4),s_sub_idx(4),i
+TYPE(oft_timer) :: tot_tmr, blk_tmr
 DEBUG_STACK_PUSH
+IF(oft_env%head_proc)CALL tot_tmr%tick()
 !---Allocate work vectors once
 IF(.NOT.self%initialized)THEN
   IF(ASSOCIATED(self%A).AND.(self%schur_type/=4))THEN
@@ -581,7 +587,9 @@ ELSE IF(self%schur_type==2)THEN
 ELSE
   !---Lower-triangular (1) or Full LDU (3): solve B & S, eliminate into V, solve S_V
   CALL self%z_B%set(0.d0)
+  IF(oft_env%head_proc)CALL blk_tmr%tick()
   CALL self%B_solver%apply(self%z_B,self%r_B)
+  IF(oft_env%head_proc)schur_t_b_solve=schur_t_b_solve+blk_tmr%tock()
   IF(self%has_scalars)THEN
     CALL self%z_S%set(0.d0)
     CALL self%S_solver%apply(self%z_S,self%r_S)
@@ -608,7 +616,9 @@ ELSE
   END IF
   !---Solve parabolized velocity Schur complement S_V * z_V = r_V*
   CALL self%z_V%set(0.d0)
+  IF(oft_env%head_proc)CALL blk_tmr%tick()
   CALL self%V_solver%apply(self%z_V,self%r_V)
+  IF(oft_env%head_proc)schur_t_v_solve=schur_t_v_solve+blk_tmr%tock()
   !---Back-substitute B (and S) for full LDU
   IF(self%schur_type==3)THEN
     IF(ASSOCIATED(self%A))THEN
@@ -652,6 +662,10 @@ CALL copy_vec_blocks(self%z_B,b_sub_idx(1:self%nb_fields),u,self%B_fields(1:self
 CALL copy_vec_blocks(self%z_V,v_sub_idx,u,self%V_fields,.NOT.self%has_scalars)
 IF(self%has_scalars)CALL copy_vec_blocks(self%z_S,s_sub_idx(1:self%ns_fields), &
   u,self%S_fields(1:self%ns_fields),.TRUE.)
+IF(oft_env%head_proc)THEN
+  schur_t_apply=schur_t_apply+tot_tmr%tock()
+  schur_n_apply=schur_n_apply+1
+END IF
 DEBUG_STACK_POP
 CONTAINS
 !------------------------------------------------------------------------------

@@ -8,3 +8,5 @@ configure_file( ../../Marklin/NCSX/NCSX_period.h5 ${CMAKE_CURRENT_BINARY_DIR} CO
 oft_add_exe( MUG_ncsx_heat.F90 )
 oft_add_exe( MUG_ncsx_bs_check.F90 )
 oft_add_exe( MUG_ncsx_equil.F90 )
+oft_add_exe( MUG_ncsx_equil_lag.F90 )
+oft_add_exe( MUG_equil_quiesce.F90 )

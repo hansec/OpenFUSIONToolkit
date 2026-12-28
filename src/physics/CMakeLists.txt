@@ -9,7 +9,9 @@ set( OBJS
   xmhd_schur.F90
   xmhd.F90
   xmhd_equil.F90
+  xmhd_equil_lag.F90
   xmhd_equil_diag.F90
+  xmhd_freeb.F90
   xmhd_lag.F90
   xmhd_2d.F90
   tracing.F90
