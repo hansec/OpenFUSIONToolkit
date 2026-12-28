@@ -1,12 +1,10 @@
 # GPU offload plan for OFT
 
-Status, 27 December 2026: **WPs 0.1 (groundwork), 0.2 (compiler probes, NVIDIA and AMD) and 0.3 (CPU
-baselines) are done. The first CPU improvements (C1, C2) and
-the NVHPC fixes (WP 0.5) are in open PRs, as is WP 0.1, tested on three machines. On the A100, the sparse and dense
-products, the dense factorizations, ThinCurr's direct solvers and `cudss` work and pass their tests (WPs 1.1b, 1.2, 1.3
-and 1.4), and both gates of Stage 1 are met. They are reviewed and combined, with C1, on the branch `claude/gpu-stage1`, which has no PR yet. Results are at
-the end of Stage 1.** Surveyed at commit `c6cae5d5`; line numbers refer
-to that commit.
+Status, 28 December 2026: **The Stage 1 gates are met, and the MUG linear solver (WPs 3.2 and 3.3) works on one
+GPU.** On the A100, 3D MUG time steps are 2 to 8 times faster than with ILU on 32 cores at the same `lin_tol` of 1e-10
+(end of Stage 3), and ThinCurr's direct time-dependent solver is 11.6 times faster (end of Stage 1). This work, with C1, is on the
+branch `claude/gpu-stage1` (`b99f57a95`), which has no PR yet. The CPU improvements and fixes are in open PRs. Surveyed at
+commit `c6cae5d5`; line numbers refer to that commit.
 
 | PR | Content | State |
 |---|---|---|
@@ -14,8 +12,12 @@ to that commit.
 | [558][R18] | WP 0.5: CPU tests pass with NVHPC | Open, CI passes |
 | [560][R19] | C1: ThinCurr Q2, Q3 and Q5 | Open, CI passes |
 | [561][R20] | C2: MUG Q1 and Q7 | Open, CI passes |
-| [562][R21] | WP 0.1: `oft_device` module, `none` and `shadow` backends | Open |
-| [563][R22] | CPU build fixes for amdflang, and single-precision SuperLU checks | Open |
+| [562][R21] | WP 0.1: `oft_device` module, `none` and `shadow` backends | Open, CI passes |
+| [563][R22] | CPU build fixes for amdflang, and single-precision SuperLU checks | Open, CI passes |
+| [564][R23] | Outward normals of the boundary mesh | Open, CI passes |
+| [565][R24] | Leak of LU factors after a full update with periodic grids | Open, CI passes |
+| [566][R25] | Linear tolerance of the matrix-free sound wave tests | Open, CI passes |
+| [567][R26] | TokaMaker: time-dependent and stability solves without a plasma | Open, CI passes |
 | [549][R16] | Threaded assembly without `ordered` regions (Q9) | Draft, conflicts with `main` |
 | [457][R11] | Quadrature cache for `xmhd.F90` (Q8) | Open, conflicts with `main` |
 
@@ -33,12 +35,10 @@ Statements marked *(estimate)* or *(inferred)* have not been measured.
    GPU subclasses (reasons in 3.1). GMRES, CG and the Newton solver then need no changes.
 3. **Start with ThinCurr's dense direct solvers and the sparse LU package.** Both do a lot of
    work per byte moved, so they gain even when every vector starts and ends on the host.
-4. **For MUG, move the preconditioner first, with the 3D residual close behind.** In the 3D
-   examples the linear solve takes 60-86% of a time step and the residual 14-36%. The whole
-   inner GMRES with block-Jacobi can stay on the GPU between two transfers per outer iteration,
-   but moving only the solver cannot make Spheromak_tilt 2x faster than the best CPU setup. So
-   WPs 4.1, 4.2 and 5.1 run beside Stage 3 instead of after it. The GPU
-   preconditioner uses full LU in its blocks (D14); ILU stays on the CPU. **Build Stages 4 and 5
+4. **For MUG, move the preconditioner first, then the 3D residual.** In the 3D examples with ILU, the
+   linear solve takes 60-86% of a time step. One full LU block on the GPU (D14) removes most of that
+   and makes whole steps 2 to 8 times faster (end of Stage 3). What is left is mostly the residual on
+   the CPU, so WPs 4.1, 4.2 and 5.1 come next for MUG. ILU stays on the CPU. **Build Stages 4 and 5
    on [PR 457][R11]**, which already restructures the 3D residual and Jacobian into GPU-shaped
    kernels.
 5. **Target NVIDIA first, on an A100, and AMD second.** NVIDIA has the only sparse LU found
@@ -78,7 +78,7 @@ Statements marked *(estimate)* or *(inferred)* have not been measured.
 | FE layer | On `main`: no stored cell-to-DOF table, bases re-evaluated at every point, no element-to-CSR map. PR 457 fixes these for `xmhd.F90` only. `tloc_c` is not a conflict-free coloring. |
 | MUG 3D kernels | On `main`: polymorphic interpolation, thread-private basis pointers and a global `critical` per cell, all removed in `xmhd.F90` by PR 457. Procedure pointers and module-variable parameters remain. |
 | Build | No GPU option; LTO is on for Release; `FindOFT_STRUMPACK.cmake` rejects GPU builds of STRUMPACK. |
-| CI | GCC, Intel and macOS only. No GPU runner and no NVHPC or amdflang leg. |
+| CI | GCC, Intel and macOS only. No GPU runner. CPU jobs with NVHPC and amdflang pass in trials, but are not in a PR yet (6.4). |
 
 ### 2.3 Where the time goes
 
@@ -406,9 +406,9 @@ check at the end of WP 1.1a. There are no direct uses in `fem/`, `taylor.F90`, `
 
 | Where | Why | Record |
 |---|---|---|
-| `native_overlap_update` (additive Schwarz sub-matrix) | Gathers `amat%M` from the parent's `Mfull` through MPI and scatter plans; becomes a device gather in WP 3.3 | Get the parent's values with `borrow_vals` READ and `full`. After writing: `amat%host_changed()`, in place of the `full_current` reset there now |
+| `native_overlap_update` (additive Schwarz sub-matrix) | Gathers `amat%M` from the parent's `Mfull` through MPI and scatter plans; stays on the host, as WP 3.3 uses one block without overlap | Get the parent's values with `borrow_vals` READ and `full`. After writing: `amat%host_changed()`, in place of the `full_current` reset there now |
 | `submatrix_update_slice` (block-Jacobi sub-matrix; in `native_la.F90`) | Same, from one process | Same |
-| `bjprecond_apply`, `schwarz_apply` and the block-Jacobi mode with cell overlap: `ulocs`, `glocs`, `usub`, `gsub`, `usol` | Gather and scatter plans work on plain arrays, by several threads at once; become device kernels in WP 3.3 | After a gather: `host_changed()` on that vector. Before a scatter back: `sync_host()`. `ulocs(i)` and `glocs(i)` belong to one thread; `usub`, `gsub` and `usol` are shared, so do it outside the parallel loop |
+| `bjprecond_apply`, `schwarz_apply` and the block-Jacobi mode with cell overlap: `ulocs`, `glocs`, `usub`, `gsub`, `usol` | Gather and scatter plans work on plain arrays, by several threads at once; stay on the host. With one block, WP 3.3 uses native vectors on the GPU instead | After a gather: `host_changed()` on that vector. Before a scatter back: `sync_host()`. `ulocs(i)` and `glocs(i)` belong to one thread; `usub`, `gsub` and `usol` are shared, so do it outside the parallel loop |
 | `jblock_precond_apply` (Jacobi smoother) | Each kernel updates several vectors in one pass | `sync_host()` on `D`, `g`, `u`, `p` and `q` before each kernel that reads them, `host_changed()` on `u`, `g` and `p` after each one that writes them. It must be done per kernel, because `apply` and the boundary conditions in between may run on the device |
 | `xmhd_jac_add_native` (PR 457) | Adds to `Jac%M` from many threads at precomputed positions; an API call per cell would undo its speedup | `Jac%sync_host()` and `Jac%host_changed()` once, outside the parallel region |
 | Construction: `create_vector`, `create_matrix`, `native_overlap_setup`, `tw_compute_Rmat`, `tw_junction_reduce_sparse` | The object has no device copy yet | None. The first upload sends everything |
@@ -438,7 +438,7 @@ Convert them before running them with offload enabled, or they will fail for the
 
 | Compiler | Role | Status |
 |---|---|---|
-| NVHPC 26.9 | Reference for NVIDIA | Every construct this plan uses passed on the A100, including offload from a library loaded by Python [R15]. With PR 558, OFT's CPU tests pass with and without MPI, with LTO off, except for the known failures in WP 0.5. Not supported for packages. |
+| NVHPC 26.9 | Reference for NVIDIA | Every construct this plan uses passed on the A100, including offload from a library loaded by Python [R15]. With PR 558, OFT's CPU tests pass with and without MPI, with LTO off, except for the known failures in WP 0.5. Not supported for packages. The non-slow MUG tests also pass with all offload forced on, except `test_MUG_schwarz.py`, which was not run that way. |
 | amdflang 24.0.0git (ROCm 10.2.0) | Reference for AMD | On `gfx1151`, 12 of the 13 required probes and all 6 informational ones pass, including rocBLAS, rocSOLVER and offload from a library loaded by Python. The exception is array reductions (below). OFT's CPU tests give the same results as with GCC except for two tests (below), with LTO off and small build fixes. |
 
 **Offload is supported only with the vendor compilers.** GCC and upstream LLVM Flang stay fully
@@ -473,6 +473,8 @@ around the ones that affected OFT:
 
 - A `critical` region whose first statement assigns a polymorphic pointer takes its lock twice and
   hangs (26.5 and 26.9). PR 558 moves such statements out of the region in `tracing.F90`.
+- `nvc` 26.5 and 26.9 do not export functions defined as an alias under the names that the libfabric in MPICH 4.2.3 uses,
+  so MPICH does not link. 26.11 fixes it. Use the MPI included in the HPC SDK, or MPICH with `--with-device=ch3`.
 
 Defects found with amdflang 24.0.0git:
 
@@ -490,6 +492,10 @@ math library in the CMake checks for single-precision SuperLU and SuperLU_DIST, 
 and give ScaLAPACK the C flags for LLVM that `build_libs.py` already sets for GCC. Build the libraries
 with the compiler name `flang`, not `amdflang`, and with `--hdf5_cmake_build`.
 
+GCC 16.2 rejects a contiguous pointer component passed to a contiguous pointer argument inside `SELECT TYPE`,
+which GCC 13.3 and NVHPC accept. Make such calls in a routine that has the object as an argument of the extended type, as
+`native_dev_ensure_rvec` does.
+
 The development Mac has gfortran 16 without offload targets and Flang 23, and no GPU usable by
 OpenMP. It can run `none` and `shadow`; real GPU work needs another host.
 
@@ -497,7 +503,7 @@ OpenMP. It can run `none` and `shadow`; real GPU work needs another host.
 
 | Host | Use | Limits |
 |---|---|---|
-| A100, local Linux host | Reference for CPU baselines, GPU correctness and single-GPU timing | 40 GB, which caps dense ThinCurr cases; cuDSS is not installed |
+| A100, local Linux host | Reference for CPU baselines, GPU correctness and single-GPU timing | 40 GB, which caps dense ThinCurr cases; cuDSS 1.0.0 is installed |
 | Newer and multi-GPU NVIDIA, clusters | Scaling, WP 3.4, final benchmarks | Batch access; module versions vary |
 | Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`) | CPU validation of every CPU change; AMD GPU build and correctness only | See below. Ask the maintainer before each use |
 | macOS development machine | CPU validation with OpenBLAS and Accelerate; `none` and `shadow` tests; short before/after benchmark for each CPU PR, so macOS stays fast | No GPU usable by OpenMP |
@@ -748,26 +754,20 @@ which is not OFT code.
 
 This stage addresses the largest part of MUG's run time. It can be built without Stages 4 and 5,
 but its full benefit needs the residual on the GPU as well (WP 5.1). It comes before Stage 2 (D3).
-WP 3.2 and the measurements and design for 3.3 started on 27 December 2026.
+WP 3.2 is done. WP 3.3 is done for one LU block per process; the results are at the end of this stage.
 
 | WP | Task | Files | HW | Size | Needs |
 |---|---|---|---|---|---|
 | 3.1 | **Deferred (D14).** Study: smoothers other than LU to replace ILU(0) in MUG | results file, then a PR | H, then N | M | 0.3 |
-| 3.2 | Vector operations on the device, including `mdot` and `maxpy` on contiguous blocks | `native_la.F90`, `native_kernels*` | H, then N/A | M | 1.1b |
-| 3.3 | Resident preconditioner: inner GMRES and block-Jacobi with device gather/scatter and LU in each block | `native_solvers.F90`, `oft_lu.F90` | N, A | L | 1.4, 3.2 |
+| 3.2 | **Done.** Vector operations on the device, including `mdot` and `maxpy` on up to 16 vectors at once | `native_la.F90`, `native_kernels*` | H, then N/A | M | 1.1b |
+| 3.3 | **Done for one block.** Full LU of all fields in one block per process, solved with vectors on the GPU. No inner GMRES and no device gather/scatter for several blocks, which were slower in every case measured | `native_solvers.F90`, `oft_lu.F90` | N, A | L | 1.4, 3.2 |
 | 3.4 | Device pack/unpack in stitching; optional GPU-aware MPI | `oft_scatter.F90`, `oft_stitching.F90` | N, 2+ GPUs (cluster) | L | 3.2 |
 | 3.5 | Multigrid transfer operators | `native_solvers.F90`, `fem/` | N, A | M | 3.2 |
 
-With 3.3, an outer iteration moves one vector to the GPU and one back, however many inner
-iterations it does. The residual can stay on the CPU while 3.3 is developed.
-
-**LU instead of ILU.** The 3D examples use ILU(0) in their blocks today, so WP 3.3 changes the
-preconditioner as well as where it runs. Before starting 3.3, measure with `cudss` on the blocks of
-Spheromak_tilt and slab_recon: factor size, factor and solve time, and outer iterations. Memory is the
-main risk at p = 3: the PR 457 report needed more than 8 GB and 10 minutes to factor one 86,000-row
-coupled block with SuperLU. Per-field blocks are smaller. If they still do not fit, try FP32 factors and
-smaller blocks before returning to WP 3.1, which would compare polynomial or Jacobi smoothing and
-vendor ILU solves.
+**One LU block instead of ILU per field.** The 3D examples use ILU(0) in one block per field, with an inner GMRES. On
+Spheromak_tilt, LU in one block per field took 1.98 s per step and LU in two blocks 0.60 s, against 0.20-0.26 s for one
+block (16 threads, vectors on the host). One block needs only 2 to 4 outer iterations and no inner solver, so the
+version with several blocks was not built.
 
 3.4 must keep the sorted summation order used where three or more ranks share an entry, so
 results stay reproducible.
@@ -781,7 +781,43 @@ results stay reproducible.
 
 Whole-step speed is gated in Stage 5. With 32 ranks a step takes 0.75 s, so 2x allows 0.38 s, and
 one process with 32 threads already spends 0.38 s on the residual and Jacobian alone. If 5.1 is
-late, several ranks sharing the GPU is a fallback worth testing.
+late, several ranks sharing the GPU is a fallback worth testing. *(Written before the results below.)*
+
+**Results on the A100, 28 December 2026.** From the reports of the work session. Seconds per step at `lin_tol=1e-10`,
+GCC build with cuDSS and vectors on the host. ILU on 32 cores, against one A100 with 32 CPU threads:
+
+| Case | ILU, ordinary step | GPU, ordinary step | GPU, rebuild step | Average with rebuilds, ILU / GPU | GPU memory |
+|---|---|---|---|---|---|
+| Spheromak_tilt, p = 2 | 0.94 | 0.13 | 1.4 | 0.96 / **0.20** (4.9x) | 7.2 GB |
+| slab_recon, p = 2 | 1.22 | 0.39 | 2.3 | 1.22 / **0.62** (2.0x) | 10.2 GB |
+| Spheromak_heating, p = 3, FP32 factors | 9.8 | 0.58 | 8.3 | 10.2 / **1.21** (8.4x) | 23.5 GB |
+
+- **Averages** are over 100 steps (tilt, slab) and 25 steps (heating). Rebuild steps are with the analysis kept. The first
+  two rebuilds repeat it and take longer: 9.4 s for slab and 23.3 s for heating. The averages for tilt and heating contain
+  none of these.
+- **Gate:** met for ordinary steps, where the whole step (0.13 s) takes less than the 0.16 s allowed for the solver part.
+  The solver part with rebuilds was not timed on its own in the final version. The transfer condition does not
+  apply, as there is no inner solve.
+- **Tolerance:** with ILU, steps are faster at the `lin_tol` of the examples (1e-9; 1e-8 for slab_recon) and less
+  accurate. There, slab_recon averages 0.52 s with ILU and 0.61 s with LU, so the GPU is not faster. See D18.
+- **FP32 factors** are accurate at p = 3: a tightly converged run matches converged FP64 ILU in all recorded energies. FP64
+  factors need 40.6 GB and do not fit. For heating at 1e-10, ILU needed a larger `ittarget` than the example has.
+- **What is left** in an ordinary step is mostly the residual on the CPU (WP 5.1).
+- **NVHPC with vectors on the GPU** is slower than the GCC build: 0.23 s against 0.20 s on average for tilt. Within the
+  NVHPC build, vectors on the GPU save only 0-4% of a step, so the loss is probably in the CPU code (residual and
+  assembly) *(inferred)*. Profile this before WP 5.1. Until then, GCC with cuDSS is the faster build for MUG.
+- **Vector operations** (3.2) run where fewer vectors have to be moved. The GPU wins from about 70,000 entries for `maxpy`
+  and 300,000 for `mdot`, and never for a single `dot` up to 3M. `gpu_min_vec_size` (default 100,000) sets the limit.
+  A GMRES iteration on the Spheromak_tilt matrix takes 0.7-0.9 ms, against 6 ms on 32 threads.
+- **Use:** the three 3D examples have a second input file, `oft_in_gpu.xml`. ILU stays the default (D4).
+
+*Tests.* On the A100 with NVHPC 26.9, the eight MUG tests with LU on the GPU pass, and `lin_alg` and `base` have only
+the three known failures (WP 0.5). On macOS with GCC 16.2, builds with `none` and with `shadow` (offload forced on)
+have only known failures and two in SuperLU, which also fail on `main` there: STRUMPACK must be rebuilt with the fix from
+PR 506. The two checks that the GPU is unused cannot pass with offload forced on.
+
+*Not tested:* several GPUs, slow MUG tests with NVHPC, the detection of changed patterns with MUMPS, AMD, and
+periodic seams on the GPU, which go through the host until WP 3.4.
 
 ### Stage 4: finite element integration
 
@@ -820,9 +856,12 @@ CPU path, never be ignored.
 
 **Gate**, one GPU against 32 MPI ranks:
 
-- After 3.3 and 5.1: Spheromak_tilt time steps at least 2x faster (0.38 s or less).
+- After 3.3 and 5.1: Spheromak_tilt time steps at least 2x faster (0.38 s or less). WP 3.3 alone reaches 0.20 s.
 - After 5.2 and 5.3: Spheromak_heating time steps at least 3x faster (2.6 s or less, against
-  7.7 s). This needs slightly more than 3x in both the solver and the residual *(estimate)*.
+  7.7 s). WP 3.3 alone reaches 1.21 s with FP32 factors.
+
+Both limits are met before any physics runs on the GPU, so set new ones for this stage once PR 457 and PR 549 are merged
+and the baselines are repeated (D6).
 
 ### Not planned now
 
@@ -923,6 +962,21 @@ between identical runs (section 7).
 There is no GPU CI. Until there is, add a CPU leg that builds and tests `shadow`, and run GPU
 tests by hand before merging.
 
+### 6.4 CI with the vendor compilers
+
+CPU builds with both vendor compilers passed in trial runs on GitHub's Ubuntu 24.04 runners, with the open fixes included:
+
+| Compiler | MPI | Result |
+|---|---|---|
+| NVHPC 26.9 | HPC-X, included in the HPC SDK | 1637 passed, 485 skipped, about 100 minutes in total |
+| ROCm 10.2 (Flang) | MPICH | 1635 passed, 485 skipped |
+
+- The compilers are installed from the vendors' package repositories. Neither needs a GPU to install or run.
+- MPICH does not build with NVHPC 26.9 (section 4). HPC-X fails on runners with a certain network adapter (`mana_0`)
+  unless it is limited to shared memory, so the job sets `OMPI_MCA_pml=ob1`, `OMPI_MCA_btl=self,sm` and `UCX_TLS=self,sm`.
+- The change for `ci_build.yaml` is ready. Open its PR after 557, 558, 563 and 567 are merged; the jobs fail without them.
+- These jobs do not test offload.
+
 ## 7. CPU improvements worth doing regardless
 
 | Item | Change | Basis |
@@ -947,7 +1001,7 @@ Problems found on `main` along the way, not fixed yet:
   cause is unknown, and the error code is not printed.
 - **Eight slow MUG tests fail** (Linux, GCC): the matrix-free cases of `test_nl_r1_p3_mpi` and
   `test_hex_nl_r1_p4_mpi` in `test_sound.py` and `test_sound_lag.py`. Errors are 1.4-4% above the
-  stored values, and 1% is allowed. WP 5.2 uses the same solver path, so settle this before then.
+  stored values, and 1% is allowed. The linear tolerance was too loose; PR 566 fixes this.
 - `mugtok_td.F90` repeats the symbolic factorization as in Q7. No test covers its time stepping.
 
 ## 8. Risks
@@ -955,12 +1009,12 @@ Problems found on `main` along the way, not fixed yet:
 | Risk | Response |
 |---|---|
 | Fortran compiler defects | Constructs probed on NVHPC [R15]; simple constructs only (3.5). With one compiler per vendor there is no second one to compare with, so check GPU results against the CPU and `shadow`, and test two NVHPC releases when a defect is suspected |
-| OFT itself fails with NVHPC, in CPU code | Fixed for the CPU tests by PR 558. New code can hit the same defects (section 4), and there is no NVHPC CI, so rerun these tests for each stage. NVHPC is the only supported route to NVIDIA GPUs, so report barriers early (section 4) |
+| OFT itself fails with NVHPC, in CPU code | Fixed for the CPU tests by PR 558. New code can hit the same defects (section 4), and the NVHPC CI job is not merged yet (6.4), so rerun these tests for each stage. NVHPC is the only supported route to NVIDIA GPUs, so report barriers early (section 4) |
 | Offload fails from `liboftpy` | Works with NVHPC and amdflang in a small test library; recheck with OFT |
 | A compiler gives wrong GPU results without an error | Happened with amdflang array reductions. Compare every new kernel with the CPU at realistic sizes, not only at test-mesh sizes |
 | Stale data bugs | `shadow` backend, mixed-access tests, opt-in per object, and the compiler check for direct uses (3.6) |
-| Full LU of MUG blocks is too large or too slow at p = 3 | Measure block factors with `cudss` before starting 3.3; then try FP32, smaller blocks, or WP 3.1 |
-| PR 457 changes in review or lands late | Stages 0-3 do not depend on it, but the 2x whole-step gate on Spheromak_tilt does |
+| Full LU of MUG blocks is too large or too slow at p = 3 | Settled for the examples: at p = 3, FP32 factors take 23.5 GB and FP64 40.6 GB. Larger p = 3 cases need a larger GPU, smaller blocks or WP 3.1 |
+| PR 457 changes in review or lands late | Stages 0-3 do not depend on it. Stages 4 and 5 do |
 | PR 549 is delayed or changes | C1 and C2 do not depend on it. The 2D baselines, C3 and WP 4.2 do; ask whether to wait or build on its branch (2.5) |
 | PRs 457 and 549 conflict in `xmhd.F90` | Settle their merge order before WP 4.1 |
 | GPU memory limits | Check free memory before allocating; clear error or CPU fallback |
@@ -986,15 +1040,16 @@ Settled by the maintainer:
 | D14 | Full LU matters more than ILU. GPU work starts with LU solves (`cudss`) and general dense and sparse linear algebra. ILU on the GPU, and the study of smoothers to replace it (WP 3.1), are deferred. |
 | D15 | Use vendor libraries for sparse and dense products. For sparse products, time them against an OpenMP kernel on OFT's matrices before fixing the default. |
 | D16 | After cuDSS, add GPU builds of STRUMPACK for all vendors, on one GPU and without SLATE. Compare with SuperLU_DIST 9.4.0 first, with MAGMA allowed in that comparison only. No other library is added to the build without the maintainer's permission. |
+| D4 | The 3D MUG examples get LU on the GPU as an option. ILU stays the default on the CPU. |
 | D3 | After Stage 1, the MUG linear solver (3.2, then 3.3) comes before Stage 2, to stay within the linear algebra. Integration and assembly, including ThinCurr's L, come later. |
 
 Still open; the recommendation applies unless changed:
 
 | # | Question | Recommendation |
 |---|---|---|
-| D4 | May the MUG examples use LU blocks if WP 3.3 shows they are better? | Yes, as an option; keep ILU as the default on the CPU |
 | D6 | Are the revised gate values acceptable? | Use as written (Stages 1, 2, 3 and 5 changed after the baselines), and update the CPU numbers after C1, C2 and PR 549 |
 | D17 | Which sparse LU packages get GPU builds, after the comparison in 1.5? | `cudss` only on NVIDIA. Decide on STRUMPACK's GPU build for AMD after timing it there next to SuperLU_DIST and the rocSOLVER route |
+| D18 | Should `lin_tol` be tightened in the 3D MUG examples? It is an absolute tolerance on scaled residuals, and the automatic `vel_scale` (PR 485) made it looser for Spheromak_tilt and slab_recon | 1e-10 for all LU runs and for slab_recon; keep 1e-9 for the other ILU runs. `nl_tol` is absolute too and limits the total accuracy on Spheromak_tilt |
 | D8 | May WPs 4.1, 4.2 and 5.1 start beside Stage 3? | Yes, once PR 457 is merged |
 
 ## 10. Sources
@@ -1023,6 +1078,10 @@ Vendor documentation, read December 2026. Recheck versions when starting a packa
 - [R20] PR 561: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/561
 - [R21] PR 562: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/562
 - [R22] PR 563: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/563
+- [R23] PR 564: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/564
+- [R24] PR 565: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/565
+- [R25] PR 566: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/566
+- [R26] PR 567: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/567
 
 [R11]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/457
 [R15]: https://github.com/hansec/OpenFUSIONToolkit/blob/claude/gpu-stage0-543baf/.agents/plans/gpu-stage0-results.md
@@ -1033,3 +1092,7 @@ Vendor documentation, read December 2026. Recheck versions when starting a packa
 [R20]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/561
 [R21]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/562
 [R22]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/563
+[R23]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/564
+[R24]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/565
+[R25]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/566
+[R26]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/567
