@@ -93,16 +93,7 @@ jobs:
         sudo apt-get clean
         df -h /
         NVHPC_DIR=/opt/nvidia/hpc_sdk/Linux_x86_64/${NVHPC_VER}
-        ls -ld ${NVHPC_DIR}/comm_libs/* ${NVHPC_DIR}/comm_libs/*/hpcx/*/ompi* || true
-        export PATH=${NVHPC_DIR}/compilers/bin:$PATH
-        for MPI_BIN in ${NVHPC_DIR}/comm_libs/mpi/bin $(ls -d ${NVHPC_DIR}/comm_libs/*/hpcx/*/ompi5/bin); do
-          echo "=== Trying ${MPI_BIN}"
-          if ${MPI_BIN}/mpicc -show && ${MPI_BIN}/mpifort -show && ${MPI_BIN}/mpirun --map-by :OVERSUBSCRIBE -np 4 hostname; then break; fi
-          MPI_BIN=""
-        done
-        test -n "${MPI_BIN}"
-        echo "=== Using ${MPI_BIN}"
-        echo "export PATH=${NVHPC_DIR}/compilers/bin:${MPI_BIN}:\$PATH" >> ${{ github.workspace }}/setup_env.sh
+        echo "export PATH=${NVHPC_DIR}/compilers/bin:${NVHPC_DIR}/comm_libs/mpi/bin:\$PATH" >> ${{ github.workspace }}/setup_env.sh
 
     # Uses the names clang/flang, as the build tools of some libraries do not recognize amdclang/amdflang
     - name: Install ROCm compilers
