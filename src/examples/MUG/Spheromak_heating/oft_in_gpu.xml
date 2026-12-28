@@ -1,0 +1,10 @@
+<oft>
+  <xmhd>
+    <pre type="block_jacobi">
+      <nlocal>1</nlocal>
+      <solver type="lu">
+        <package>cudss</package>
+      </solver>
+    </pre>
+  </xmhd>
+</oft>

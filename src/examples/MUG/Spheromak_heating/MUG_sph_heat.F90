@@ -257,6 +257,26 @@ END PROGRAM MUG_sph_heat
 !!~$ ./MUG_sph_heat oft.in oft_in.xml
 !!\endverbatim
 !!
+!!\subsection doc_mug_sph_ex2_input_gpu Solver specification for a GPU
+!!
+!! On a computer with an NVIDIA GPU, and with OFT built with the cuDSS library (`OFT_USE_CUDSS=ON`), a complete LU
+!! factorization of the whole matrix can be used as the preconditioner instead. It needs far fewer iterations and is
+!! usually faster than ILU(0) on all cores of a CPU, but the factors must fit in the memory of the GPU. This is
+!! selected by the second XML file `oft_in_gpu.xml`.
+!!
+!! The factors for this example need more than 40 GB in double precision. On smaller GPUs, use single-precision factors
+!! (about 24 GB) by adding `<single_prec>T</single_prec>` to the `lu` solver. The solution is still computed in double
+!! precision, as the factorization is only used as a preconditioner.
+!!
+!! With several processes each one factors its own part of the matrix, so one process should be used for each GPU. For
+!! a run with one process the mesh must not be decomposed: set `nlevels=1` in `mesh_options` in `oft.in`.
+!!
+! OFT_DOC_INCLUDE: oft_in_gpu.xml
+!!
+!!\verbatim
+!!~$ ./MUG_sph_heat oft.in oft_in_gpu.xml
+!!\endverbatim
+!!
 !!\section doc_mug_sph_ex2_post Post-Processing options
 !!
 !! During the simulation the evolution of some global quantities is written to the history file `xmhd.hist`. A utility
