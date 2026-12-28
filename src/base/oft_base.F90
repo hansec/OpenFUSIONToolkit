@@ -155,7 +155,8 @@ TYPE :: oft_env_type
   LOGICAL :: pm = .TRUE. !< Performance monitor (default T=on, F=off)
   LOGICAL :: test_run = .FALSE. !< Test run
   LOGICAL :: use_gpu = .FALSE. !< Offload supported work to a GPU?
-  INTEGER(i4) :: gpu_min_size = 0 !< Smallest problem size to offload (eg. number of rows)
+  INTEGER(i4) :: gpu_min_size = 0 !< Smallest matrix to offload (number of rows)
+  INTEGER(i4) :: gpu_min_vec_size = 100000 !< Smallest vector for which vector operations are offloaded (number of entries)
   INTEGER(i4) :: gpu_device = -1 !< GPU used by this process (-1 if none, set by @ref oft_init)
   CHARACTER(LEN=4) :: crank = '' !< Processor rank in character form
   CHARACTER(LEN=OFT_PATH_SLEN) :: ifile = 'none' !< Name of input file
@@ -238,12 +239,13 @@ INTEGER(i4) :: debug=0
 INTEGER(i4) :: nparts=1
 INTEGER(i4) :: omp_nthreads=-1
 INTEGER(i4) :: gpu_min_size=0
+INTEGER(i4) :: gpu_min_vec_size=100000
 LOGICAL :: test_run,from_api,use_gpu
 CHARACTER(LEN=OFT_PATH_SLEN) :: ifile
 LOGICAL :: called_from_lib
 LOGICAL :: rst,print_header
 NAMELIST/runtime_options/ppn,omp_nthreads,debug,oft_stack_disabled,use_petsc,test_run,nparts, &
-  use_gpu,gpu_min_size
+  use_gpu,gpu_min_size,gpu_min_vec_size
 !---Initialize MPI
 oft_main_thread=.TRUE.
 #ifdef HAVE_MPI
@@ -356,6 +358,7 @@ oft_env%test_run=test_run
 oft_env%nparts=nparts
 oft_env%use_gpu=use_gpu
 oft_env%gpu_min_size=gpu_min_size
+oft_env%gpu_min_vec_size=gpu_min_vec_size
 oft_indent=""
 #ifdef HAVE_MPI
 IF(oft_env%ppn>1)THEN

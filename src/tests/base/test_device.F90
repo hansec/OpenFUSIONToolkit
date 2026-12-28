@@ -111,7 +111,7 @@ SUBROUTINE test_disabled
 REAL(r8), POINTER, CONTIGUOUS :: v(:)
 TYPE(oft_dev_array), TARGET :: dev
 ALLOCATE(v(10)); v=1.d0
-CALL check(.NOT.oft_dev_use(1000000),'offload used while disabled')
+CALL check(.NOT.(oft_dev_use(1000000).OR.oft_dev_use_vec(1000000)),'offload used while disabled')
 CALL oft_dev_create(dev,v)
 CALL check(.NOT.dev%enabled,'device copy created while disabled')
 CALL oft_dev_to_device(dev)
@@ -131,6 +131,8 @@ REAL(r8), POINTER, CONTIGUOUS :: x(:),y(:),xd(:),yd(:)
 TYPE(oft_dev_array), TARGET :: xdev,ydev
 CALL check(oft_dev_use(oft_env%gpu_min_size),'size at the limit is not offloaded')
 CALL check(.NOT.oft_dev_use(oft_env%gpu_min_size-1),'size below the limit is offloaded')
+CALL check((oft_env%gpu_min_size==100).AND.(oft_env%gpu_min_vec_size==200),'size limits of the input file')
+CALL check(oft_dev_use_vec(200).AND.(.NOT.oft_dev_use_vec(199)),'size limit of vectors')
 ALLOCATE(x(n),y(n)); x=1.d0; y=-1.d0
 CALL oft_dev_create(xdev,x)
 CALL oft_dev_create(ydev,y)

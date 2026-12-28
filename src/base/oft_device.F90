@@ -147,6 +147,7 @@ TYPE(oft_dev_counts), PUBLIC, PROTECTED :: oft_dev_stats !< Transfers since the 
 INTERFACE oft_dev_create
   MODULE PROCEDURE dev_create_i1
   MODULE PROCEDURE dev_create_i4
+  MODULE PROCEDURE dev_create_r4
   MODULE PROCEDURE dev_create_r8
   MODULE PROCEDURE dev_create_c8
 END INTERFACE oft_dev_create
@@ -158,6 +159,7 @@ END INTERFACE oft_dev_create
 INTERFACE oft_dev_get
   MODULE PROCEDURE dev_get_i1
   MODULE PROCEDURE dev_get_i4
+  MODULE PROCEDURE dev_get_r4
   MODULE PROCEDURE dev_get_r8
   MODULE PROCEDURE dev_get_c8
 END INTERFACE oft_dev_get
@@ -215,17 +217,27 @@ END INTERFACE
 INTEGER(c_size_t), PARAMETER :: dev_return_size = 67108864_c_size_t
 #endif
 REAL(r8), TARGET :: dev_empty(1) = 0.d0 !< Address used for arrays without entries
-PUBLIC oft_dev_create, oft_dev_delete, oft_dev_reset, oft_dev_get, oft_dev_use, oft_dev_current, oft_dev_to_device, &
+PUBLIC oft_dev_create, oft_dev_delete, oft_dev_reset, oft_dev_get, oft_dev_use, oft_dev_use_vec, oft_dev_current, oft_dev_to_device, &
   oft_dev_to_host, oft_dev_device_changed, oft_dev_host_changed, oft_dev_reset_stats
 CONTAINS
 !------------------------------------------------------------------------------
-!> Should work on objects of a given size be offloaded?
+!> Should work with a matrix of a given size be offloaded?
+!!
+!! See @ref oft_dev_use_vec for vector operations, which are only faster on a GPU for larger sizes.
 !------------------------------------------------------------------------------
 FUNCTION oft_dev_use(n) RESULT(use_dev)
 INTEGER(i4), INTENT(in) :: n !< Problem size (eg. number of rows)
 LOGICAL :: use_dev !< Offload is enabled and `n` is at least `oft_env%gpu_min_size`
 use_dev=oft_env%use_gpu.AND.(n>=oft_env%gpu_min_size)
 END FUNCTION oft_dev_use
+!------------------------------------------------------------------------------
+!> Should operations on vectors of a given size be offloaded?
+!------------------------------------------------------------------------------
+FUNCTION oft_dev_use_vec(n) RESULT(use_dev)
+INTEGER(i4), INTENT(in) :: n !< Number of local entries
+LOGICAL :: use_dev !< Offload is enabled and `n` is at least `oft_env%gpu_min_vec_size`
+use_dev=oft_env%use_gpu.AND.(n>=oft_env%gpu_min_vec_size)
+END FUNCTION oft_dev_use_vec
 #ifdef OFT_GPU
 !------------------------------------------------------------------------------
 !> Get an array as 4-byte integers, to move or fill it without knowing its type
@@ -417,6 +429,20 @@ ELSE
   CALL dev_create(self,C_LOC(dev_empty),0_c_size_t)
 END IF
 END SUBROUTINE dev_create_i4
+!------------------------------------------------------------------------------
+!> Create the device copy of a single-precision real array
+!------------------------------------------------------------------------------
+SUBROUTINE dev_create_r4(self,host)
+TYPE(oft_dev_array), TARGET, INTENT(inout) :: self !< Device array
+REAL(r4), POINTER, CONTIGUOUS, INTENT(in) :: host(:) !< Host array
+IF(.NOT.oft_env%use_gpu)RETURN
+IF(.NOT.ASSOCIATED(host))CALL oft_abort('Host array is not allocated','oft_dev_create',__FILE__)
+IF(SIZE(host,KIND=i8)>0)THEN
+  CALL dev_create(self,C_LOC(host),SIZE(host,KIND=c_size_t)*4_c_size_t)
+ELSE
+  CALL dev_create(self,C_LOC(dev_empty),0_c_size_t)
+END IF
+END SUBROUTINE dev_create_r4
 !------------------------------------------------------------------------------
 !> Create the device copy of a real array
 !------------------------------------------------------------------------------
@@ -652,6 +678,14 @@ TYPE(oft_dev_array), TARGET, INTENT(in) :: self !< Device array
 INTEGER(i4), POINTER, CONTIGUOUS, INTENT(out) :: array(:) !< Array for use in kernels
 CALL C_F_POINTER(dev_kernel_ptr(self),array,[self%nbytes/4_c_size_t])
 END SUBROUTINE dev_get_i4
+!------------------------------------------------------------------------------
+!> Get single-precision real array to pass to device kernels
+!------------------------------------------------------------------------------
+SUBROUTINE dev_get_r4(self,array)
+TYPE(oft_dev_array), TARGET, INTENT(in) :: self !< Device array
+REAL(r4), POINTER, CONTIGUOUS, INTENT(out) :: array(:) !< Array for use in kernels
+CALL C_F_POINTER(dev_kernel_ptr(self),array,[self%nbytes/4_c_size_t])
+END SUBROUTINE dev_get_r4
 !------------------------------------------------------------------------------
 !> Get real array to pass to device kernels
 !------------------------------------------------------------------------------
