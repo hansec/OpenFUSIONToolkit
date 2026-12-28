@@ -544,6 +544,16 @@ TYPE :: native_dev_votes
   INTEGER(i4) :: ndown = 0 !< Number of vectors that are not current on the host
 END TYPE native_dev_votes
 !---------------------------------------------------------------------------------
+!> Create the device copy of a vector if it has none
+!!
+!! A separate routine, as GCC 16 does not accept a contiguous pointer component as an argument for a contiguous pointer
+!! inside `SELECT TYPE`.
+!---------------------------------------------------------------------------------
+INTERFACE native_dev_ensure
+  MODULE PROCEDURE native_dev_ensure_rvec
+  MODULE PROCEDURE native_dev_ensure_cvec
+END INTERFACE native_dev_ensure
+!---------------------------------------------------------------------------------
 !> Add a vector that is read by an operation to the choice between host and device
 !---------------------------------------------------------------------------------
 INTERFACE native_dev_reads
@@ -651,6 +661,24 @@ IF(active.AND.(seam%nbe>0))THEN
 END IF
 END FUNCTION native_seam_owned
 !---------------------------------------------------------------------------------
+!> Create the device copy of a real vector if it has none
+!---------------------------------------------------------------------------------
+SUBROUTINE native_dev_ensure_rvec(a)
+CLASS(oft_native_vector), INTENT(inout) :: a !< Vector
+!$omp critical (native_dev_create)
+IF(.NOT.a%dev_v%enabled)CALL oft_dev_create(a%dev_v,a%v)
+!$omp end critical (native_dev_create)
+END SUBROUTINE native_dev_ensure_rvec
+!---------------------------------------------------------------------------------
+!> Create the device copy of a complex vector if it has none
+!---------------------------------------------------------------------------------
+SUBROUTINE native_dev_ensure_cvec(a)
+CLASS(oft_native_cvector), INTENT(inout) :: a !< Vector
+!$omp critical (native_dev_create)
+IF(.NOT.a%dev_v%enabled)CALL oft_dev_create(a%dev_v,a%v)
+!$omp end critical (native_dev_create)
+END SUBROUTINE native_dev_ensure_cvec
+!---------------------------------------------------------------------------------
 !> Get a contiguous pointer to the local values of a real vector
 !!
 !! Native vectors are accessed in place, other vectors are copied with `get_local`. With
@@ -671,9 +699,7 @@ CLASS IS(oft_native_vector)
   use_dev=.FALSE.
   IF(PRESENT(device))use_dev=device
   IF(use_dev)THEN
-    !$omp critical (native_dev_create)
-    IF(.NOT.a%dev_v%enabled)CALL oft_dev_create(a%dev_v,a%v)
-    !$omp end critical (native_dev_create)
+    CALL native_dev_ensure(a)
     IF(sync)CALL oft_dev_to_device(a%dev_v)
     CALL oft_dev_get(a%dev_v,vals)
   ELSE
@@ -708,9 +734,7 @@ CLASS IS(oft_native_cvector)
   use_dev=.FALSE.
   IF(PRESENT(device))use_dev=device
   IF(use_dev)THEN
-    !$omp critical (native_dev_create)
-    IF(.NOT.a%dev_v%enabled)CALL oft_dev_create(a%dev_v,a%v)
-    !$omp end critical (native_dev_create)
+    CALL native_dev_ensure(a)
     IF(sync)CALL oft_dev_to_device(a%dev_v)
     CALL oft_dev_get(a%dev_v,vals)
   ELSE
