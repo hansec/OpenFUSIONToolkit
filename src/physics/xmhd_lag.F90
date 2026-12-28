@@ -575,14 +575,14 @@ integer(i4), allocatable, dimension(:) :: levels
 class(oft_vector), pointer :: u,v,up
 type(oft_timer) :: mytimer
 real(r8), pointer :: vals(:)
-INTEGER(i4) :: i,j,k,ierr,io_unit,io_stat,rst_version,rst_tmp,baseit,nredo,nl_update
+INTEGER(i4) :: i,j,k,ierr,io_unit,io_stat,rst_version,rst_tmp,baseit,nredo,nl_update,npre_update
 integer(i4) :: itcount(XMHD_ITCACHE)
 real(r8) :: dt,dthist(XMHD_ITCACHE)
 real(r8) :: mag,div_err,mer,merp,ver,verp,gerr,cerr,verr,elapsed_time
 real(r8) :: fac,lramp,tflux,tcurr,t,dtin,div_error,jump_error,derror
 real(r8) :: ndens,npart,temp_avg,tempe_avg,mesh_vol,tmpint(2),temp_rms
 character(LEN=XMHD_RST_LEN) :: rst_char
-LOGICAL :: force_refactor,exists,rst
+LOGICAL :: exists,rst
 !---Extrapolation fields
 integer(i4) :: nextrap
 real(r8), allocatable, dimension(:) :: extrapt
@@ -598,7 +598,7 @@ DEBUG_STACK_PUSH
 mg_mesh=>xmhd_ML_lagrange%ml_mesh
 IF(.NOT.oft_3D_lagrange_cast(oft_lagrange,xmhd_ML_lagrange%current_level))CALL oft_abort("Invalid Lagrange FE object","xmhd_run",__FILE__)
 mesh=>oft_lagrange%mesh
-force_refactor=.FALSE.
+npre_update=0
 !------------------------------------------------------------------------------
 ! Read-in Parameters
 !------------------------------------------------------------------------------
@@ -939,9 +939,10 @@ DO i=1,nsteps
       xmhd_skip_update=.FALSE.
       CALL xmhd_set_ops(u)
       xmhd_skip_update=.TRUE.
-      IF(rst_ind==0.AND.i<3*xmhd_prefreq)force_refactor=.TRUE.
-      CALL xmhd_pre%update(force_refactor)
-      force_refactor=.FALSE.
+      !---The non-zero pattern is fixed, so symbolic steps are only repeated for the first two updates, as the initial
+      !   Jacobian may not represent later ones (steps that depend on matrix values, eg. a row permutation)
+      npre_update=npre_update+1
+      CALL xmhd_pre%update((rst_ind==0).AND.(npre_update<=2))
       xmhd_opdt=dt
       xmhd_opcount=0
       baseit=-1
@@ -990,8 +991,8 @@ DO i=1,nsteps
         xmhd_skip_update=.FALSE.
         CALL xmhd_set_ops(u)
         xmhd_skip_update=.TRUE.
-        CALL xmhd_pre%update(force_refactor)
-        force_refactor=.FALSE.
+        npre_update=npre_update+1
+        CALL xmhd_pre%update((rst_ind==0).AND.(npre_update<=2))
         xmhd_opdt=dt
         xmhd_opcount=0
         itcount=ittarget

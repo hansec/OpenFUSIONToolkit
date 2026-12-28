@@ -80,7 +80,7 @@ SOUND_TEMPLATE = """
  debug=0
  test_run=T
  use_petsc={petsc}
-/
+{run_options}/
 
 &mesh_options
  meshname='cube'
@@ -233,7 +233,7 @@ def mug_command(exe, nlevels, order, minlev, petsc=False, xml=None):
 
 
 def sound_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=False,mf=False,petsc=False,hex_mesh=False,two_temp=False,
-                periodic=True,xml=None,nparts=1):
+                periodic=True,xml=None,nparts=1,lin_tol=None,run_options='',return_stdout=False):
     '''Write the input for a traveling sound wave and run test_sound (`representation` 'hcurl') or test_sound_lag
     ('lagrange')
 
@@ -241,18 +241,17 @@ def sound_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fal
     only) are finite-difference approximations, so the linear tolerance is relaxed. `periodic=False` replaces the
     triply periodic box by a box with walls (the wave is then no longer a solution, so errors are regression values
     only), `xml` replaces the XML file of native runs and `nparts` sets the number of local partitions per process
-    (`xmhd_nparts`).
+    (`xmhd_nparts`). `lin_tol` overrides the linear tolerance, `run_options` adds lines to `runtime_options` and
+    `return_stdout` also returns the run's standard output.
     '''
     exe, rep_options, timeout = {'hcurl': ('./test_sound', " bbc='bc'\n nu_visc=0.\n", 2000),
                                  'lagrange': ('./test_sound_lag', " bbc='bc'\n nu_visc=0.\n k_db=1.\n", 1000)}[representation]
     # Start linear BDF2 runs with a backward Euler step
     if linear:
         rep_options += " xmhd_lin_euler_start=T\n"
-    lin_tol = '1.E-12'
-    mfnk = False
-    if (not linear) and mf:
-        lin_tol = '1.E-9'
-        mfnk = True
+    mfnk = (not linear) and mf
+    if lin_tol is None:
+        lin_tol = '1.E-9' if mfnk else '1.E-12'
     nprocs = mpi_ranks(nbase, nlevels)
     if nparts > 1:
         # Total partitions per FE level, divided across processes
@@ -263,8 +262,10 @@ def sound_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fal
                                         linear=namelist_flag(linear), dt='1.e-6', nsteps='100', lin_tol=lin_tol,
                                         mfnk=namelist_flag(mfnk), petsc=namelist_flag(petsc),
                                         mesh_type=(2 if hex_mesh else 1), two_temp=namelist_flag(two_temp),
-                                        rep_options=rep_options, ref_per=('T,T,T' if periodic else 'F,F,F')))
-    return run_OFT(mug_command(exe, nlevels, order, minlev, petsc, xml), nprocs, timeout)
+                                        rep_options=rep_options, ref_per=('T,T,T' if periodic else 'F,F,F'),
+                                        run_options=run_options))
+    return run_OFT(mug_command(exe, nlevels, order, minlev, petsc, xml), nprocs, timeout,
+                   return_stdout=return_stdout)
 
 
 def validate_sound(nerr_exp,terr_exp,verr_exp,steps_exp=11,linear=False,two_temp=False):
