@@ -20,7 +20,7 @@ USE oft_io, ONLY: oft_bin_file, hdf5_add_string_attribute
 !
 USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, oft_cvector, oft_matrix, oft_graph, OFT_ACCESS_READ, OFT_ACCESS_WRITE
 USE oft_lu, ONLY: oft_lusolver, native_dense_cholesky_inv, native_dense_lu_solve
-USE oft_native_la, ONLY: oft_native_dense_matrix, oft_native_dense_cmatrix
+USE oft_native_la, ONLY: oft_native_matrix, oft_native_dense_matrix, oft_native_dense_cmatrix
 USE oft_deriv_matrices, ONLY: oft_sum_matrix, oft_sum_cmatrix
 USE oft_solver_base, ONLY: oft_solver
 USE oft_native_solvers, ONLY: oft_native_gmres_csolver, oft_native_dense_cbjprecond, oft_diag_cscale
@@ -30,10 +30,43 @@ USE oft_arpack, ONLY: oft_irlm_eigsolver
 #endif
 USE mhd_utils, ONLY: mu0
 USE thin_wall
-USE thin_wall_hodlr, ONLY: oft_tw_hodlr_op, oft_tw_hodlr_bjpre, oft_tw_hodlr_rbjpre, tw_hodlr_Lapply_multi
+USE thin_wall_hodlr, ONLY: oft_tw_hodlr_op, oft_tw_hodlr_bjpre, oft_tw_hodlr_rbjpre, tw_hodlr_Lapply_multi, &
+  tw_hodlr_dev_use
 IMPLICIT NONE
 #include "local.h"
+!---------------------------------------------------------------------------------
+!> Settings to restore after a solve with a HODLR matrix, see @ref hodlr_solve_begin
+!---------------------------------------------------------------------------------
+TYPE :: hodlr_solve_settings
+  LOGICAL :: offload = .FALSE. !< Previous value for the resistance matrix
+  INTEGER(i4) :: min_vec_size = 0 !< Previous smallest vector for operations on the GPU
+END TYPE hodlr_solve_settings
 CONTAINS
+!---------------------------------------------------------------------------------
+!> Keep the vectors of an iterative solver on the GPU if products with the HODLR matrix are computed there
+!!
+!! Products with the resistance matrix and all vector operations also use the GPU until @ref hodlr_solve_end is
+!! called, whatever the size of the vectors. Otherwise vectors would be moved for every iteration.
+!---------------------------------------------------------------------------------
+SUBROUTINE hodlr_solve_begin(Rmat,hodlr_op,settings)
+TYPE(oft_native_matrix), INTENT(inout) :: Rmat !< Resistance matrix of the model
+TYPE(oft_tw_hodlr_op), INTENT(inout) :: hodlr_op !< HODLR L matrix
+TYPE(hodlr_solve_settings), INTENT(out) :: settings !< Settings to restore
+settings%offload=Rmat%offload
+settings%min_vec_size=oft_env%gpu_min_vec_size
+IF(.NOT.tw_hodlr_dev_use(hodlr_op))RETURN
+Rmat%offload=.TRUE.
+oft_env%gpu_min_vec_size=0
+END SUBROUTINE hodlr_solve_begin
+!---------------------------------------------------------------------------------
+!> Restore settings changed by @ref hodlr_solve_begin
+!---------------------------------------------------------------------------------
+SUBROUTINE hodlr_solve_end(Rmat,settings)
+TYPE(oft_native_matrix), INTENT(inout) :: Rmat !< Resistance matrix of the model
+TYPE(hodlr_solve_settings), INTENT(in) :: settings !< Settings to restore
+Rmat%offload=settings%offload
+oft_env%gpu_min_vec_size=settings%min_vec_size
+END SUBROUTINE hodlr_solve_end
 !---------------------------------------------------------------------------------
 !> Compute L/R eigenmodes of ThinCurr model using a direct approach via LAPACK
 !!
@@ -294,11 +327,13 @@ TYPE(oft_native_gmres_csolver), TARGET :: frinv
 TYPE(oft_tw_hodlr_bjpre), TARGET :: frinv_pre
 TYPE(oft_native_dense_cbjprecond), TARGET :: frinv_dense_pre
 TYPE(oft_diag_cscale), TARGET :: frinv_diag_pre
+TYPE(hodlr_solve_settings) :: settings
 !---
 WRITE(*,*)
 WRITE(*,'(2A)')oft_indent,'Starting frequency-domain run'
 CALL oft_increase_indent
 !---Setup matrix
+IF(PRESENT(hodlr_op))CALL hodlr_solve_begin(self%Rmat,hodlr_op,settings)
 ALLOCATE(b(self%nelems))
 b=(1.d0,0.d0)*driver(:,1) + (0.d0,1.d0)*driver(:,2)
 IF(PRESENT(hodlr_op))THEN
@@ -424,6 +459,7 @@ END IF
 driver(:,1)=REAL(x,8)
 driver(:,2)=AIMAG(x)
 DEALLOCATE(b,x)
+IF(PRESENT(hodlr_op))CALL hodlr_solve_end(self%Rmat,settings)
 CALL oft_decrease_indent
 END SUBROUTINE frequency_response
 !---------------------------------------------------------------------------------
@@ -495,6 +531,7 @@ CLASS(oft_solver), POINTER :: linv
 TYPE(oft_tw_hodlr_rbjpre), TARGET :: linv_pre
 TYPE(oft_bin_file) :: floop_hist,jumper_hist
 TYPE(oft_timer) :: solve_timer
+TYPE(hodlr_solve_settings) :: settings
 LOGICAL :: exists,volt_full
 CHARACTER(LEN=4) :: pltnum
 CHARACTER(LEN=15) :: fmt_str
@@ -546,6 +583,7 @@ ELSE
   ntimes_volt=0
 END IF
 !---
+IF(PRESENT(hodlr_op))CALL hodlr_solve_begin(self%Rmat,hodlr_op,settings)
 CALL self%Uloc%new(u)
 CALL self%Uloc%new(up)
 CALL self%Uloc%new(g)
@@ -909,6 +947,7 @@ ELSE
   CALL linv%delete()
   DEALLOCATE(linv)
 END IF
+IF(PRESENT(hodlr_op))CALL hodlr_solve_end(self%Rmat,settings)
 CALL oft_decrease_indent
 END SUBROUTINE run_td_sim
 !------------------------------------------------------------------------------
