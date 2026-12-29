@@ -150,8 +150,10 @@ TYPE(oft_dev_counts), PUBLIC, PROTECTED :: oft_dev_stats !< Transfers since the 
 INTERFACE oft_dev_create
   MODULE PROCEDURE dev_create_i1
   MODULE PROCEDURE dev_create_i4
+  MODULE PROCEDURE dev_create_i8
   MODULE PROCEDURE dev_create_r4
   MODULE PROCEDURE dev_create_r8
+  MODULE PROCEDURE dev_create_c4
   MODULE PROCEDURE dev_create_c8
 END INTERFACE oft_dev_create
 !------------------------------------------------------------------------------
@@ -162,8 +164,10 @@ END INTERFACE oft_dev_create
 INTERFACE oft_dev_get
   MODULE PROCEDURE dev_get_i1
   MODULE PROCEDURE dev_get_i4
+  MODULE PROCEDURE dev_get_i8
   MODULE PROCEDURE dev_get_r4
   MODULE PROCEDURE dev_get_r8
+  MODULE PROCEDURE dev_get_c4
   MODULE PROCEDURE dev_get_c8
 END INTERFACE oft_dev_get
 #if defined(OFT_GPU) && !defined(OFT_GPU_OFFLOAD)
@@ -437,6 +441,20 @@ ELSE
 END IF
 END SUBROUTINE dev_create_i4
 !------------------------------------------------------------------------------
+!> Create the device copy of an 8-byte integer array
+!------------------------------------------------------------------------------
+SUBROUTINE dev_create_i8(self,host)
+TYPE(oft_dev_array), TARGET, INTENT(inout) :: self !< Device array
+INTEGER(i8), POINTER, CONTIGUOUS, INTENT(in) :: host(:) !< Host array
+IF(.NOT.oft_env%use_gpu)RETURN
+IF(.NOT.ASSOCIATED(host))CALL oft_abort('Host array is not allocated','oft_dev_create',__FILE__)
+IF(SIZE(host,KIND=i8)>0)THEN
+  CALL dev_create(self,C_LOC(host),SIZE(host,KIND=c_size_t)*8_c_size_t)
+ELSE
+  CALL dev_create(self,C_LOC(dev_empty),0_c_size_t)
+END IF
+END SUBROUTINE dev_create_i8
+!------------------------------------------------------------------------------
 !> Create the device copy of a single-precision real array
 !------------------------------------------------------------------------------
 SUBROUTINE dev_create_r4(self,host)
@@ -464,6 +482,20 @@ ELSE
   CALL dev_create(self,C_LOC(dev_empty),0_c_size_t)
 END IF
 END SUBROUTINE dev_create_r8
+!------------------------------------------------------------------------------
+!> Create the device copy of a single-precision complex array
+!------------------------------------------------------------------------------
+SUBROUTINE dev_create_c4(self,host)
+TYPE(oft_dev_array), TARGET, INTENT(inout) :: self !< Device array
+COMPLEX(c4), POINTER, CONTIGUOUS, INTENT(in) :: host(:) !< Host array
+IF(.NOT.oft_env%use_gpu)RETURN
+IF(.NOT.ASSOCIATED(host))CALL oft_abort('Host array is not allocated','oft_dev_create',__FILE__)
+IF(SIZE(host,KIND=i8)>0)THEN
+  CALL dev_create(self,C_LOC(host),SIZE(host,KIND=c_size_t)*8_c_size_t)
+ELSE
+  CALL dev_create(self,C_LOC(dev_empty),0_c_size_t)
+END IF
+END SUBROUTINE dev_create_c4
 !------------------------------------------------------------------------------
 !> Create the device copy of a complex array
 !------------------------------------------------------------------------------
@@ -761,6 +793,14 @@ INTEGER(i4), POINTER, CONTIGUOUS, INTENT(out) :: array(:) !< Array for use in ke
 CALL C_F_POINTER(dev_kernel_ptr(self),array,[self%nbytes/4_c_size_t])
 END SUBROUTINE dev_get_i4
 !------------------------------------------------------------------------------
+!> Get 8-byte integer array to pass to device kernels
+!------------------------------------------------------------------------------
+SUBROUTINE dev_get_i8(self,array)
+TYPE(oft_dev_array), TARGET, INTENT(in) :: self !< Device array
+INTEGER(i8), POINTER, CONTIGUOUS, INTENT(out) :: array(:) !< Array for use in kernels
+CALL C_F_POINTER(dev_kernel_ptr(self),array,[self%nbytes/8_c_size_t])
+END SUBROUTINE dev_get_i8
+!------------------------------------------------------------------------------
 !> Get single-precision real array to pass to device kernels
 !------------------------------------------------------------------------------
 SUBROUTINE dev_get_r4(self,array)
@@ -776,6 +816,14 @@ TYPE(oft_dev_array), TARGET, INTENT(in) :: self !< Device array
 REAL(r8), POINTER, CONTIGUOUS, INTENT(out) :: array(:) !< Array for use in kernels
 CALL C_F_POINTER(dev_kernel_ptr(self),array,[self%nbytes/8_c_size_t])
 END SUBROUTINE dev_get_r8
+!------------------------------------------------------------------------------
+!> Get single-precision complex array to pass to device kernels
+!------------------------------------------------------------------------------
+SUBROUTINE dev_get_c4(self,array)
+TYPE(oft_dev_array), TARGET, INTENT(in) :: self !< Device array
+COMPLEX(c4), POINTER, CONTIGUOUS, INTENT(out) :: array(:) !< Array for use in kernels
+CALL C_F_POINTER(dev_kernel_ptr(self),array,[self%nbytes/8_c_size_t])
+END SUBROUTINE dev_get_c4
 !------------------------------------------------------------------------------
 !> Get complex array to pass to device kernels
 !------------------------------------------------------------------------------

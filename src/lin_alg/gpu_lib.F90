@@ -208,10 +208,18 @@ INTERFACE
     IMPORT c_int64_t
     INTEGER(c_int64_t) :: nbytes !< Size in bytes
   END FUNCTION oft_gpu_max_work_c
+!------------------------------------------------------------------------------
+!> Free device memory
+!------------------------------------------------------------------------------
+  FUNCTION oft_gpu_free_memory_c(device) RESULT(nbytes) BIND(C)
+    IMPORT c_int, c_int64_t
+    INTEGER(c_int), VALUE, INTENT(in) :: device !< Device number
+    INTEGER(c_int64_t) :: nbytes !< Size in bytes (-1 if unknown)
+  END FUNCTION oft_gpu_free_memory_c
 END INTERFACE
 #endif
 PUBLIC gpu_lib_error, gpu_csr_matvec, gpu_csr_free, gpu_dense_mult
-PUBLIC gpu_chol_factor, gpu_chol_solve, gpu_chol_inverse, gpu_lu_factor, gpu_lu_solve, gpu_lu_inverse, gpu_max_work
+PUBLIC gpu_chol_factor, gpu_chol_solve, gpu_chol_inverse, gpu_lu_factor, gpu_lu_solve, gpu_lu_inverse, gpu_max_work, gpu_free_memory
 CONTAINS
 !---------------------------------------------------------------------------------
 !> Get the message for an error flag of this module
@@ -479,6 +487,19 @@ nbytes=oft_gpu_max_work_c()
 nbytes=0
 #endif
 END FUNCTION gpu_max_work
+!---------------------------------------------------------------------------------
+!> Free GPU memory, to check if large arrays fit before they are created
+!!
+!! Memory that the NVHPC runtime keeps for later use is not included.
+!---------------------------------------------------------------------------------
+FUNCTION gpu_free_memory() RESULT(nbytes)
+INTEGER(i8) :: nbytes !< Size in bytes (-1 if unknown, eg. without a GPU)
+#ifdef OFT_GPU_NVIDIA
+nbytes=oft_gpu_free_memory_c(omp_get_default_device())
+#else
+nbytes=-1
+#endif
+END FUNCTION gpu_free_memory
 #ifndef OFT_GPU_NVIDIA
 !---------------------------------------------------------------------------------
 !> Convert the return value of a LAPACK function to an error flag of this module

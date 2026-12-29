@@ -334,6 +334,14 @@ int oft_gpu_chol_inverse_c(int device, int cmplx, int n, void *a) {
     return finish_work(ierr, block, what);
 }
 
+/* Free device memory in bytes (-1 if unknown) */
+int64_t oft_gpu_free_memory_c(int device) {
+    size_t avail = 0, total = 0;
+    if ( setup(device) != INFO_OK ) return -1;
+    if ( cuda_error(cudaMemGetInfo(&avail, &total), "memory query") != INFO_OK ) return -1;
+    return (int64_t)avail;
+}
+
 /* Largest device work space used by the functions above in bytes */
 int64_t oft_gpu_max_work_c(void) {
     return (int64_t)max_work;

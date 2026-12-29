@@ -987,7 +987,7 @@ ABSTRACT INTERFACE
   END SUBROUTINE oft_veccreate_proto
 END INTERFACE
 !---Declare public entities
-PUBLIC vector_extrapolate, overlap_dofs_delete, overlap_dofs_split_fields
+PUBLIC vector_extrapolate, overlap_dofs_delete, overlap_dofs_split_fields, matrix_apply_cvec
 contains
 !---------------------------------------------------------------------------------
 !> Release resources of a cell overlap builder (default: nothing to do)

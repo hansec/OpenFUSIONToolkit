@@ -68,6 +68,21 @@ DO i=1,n
   z(ind(i))=a*z(ind(i))
 END DO
 END SUBROUTINE k_scale_ind
+! z(ind) = -z(ind), with 8-byte integers and single-precision complex values
+SUBROUTINE k_negate_ind(n,ind,z)
+INTEGER(i4), INTENT(in) :: n
+INTEGER(i8), INTENT(in) :: ind(n)
+COMPLEX(c4), INTENT(inout) :: z(n)
+INTEGER(i4) :: i
+#ifdef OFT_GPU_OFFLOAD
+!$omp target teams distribute parallel do map(to: ind) map(tofrom: z)
+#else
+!$omp parallel do
+#endif
+DO i=1,n
+  z(ind(i))=-z(ind(i))
+END DO
+END SUBROUTINE k_negate_ind
 END MODULE test_device_kernels
 
 MODULE test_device_helpers
@@ -212,6 +227,8 @@ SUBROUTINE test_types
 INTEGER(i4), PARAMETER :: n = 100
 INTEGER(i4) :: i
 INTEGER(i4), POINTER, CONTIGUOUS :: ind(:),indd(:)
+INTEGER(i8), POINTER, CONTIGUOUS :: ind8(:),ind8d(:)
+COMPLEX(c4), POINTER, CONTIGUOUS :: z4(:),z4d(:)
 COMPLEX(c8), POINTER, CONTIGUOUS :: z(:),zd(:)
 REAL(r8), POINTER, CONTIGUOUS :: e(:),ed(:)
 TYPE(oft_dev_array), TARGET :: idev,zdev,edev
@@ -234,6 +251,25 @@ CALL check_transfers(2,1,'transfers for integer and complex arrays')
 CALL oft_dev_delete(idev)
 CALL oft_dev_delete(zdev)
 DEALLOCATE(ind,z)
+ALLOCATE(ind8(n),z4(n))
+ind8=[(INT(n+1-i,i8),i=1,n)]
+z4=[(CMPLX(i,-i,c4),i=1,n)]
+CALL oft_dev_create(idev,ind8)
+CALL oft_dev_create(zdev,z4)
+CALL check(oft_dev_stats%bytes_alloc==16*n,'memory for 8-byte integer and single-precision complex arrays')
+CALL oft_dev_to_device(idev)
+CALL oft_dev_to_device(zdev)
+CALL oft_dev_get(idev,ind8d)
+CALL oft_dev_get(zdev,z4d)
+CALL check((SIZE(ind8d)==n).AND.(SIZE(z4d)==n),'size of 8-byte integer and single-precision complex arrays')
+CALL k_negate_ind(n,ind8d,z4d)
+CALL oft_dev_device_changed(zdev)
+CALL oft_dev_to_host(zdev)
+CALL check(ALL(z4==[(CMPLX(-i,i,c4),i=1,n)]),'single-precision complex values')
+CALL check_transfers(2,1,'transfers for 8-byte integer and single-precision complex arrays')
+CALL oft_dev_delete(idev)
+CALL oft_dev_delete(zdev)
+DEALLOCATE(ind8,z4)
 ALLOCATE(e(0))
 CALL oft_dev_create(edev,e)
 CALL oft_dev_to_device(edev)
