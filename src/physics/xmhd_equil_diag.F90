@@ -31,7 +31,7 @@ USE oft_quadrature
 USE oft_mesh_type, ONLY: oft_mesh, mesh_findcell, mesh_findcell2, cell_is_curved, &
   mesh_periodic_wrap, periodic_map_inverse
 USE multigrid, ONLY: multigrid_mesh
-USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_matrix_ptr
+USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_matrix_ptr, OFT_ACCESS_ACCUMULATE
 USE oft_solver_base, ONLY: oft_solver
 USE oft_native_solvers, ONLY: oft_native_gmres_solver, oft_ml_precond
 USE oft_lu, ONLY: oft_lusolver
@@ -39,7 +39,7 @@ USE oft_solver_utils, ONLY: create_diag_pre, create_cg_solver, create_bjacobi_pr
 USE fem_base, ONLY: oft_afem_type, oft_ml_fem_type, oft_ml_fe_vecspace
 USE fem_composite, ONLY: oft_fem_comp_type
 USE fem_utils, ONLY: fem_interp
-USE oft_lag_basis, ONLY: oft_scalar_fem, oft_3D_lagrange_cast
+USE oft_lag_basis, ONLY: oft_scalar_fem, oft_3D_lagrange_cast, oft_lag_geval_all
 USE oft_lag_operators, ONLY: oft_lag_rinterp, oft_lag_ginterp, oft_lag_vrinterp, &
   oft_lag_getmop, oft_lag_vgetmop, oft_lag_getpdop, oft_lag_project, oft_lag_vproject, &
   oft_lag_zerob, lag_base_pop, lag_base_push
@@ -245,7 +245,27 @@ PUBLIC :: equil_bs_init, equil_bs_delete, equil_eval_profile, equil_solve_tracer
   equil_l2_project, equil_project_profiles, equil_volume_binning, equil_trace_surfaces, &
   equil_detect_lcfs, equil_compute_bootstrap, equil_eval_diagnostics, equil_write_profile_table, &
   equil_write_boozer_bc, equil_dump_poloidal_grid, equil_load_ext_lam, equil_load_ext_p, &
-  equil_cyl_coords, equil_grad_phi, equil_aa_init, equil_aa_step, equil_aa_delete
+  equil_cyl_coords, equil_grad_phi, equil_aa_init, equil_aa_step, equil_aa_delete, &
+  equil_dp_tan_setup, equil_dp_tan_apply, equil_dp_tan_delete, &
+  equil_eval_pdop_rhs, equil_solve_fixed_p
+!------------------------------------------------------------------------------
+!> Persistent linear anisotropic conduction tangent state (ET-1)
+!!
+!! Reuses the assembled SPD anisotropic conduction matrix \f$ A_T(\mathbf{B}^*) \f$
+!! and mass matrix \f$ M \f$ to evaluate exact linearized tracer and pressure
+!! responses \f$ (\delta T, \delta p) \f$ to magnetic field perturbations \f$ \delta\mathbf{B} \f$.
+!------------------------------------------------------------------------------
+TYPE, PUBLIC :: equil_dp_tan_state
+  LOGICAL :: initialized = .FALSE.
+  REAL(r8) :: perp_ratio = 1.0d-5
+  REAL(r8) :: T_scale_ref = 1.0_r8
+  REAL(r8) :: q_coef(4) = 0.0_r8
+  CLASS(oft_matrix), POINTER :: pdop => NULL()
+  CLASS(oft_matrix), POINTER :: mop => NULL()
+  CLASS(oft_solver), POINTER :: cg_sol => NULL()
+  CLASS(oft_solver), POINTER :: bj_pre => NULL()
+  REAL(r8), ALLOCATABLE :: dq_du(:)
+END TYPE equil_dp_tan_state
 CONTAINS
 !------------------------------------------------------------------------------
 !> Convert 3D mesh point to cylindrical (R, phi, Z) for a given symmetry axis
@@ -601,7 +621,7 @@ END SUBROUTINE force_err_interp_apply
 !! returning the Lagrange vector `T_vec` and its global maximum `T_max_out`.
 !------------------------------------------------------------------------------
 SUBROUTINE equil_solve_tracer_T(ml_lag, B_interp, T_vec, perp_ratio, T_max_out, rel_res_out, &
-    use_mg, cg_its_out)
+    use_mg, cg_its_out, core_cut)
 TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ml_lag
 CLASS(fem_interp), INTENT(inout) :: B_interp
 CLASS(oft_vector), INTENT(inout) :: T_vec
@@ -610,9 +630,10 @@ REAL(r8), INTENT(out) :: T_max_out
 REAL(r8), OPTIONAL, INTENT(out) :: rel_res_out
 LOGICAL, OPTIONAL, INTENT(in) :: use_mg
 INTEGER(i4), OPTIONAL, INTENT(out) :: cg_its_out
+REAL(r8), OPTIONAL, INTENT(in) :: core_cut !< Optional core-localized 2nd-pass source cutoff in (0,1)
 INTEGER(i4) :: i, lev, nlev_p, minlev_p, fine_lev, ierr, its_done
-REAL(r8) :: rhs_norm, res_norm, tmax_loc
-REAL(r8), POINTER :: vals(:)
+REAL(r8) :: rhs_norm, res_norm, tmax_loc, tmax_pass1, cut_val, s_src
+REAL(r8), POINTER :: vals(:), tvals(:)
 CLASS(oft_vector), POINTER :: ones, rhs
 CLASS(oft_matrix), POINTER :: mop, pdop
 CLASS(oft_afem_type), POINTER :: lag_rep
@@ -623,15 +644,18 @@ TYPE(oft_lag_zerob), TARGET :: lag_zb
 TYPE(oft_native_gmres_solver), POINTER :: fgmres_sol, sm_gmres, coarse_sol
 TYPE(oft_ml_precond), POINTER :: mg_top, mg_cur
 TYPE(oft_lusolver), POINTER :: coarse_lu
-LOGICAL :: do_mg
+LOGICAL :: do_mg, do_core
 DEBUG_STACK_PUSH
 fine_lev = ml_lag%level
 lag_rep => ml_lag%current_level
 do_mg = .FALSE.
 IF(PRESENT(use_mg))do_mg = use_mg
+cut_val = 0.0_r8
+IF(PRESENT(core_cut))cut_val = core_cut
+do_core = (cut_val > 1.0d-4 .AND. cut_val < 0.99_r8)
 minlev_p = MAX(ml_lag%minlev, ml_lag%blevel + 1)
 IF(do_mg .AND. (fine_lev <= minlev_p))do_mg = .FALSE.
-NULLIFY(mop, pdop, vals, cg_sol, bj_pre, fgmres_sol, coarse_sol, mg_top, mg_cur, coarse_lu)
+NULLIFY(mop, pdop, vals, tvals, cg_sol, bj_pre, fgmres_sol, coarse_sol, mg_top, mg_cur, coarse_lu)
 CALL ml_lag%vec_create(ones)
 CALL ml_lag%vec_create(rhs)
 CALL ones%set(1.0_r8)
@@ -731,6 +755,35 @@ IF(do_mg)THEN
   CALL fgmres_sol%apply(T_vec, rhs)
   res_norm = SQRT(rhs%dot(rhs))
   its_done = fgmres_sol%cits
+  IF(do_core)THEN
+    CALL T_vec%get_local(tvals)
+    tmax_loc = MAXVAL(tvals)
+#ifdef HAVE_MPI
+    CALL MPI_ALLREDUCE(tmax_loc, tmax_pass1, 1, OFT_MPI_R8, MPI_MAX, oft_env%COMM, ierr)
+#else
+    tmax_pass1 = tmax_loc
+#endif
+    CALL ones%get_local(vals)
+    DO i = 1, lag_rep%ne
+      s_src = MAX(0.0_r8, (tvals(i) / MAX(tmax_pass1, 1.0d-30) - cut_val) / MAX(1.0_r8 - cut_val, 1.0d-4))
+      vals(i) = s_src * s_src
+    END DO
+    CALL ones%restore_local(vals)
+    DEALLOCATE(vals, tvals)
+    CALL mop%apply(ones, rhs)
+    CALL rhs%get_local(vals)
+    DO i = 1, lag_rep%ne
+      IF(lag_rep%global%gbe(i))vals(i) = 0.0_r8
+    END DO
+    CALL rhs%restore_local(vals)
+    DEALLOCATE(vals)
+    CALL T_vec%set(0.0_r8)
+    rhs_norm = SQRT(rhs%dot(rhs))
+    fgmres_sol%atol = MAX(1.0d-10 * rhs_norm, 1.0d-15)
+    CALL fgmres_sol%apply(T_vec, rhs)
+    res_norm = SQRT(rhs%dot(rhs))
+    its_done = its_done + fgmres_sol%cits
+  END IF
   CALL fgmres_sol%delete(.TRUE.); DEALLOCATE(fgmres_sol)
   DO i = 1, nlev_p
     CALL pdop_ml(i)%m%delete(); DEALLOCATE(pdop_ml(i)%m)
@@ -752,6 +805,35 @@ ELSE
   CALL cg_sol%apply(T_vec, rhs)
   res_norm = SQRT(rhs%dot(rhs))
   its_done = cg_sol%cits
+  IF(do_core)THEN
+    CALL T_vec%get_local(tvals)
+    tmax_loc = MAXVAL(tvals)
+#ifdef HAVE_MPI
+    CALL MPI_ALLREDUCE(tmax_loc, tmax_pass1, 1, OFT_MPI_R8, MPI_MAX, oft_env%COMM, ierr)
+#else
+    tmax_pass1 = tmax_loc
+#endif
+    CALL ones%get_local(vals)
+    DO i = 1, lag_rep%ne
+      s_src = MAX(0.0_r8, (tvals(i) / MAX(tmax_pass1, 1.0d-30) - cut_val) / MAX(1.0_r8 - cut_val, 1.0d-4))
+      vals(i) = s_src * s_src
+    END DO
+    CALL ones%restore_local(vals)
+    DEALLOCATE(vals, tvals)
+    CALL mop%apply(ones, rhs)
+    CALL rhs%get_local(vals)
+    DO i = 1, lag_rep%ne
+      IF(lag_rep%global%gbe(i))vals(i) = 0.0_r8
+    END DO
+    CALL rhs%restore_local(vals)
+    DEALLOCATE(vals)
+    CALL T_vec%set(0.0_r8)
+    rhs_norm = SQRT(rhs%dot(rhs))
+    cg_sol%atol = MAX(1.0d-10 * rhs_norm, 1.0d-15)
+    CALL cg_sol%apply(T_vec, rhs)
+    res_norm = SQRT(rhs%dot(rhs))
+    its_done = its_done + cg_sol%cits
+  END IF
   CALL cg_sol%delete(); DEALLOCATE(cg_sol)
   CALL bj_pre%delete(); DEALLOCATE(bj_pre)
   CALL pdop%delete(); DEALLOCATE(pdop)
@@ -976,7 +1058,7 @@ CALL create_diag_pre(diag_pre)
 cg_sol%A => mop
 cg_sol%pre => diag_pre
 diag_pre%A => mop
-cg_sol%its = 500
+cg_sol%its = -3
 cg_sol%atol = MAX(1.0d-13 * rhs_norm, 1.0d-30)
 cg_sol%rtol = 1.0d-12
 cg_sol%pm = .FALSE.
@@ -1611,7 +1693,7 @@ END SUBROUTINE eval_mag_axis
 !------------------------------------------------------------------------------
 SUBROUTINE equil_trace_surfaces(ml_mesh, B_interp, T_interp, T_max, T_wall, state, &
     nfp_trace, poinc_file, trace_tol, extract_boozer, booz_mmax, booz_nmax, booz_stel_sym, &
-    phi_launch, p_interp, poinc_p_file, booz_hanning)
+    phi_launch, p_interp, poinc_p_file, booz_hanning, poinc_T_file)
 TYPE(multigrid_mesh), TARGET, INTENT(inout) :: ml_mesh
 CLASS(fem_interp), TARGET, INTENT(inout) :: B_interp
 CLASS(fem_interp), INTENT(inout) :: T_interp
@@ -1627,6 +1709,7 @@ REAL(r8), OPTIONAL, INTENT(in) :: phi_launch !< Launch toroidal plane [rad] (0 o
 CLASS(fem_interp), OPTIONAL, INTENT(inout) :: p_interp !< Optional FE pressure interpolator for Poincare pressure sampling
 CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: poinc_p_file !< Optional 5-column (line,plane,R,Z,p) Poincare output file
 LOGICAL, OPTIONAL, INTENT(in) :: booz_hanning !< Use Hanning-windowed O(1/L^3) c0/iota regression (default .TRUE.)
+CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: poinc_T_file !< Optional 5-column (line,plane,R,Z,T) Poincare tracer output file
 INTEGER(i4) :: ntr, nfpt, i, j, k, q, round, max_rounds, ierr, cell, cell_loc, owner, n_active
 INTEGER(i4) :: max_samp, io_unit, ip, mmax_b, nmax_b, nmodes, p, m_idx, n_idx, info, ns_loc
 INTEGER(i4), ALLOCATABLE :: nsamp(:), ncross(:), status_tr(:), base_to_loc(:), last_bcell(:)
@@ -1634,7 +1717,7 @@ REAL(r8) :: tol_use, dphi_per, dphi_target, r_lo, r_hi, z_launch, pt(3), pt_old(
 REAL(r8) :: phi_l, phi_use, phi_b0, r_ax_l, z_ax_l, r_out_l, r_scan, dr_step
 REAL(r8) :: f(4), fmin, fmax, amap(3,4), inv_map(3,4), t_old, ds_step
 REAL(r8) :: R0, phi0, Z0, R1, phi1, Z1, R_un, phi_un, Z_un, rax0, zax0, rax1, zax1
-REAL(r8) :: th0, th1, dphi, dth, B0(3), B1(3), bm0, bm1, bmid, T0(1), T1(1), P0(1), P1(1), P_c, smid
+REAL(r8) :: th0, th1, dphi, dth, B0(3), B1(3), bm0, bm1, bmid, T0(1), T1(1), P0(1), P1(1), P_c, T_c, smid
 REAL(r8) :: gop_tmp(3,4), vol_tmp, frac, R_c, Z_c, u_q, lam_q, int_ft, sqrt_avg
 REAL(r8) :: zraw_old, dzraw, z_max, u_h, w_h, wk, sw, zbar, phibar, thbar, varz, c0, cth, iota_reg
 REAL(r8) :: zB, thB, phiB, c1, s1, c2, s2, val_p, tr_diag, err2, dzB_tot, w_p, w_q, reg_p
@@ -1651,9 +1734,9 @@ REAL(r8), ALLOCATABLE :: A_reg(:,:), coef_b(:), c0_line(:), iota_line(:)
 INTEGER(i4), PARAMETER :: max_poinc = 2000000
 INTEGER(i4) :: npoinc_loc
 INTEGER(i4), ALLOCATABLE :: poinc_line(:), poinc_plane(:)
-REAL(r8), ALLOCATABLE :: poinc_RZ(:,:), poinc_P(:)
+REAL(r8), ALLOCATABLE :: poinc_RZ(:,:), poinc_P(:), poinc_T(:)
 REAL(r8) :: phi_planes(3), phi_p, s0, s1_p
-LOGICAL :: wrapped, write_poinc, write_poinc_p, crossed, do_booz, do_stelsym, do_hanning
+LOGICAL :: wrapped, write_poinc, write_poinc_p, write_poinc_T, crossed, do_booz, do_stelsym, do_hanning
 CLASS(oft_mesh), POINTER :: mesh, base_mesh
 TYPE(oft_tracer_rk), ALLOCATABLE, TARGET :: tracers(:)
 EXTERNAL :: DSYRK, DGEMV
@@ -1684,6 +1767,10 @@ END IF
 write_poinc_p = PRESENT(p_interp) .AND. PRESENT(poinc_p_file)
 IF(write_poinc_p)THEN
   IF(LEN_TRIM(poinc_p_file) == 0)write_poinc_p = .FALSE.
+END IF
+write_poinc_T = PRESENT(poinc_T_file)
+IF(write_poinc_T)THEN
+  IF(LEN_TRIM(poinc_T_file) == 0)write_poinc_T = .FALSE.
 END IF
 do_booz = .FALSE.
 IF(PRESENT(extract_boozer))do_booz = extract_boozer
@@ -1747,9 +1834,10 @@ ALLOCATE(B_samp(max_samp, ntr), ds_samp(max_samp, ntr), zraw_samp(max_samp, ntr)
 ALLOCATE(ds_ft_loc(ntr), ds_ft_glob(ntr))
 ds_ft_loc = 0.0_r8
 last_bcell = 0
-IF(write_poinc .OR. write_poinc_p)THEN
+IF(write_poinc .OR. write_poinc_p .OR. write_poinc_T)THEN
   ALLOCATE(poinc_line(max_poinc), poinc_plane(max_poinc), poinc_RZ(2, max_poinc))
   IF(write_poinc_p)ALLOCATE(poinc_P(max_poinc))
+  IF(write_poinc_T)ALLOCATE(poinc_T(max_poinc))
   npoinc_loc = 0
 END IF
 acc_loc = 0.0_r8
@@ -1895,7 +1983,7 @@ DO round = 1, max_rounds
         END IF
       END IF
       !--- Detect Poincare crossings (in unmapped segment [phi0, phi0 + dphi])
-      IF((write_poinc .OR. write_poinc_p) .AND. ABS(dphi) > 1.0d-12)THEN
+      IF((write_poinc .OR. write_poinc_p .OR. write_poinc_T) .AND. ABS(dphi) > 1.0d-12)THEN
         DO ip = 1, 3
           phi_p = phi_planes(ip)
           s0 = phi0 - phi_p
@@ -1908,6 +1996,7 @@ DO round = 1, max_rounds
               R_c = (1.0_r8 - frac) * R0 + frac * R_un
               Z_c = (1.0_r8 - frac) * Z0 + frac * Z_un
               P_c = (1.0_r8 - frac) * P0(1) + frac * P1(1)
+              T_c = (1.0_r8 - frac) * T0(1) + frac * T1(1)
               !$omp critical(poinc_append)
               IF(npoinc_loc < max_poinc)THEN
                 npoinc_loc = npoinc_loc + 1
@@ -1916,6 +2005,7 @@ DO round = 1, max_rounds
                 poinc_RZ(1, npoinc_loc) = R_c
                 poinc_RZ(2, npoinc_loc) = Z_c
                 IF(write_poinc_p)poinc_P(npoinc_loc) = P_c
+                IF(write_poinc_T)poinc_T(npoinc_loc) = T_c
               END IF
               !$omp end critical(poinc_append)
             END IF
@@ -2283,8 +2373,26 @@ IF(write_poinc_p)THEN
   END DO
   CALL oft_mpi_barrier(ierr)
 END IF
+IF(write_poinc_T)THEN
+  IF(oft_env%head_proc)THEN
+    OPEN(NEWUNIT=io_unit, FILE=TRIM(poinc_T_file), STATUS='REPLACE')
+    WRITE(io_unit, '(A)') '# line  plane  R[m]  Z[m]  T'
+    CLOSE(io_unit)
+  END IF
+  DO k = 0, oft_env%nprocs - 1
+    CALL oft_mpi_barrier(ierr)
+    IF(k /= oft_env%rank)CYCLE
+    OPEN(NEWUNIT=io_unit, FILE=TRIM(poinc_T_file), POSITION='APPEND', STATUS='OLD')
+    DO j = 1, npoinc_loc
+      WRITE(io_unit, '(2I6,3ES16.7)') poinc_line(j), poinc_plane(j), poinc_RZ(1, j), poinc_RZ(2, j), poinc_T(j)
+    END DO
+    CLOSE(io_unit)
+  END DO
+  CALL oft_mpi_barrier(ierr)
+END IF
 IF(ALLOCATED(poinc_line))DEALLOCATE(poinc_line, poinc_plane, poinc_RZ)
 IF(ALLOCATED(poinc_P))DEALLOCATE(poinc_P)
+IF(ALLOCATED(poinc_T))DEALLOCATE(poinc_T)
 !--- Synchronize initial launch tracer values tr_s0 across MPI ranks
 #ifdef HAVE_MPI
 CALL MPI_ALLREDUCE(MPI_IN_PLACE, state%tr_s0, ntr, OFT_MPI_R8, MPI_MAX, oft_env%COMM, ierr)
@@ -2599,7 +2707,7 @@ CLASS(oft_matrix), POINTER :: vmop, vmop_bc
 CLASS(oft_solver), POINTER :: vminv, vminv_bc
 CLASS(oft_scalar_fem), POINTER :: lag_s
 DEBUG_STACK_PUSH
-qord = 6
+qord = MAX(6_i4, 2_i4 * lag_rep%order + 1_i4)
 IF(PRESENT(quad_order))qord = quad_order
 CALL mesh%quad_rule(qord, quad)
 nfp_r = REAL(state%nfp, r8)
@@ -3387,4 +3495,273 @@ IF(oft_env%head_proc)THEN
 END IF
 DEALLOCATE(out_loc, out_glob)
 END SUBROUTINE equil_dump_poloidal_grid
+!------------------------------------------------------------------------------
+!> Assemble and cache the SPD anisotropic conduction operator \f$ A_T(\mathbf{B}^*) \f$
+!! and smooth source derivative \f$ Q'(u^*)/T_{\mathrm{scale}} \f$ for fast
+!! coupled tangent solves (ET-1).
+!------------------------------------------------------------------------------
+SUBROUTINE equil_dp_tan_setup(dt_st, ml_lag, B_interp, T_vec, perp_ratio, T_scale_ref, q_coef)
+TYPE(equil_dp_tan_state), INTENT(inout) :: dt_st !< Conduction tangent state container
+TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ml_lag !< Scalar Lagrange ML FE rep
+CLASS(fem_interp), INTENT(inout) :: B_interp !< Converged equilibrium magnetic field interpolator
+CLASS(oft_vector), INTENT(inout) :: T_vec !< Converged equilibrium tracer field T*(x)
+REAL(r8), INTENT(in) :: perp_ratio !< Anisotropic ratio kappa_perp / kappa_par
+REAL(r8), INTENT(in) :: T_scale_ref !< Smooth source normalization T_scale (SP-5)
+REAL(r8), INTENT(in) :: q_coef(4) !< Polynomial source coefficients Q(u) = sum_{m=1}^4 q_coef(m) u^m
+CLASS(oft_afem_type), POINTER :: lag_rep
+REAL(r8), POINTER :: tvals(:)
+REAL(r8) :: u_raw, u_sq, u_pos, du_pos
+INTEGER(i4) :: i
+DEBUG_STACK_PUSH
+IF(dt_st%initialized)CALL equil_dp_tan_delete(dt_st)
+lag_rep => ml_lag%current_level
+dt_st%perp_ratio = perp_ratio
+dt_st%T_scale_ref = MAX(T_scale_ref, 1.0d-30)
+dt_st%q_coef = q_coef
+NULLIFY(dt_st%pdop, dt_st%mop, dt_st%cg_sol, dt_st%bj_pre, tvals)
+CALL oft_lag_getmop(lag_rep, dt_st%mop, 'none')
+CALL oft_lag_getpdop(lag_rep, dt_st%pdop, B_interp, 'list', perp=perp_ratio, be_flag=lag_rep%global%gbe)
+CALL create_cg_solver(dt_st%cg_sol)
+CALL create_bjacobi_pre(dt_st%bj_pre, 1)
+dt_st%cg_sol%A => dt_st%pdop
+dt_st%bj_pre%A => dt_st%pdop
+dt_st%cg_sol%pre => dt_st%bj_pre
+dt_st%cg_sol%its = 10000
+dt_st%cg_sol%rtol = 1.0d-11
+dt_st%cg_sol%pm = .FALSE.
+!--- Precompute nodal derivative dQ/dT = Q'(u_pos) * (du_pos/du_raw) / T_scale_ref
+ALLOCATE(dt_st%dq_du(lag_rep%ne))
+CALL T_vec%get_local(tvals)
+DO i = 1, lag_rep%ne
+  u_raw = tvals(i) / dt_st%T_scale_ref
+  u_sq = SQRT(u_raw * u_raw + 1.0d-8)
+  u_pos = 0.5_r8 * (u_raw + u_sq)
+  du_pos = 0.5_r8 * (1.0_r8 + u_raw / u_sq)
+  dt_st%dq_du(i) = (q_coef(1) + 2.0_r8*q_coef(2)*u_pos + 3.0_r8*q_coef(3)*(u_pos**2) &
+    + 4.0_r8*q_coef(4)*(u_pos**3)) * du_pos / dt_st%T_scale_ref
+END DO
+DEALLOCATE(tvals)
+dt_st%initialized = .TRUE.
+DEBUG_STACK_POP
+END SUBROUTINE equil_dp_tan_setup
+!------------------------------------------------------------------------------
+!> Compute exact linearized tracer and pressure responses \f$ (\delta T, \delta p) \f$
+!! to a magnetic field perturbation \f$ \delta\mathbf{B} \f$ via the analytical
+!! Frechet derivative of \f$ A_T(\mathbf{B}) \f$ (reusing cached \f$ A_T(\mathbf{B}^*) \f$).
+!------------------------------------------------------------------------------
+SUBROUTINE equil_dp_tan_apply(dt_st, ml_lag, B_interp, dB_interp, T_vec, p_vec, dp_out, dT_out, fixed_source)
+TYPE(equil_dp_tan_state), INTENT(inout) :: dt_st !< Conduction tangent state container
+TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ml_lag !< Scalar Lagrange ML FE rep
+CLASS(fem_interp), INTENT(inout) :: B_interp !< Converged equilibrium magnetic field B*
+CLASS(fem_interp), INTENT(inout) :: dB_interp !< Magnetic field perturbation delta_B
+CLASS(oft_vector), TARGET, INTENT(inout) :: T_vec !< Converged equilibrium tracer T*
+CLASS(oft_vector), TARGET, INTENT(inout) :: p_vec !< Converged equilibrium pressure p*
+CLASS(oft_vector), INTENT(inout) :: dp_out !< Linearized pressure response delta_p [Pa]
+CLASS(oft_vector), OPTIONAL, INTENT(inout) :: dT_out !< Optional linearized tracer response delta_T
+LOGICAL, OPTIONAL, INTENT(in) :: fixed_source !< Hold Q(u*) spatially fixed (omit Q'(u*) dT term)?
+CLASS(oft_scalar_fem), POINTER :: lag_s
+CLASS(oft_vector), POINTER :: rhs_T, rhs_p, dT_loc, q_src, mq_src
+TYPE(oft_lag_ginterp) :: gT_fe, gp_fe
+INTEGER(i4) :: i, m, jr
+INTEGER(i4), ALLOCATABLE :: j_loc(:)
+REAL(r8), ALLOCATABLE :: gop(:,:), rT_loc(:), rp_loc(:)
+REAL(r8), POINTER, CONTIGUOUS :: rvals(:)
+REAL(r8), POINTER :: tv(:), qv(:)
+REAL(r8) :: goptmp(3,4), vol, det, Bv(3), dBv(3), bmag, bhat(3), dbhat(3)
+REAL(r8) :: gTv(3), gpv(3), fT(3), fp(3), par_diff, rhs_norm
+LOGICAL :: curved, do_fixed
+DEBUG_STACK_PUSH
+IF(.NOT.dt_st%initialized)CALL oft_abort("Call equil_dp_tan_setup before equil_dp_tan_apply", &
+  "equil_dp_tan_apply", __FILE__)
+IF(.NOT.oft_3D_lagrange_cast(lag_s, ml_lag%current_level)) &
+  CALL oft_abort("Invalid Lagrange FE", "equil_dp_tan_apply", __FILE__)
+do_fixed = .FALSE.
+IF(PRESENT(fixed_source))do_fixed = fixed_source
+par_diff = 1.0_r8 - dt_st%perp_ratio
+gT_fe%u => T_vec; CALL gT_fe%setup(lag_s)
+gp_fe%u => p_vec; CALL gp_fe%setup(lag_s)
+ALLOCATE(rT_loc(lag_s%ne), rp_loc(lag_s%ne))
+rT_loc = 0.0_r8; rp_loc = 0.0_r8
+!$omp parallel private(i,m,jr,j_loc,gop,curved,goptmp,vol,det,Bv,dBv,bmag,bhat,dbhat,gTv,gpv,fT,fp)
+ALLOCATE(j_loc(lag_s%nce), gop(3, lag_s%nce))
+!$omp do schedule(guided)
+DO i = 1, lag_s%mesh%nc
+  CALL lag_s%ncdofs(i, j_loc)
+  curved = cell_is_curved(lag_s%mesh, i)
+  DO m = 1, lag_s%quad%np
+    IF(curved .OR. m == 1)CALL lag_s%mesh%jacobian(i, lag_s%quad%pts(:,m), goptmp, vol)
+    det = vol * lag_s%quad%wts(m)
+    CALL B_interp%interp(i, lag_s%quad%pts(:,m), goptmp, Bv)
+    bmag = SQRT(DOT_PRODUCT(Bv, Bv))
+    IF(bmag < 1.0d-14)CYCLE
+    bhat = Bv / bmag
+    CALL dB_interp%interp(i, lag_s%quad%pts(:,m), goptmp, dBv)
+    dbhat = (dBv - DOT_PRODUCT(bhat, dBv) * bhat) / bmag
+    CALL gT_fe%interp(i, lag_s%quad%pts(:,m), goptmp, gTv)
+    CALL gp_fe%interp(i, lag_s%quad%pts(:,m), goptmp, gpv)
+    fT = -par_diff * (DOT_PRODUCT(dbhat, gTv) * bhat + DOT_PRODUCT(bhat, gTv) * dbhat) * det
+    fp = -par_diff * (DOT_PRODUCT(dbhat, gpv) * bhat + DOT_PRODUCT(bhat, gpv) * dbhat) * det
+    CALL oft_lag_geval_all(lag_s, i, lag_s%quad%pts(:,m), gop, goptmp)
+    DO jr = 1, lag_s%nce
+      !$omp atomic
+      rT_loc(j_loc(jr)) = rT_loc(j_loc(jr)) + DOT_PRODUCT(gop(:,jr), fT)
+      !$omp atomic
+      rp_loc(j_loc(jr)) = rp_loc(j_loc(jr)) + DOT_PRODUCT(gop(:,jr), fp)
+    END DO
+  END DO
+END DO
+DEALLOCATE(j_loc, gop)
+!$omp end parallel
+CALL gT_fe%delete(); CALL gp_fe%delete()
+NULLIFY(rhs_T, rhs_p, dT_loc, q_src, mq_src, rvals, tv, qv)
+CALL ml_lag%vec_create(rhs_T)
+CALL ml_lag%vec_create(rhs_p)
+CALL ml_lag%vec_create(dT_loc)
+CALL ml_lag%vec_create(q_src)
+CALL ml_lag%vec_create(mq_src)
+!--- Assemble rhs_T and rhs_p with seam stitch + Dirichlet zeroing
+CALL rhs_T%set(0.0_r8)
+CALL rhs_T%borrow_local(rvals, OFT_ACCESS_ACCUMULATE)
+rvals = rT_loc
+CALL rhs_T%release_local(rvals, OFT_ACCESS_ACCUMULATE, .TRUE.)
+CALL rhs_T%get_local(rvals)
+DO i = 1, lag_s%ne
+  IF(lag_s%global%gbe(i))rvals(i) = 0.0_r8
+END DO
+CALL rhs_T%restore_local(rvals); DEALLOCATE(rvals)
+CALL rhs_p%set(0.0_r8)
+CALL rhs_p%borrow_local(rvals, OFT_ACCESS_ACCUMULATE)
+rvals = rp_loc
+CALL rhs_p%release_local(rvals, OFT_ACCESS_ACCUMULATE, .TRUE.)
+!--- Step 1: Solve A_T(B*) dT = -dA_T[dB] T*
+rhs_norm = SQRT(MAX(rhs_T%dot(rhs_T), 0.0_r8))
+CALL dT_loc%set(0.0_r8)
+IF(rhs_norm > 1.0d-30)THEN
+  dt_st%cg_sol%atol = MAX(1.0d-11 * rhs_norm, 1.0d-15)
+  CALL dt_st%cg_sol%apply(dT_loc, rhs_T)
+END IF
+IF(PRESENT(dT_out))CALL dT_out%add(0.0_r8, 1.0_r8, dT_loc)
+!--- Step 2: Add smooth source chain-rule term +M*(Q'(u*) dT / T_scale) unless fixed_source=T
+IF(.NOT.do_fixed)THEN
+  CALL dT_loc%get_local(tv)
+  CALL q_src%get_local(qv)
+  DO i = 1, lag_s%ne
+    qv(i) = dt_st%dq_du(i) * tv(i)
+  END DO
+  CALL q_src%restore_local(qv)
+  DEALLOCATE(tv, qv)
+  CALL dt_st%mop%apply(q_src, mq_src)
+  CALL rhs_p%add(1.0_r8, 1.0_r8, mq_src)
+END IF
+CALL rhs_p%get_local(rvals)
+DO i = 1, lag_s%ne
+  IF(lag_s%global%gbe(i))rvals(i) = 0.0_r8
+END DO
+CALL rhs_p%restore_local(rvals); DEALLOCATE(rvals)
+!--- Solve A_T(B*) dp = rhs_p
+rhs_norm = SQRT(MAX(rhs_p%dot(rhs_p), 0.0_r8))
+CALL dp_out%set(0.0_r8)
+IF(rhs_norm > 1.0d-30)THEN
+  dt_st%cg_sol%atol = MAX(1.0d-11 * rhs_norm, 1.0d-15)
+  CALL dt_st%cg_sol%apply(dp_out, rhs_p)
+END IF
+DEALLOCATE(rT_loc, rp_loc)
+CALL rhs_T%delete(); DEALLOCATE(rhs_T)
+CALL rhs_p%delete(); DEALLOCATE(rhs_p)
+CALL dT_loc%delete(); DEALLOCATE(dT_loc)
+CALL q_src%delete(); DEALLOCATE(q_src)
+CALL mq_src%delete(); DEALLOCATE(mq_src)
+DEBUG_STACK_POP
+END SUBROUTINE equil_dp_tan_apply
+!------------------------------------------------------------------------------
+!> Release storage allocated by @ref equil_dp_tan_setup
+!------------------------------------------------------------------------------
+SUBROUTINE equil_dp_tan_delete(dt_st)
+TYPE(equil_dp_tan_state), INTENT(inout) :: dt_st !< Conduction tangent state container
+DEBUG_STACK_PUSH
+IF(.NOT.dt_st%initialized)THEN
+  DEBUG_STACK_POP
+  RETURN
+END IF
+IF(ASSOCIATED(dt_st%cg_sol))THEN
+  CALL dt_st%cg_sol%delete(); DEALLOCATE(dt_st%cg_sol)
+END IF
+IF(ASSOCIATED(dt_st%bj_pre))THEN
+  CALL dt_st%bj_pre%delete(); DEALLOCATE(dt_st%bj_pre)
+END IF
+IF(ASSOCIATED(dt_st%pdop))THEN
+  CALL dt_st%pdop%delete(); DEALLOCATE(dt_st%pdop)
+END IF
+IF(ASSOCIATED(dt_st%mop))THEN
+  CALL dt_st%mop%delete(); DEALLOCATE(dt_st%mop)
+END IF
+IF(ALLOCATED(dt_st%dq_du))DEALLOCATE(dt_st%dq_du)
+dt_st%initialized = .FALSE.
+DEBUG_STACK_POP
+END SUBROUTINE equil_dp_tan_delete
+!------------------------------------------------------------------------------
+!> Compute exact fixed anisotropic conduction RHS \f$ \mathbf{b}_Q = A_T(\mathbf{B})\,p \f$
+!! (with boundary rows zeroed) so \f$ A_T(\mathbf{B}^*)\,p^* = \mathbf{b}_Q \f$ reproduces
+!! \f$ p^* \f$ to machine precision (ET-1v / ET-2).
+!------------------------------------------------------------------------------
+SUBROUTINE equil_eval_pdop_rhs(ml_lag, B_interp, p_vec, perp_ratio, rhs_out)
+TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ml_lag
+CLASS(fem_interp), INTENT(inout) :: B_interp
+CLASS(oft_vector), INTENT(inout) :: p_vec, rhs_out
+REAL(r8), INTENT(in) :: perp_ratio
+CLASS(oft_matrix), POINTER :: pdop
+CLASS(oft_afem_type), POINTER :: lag_rep
+REAL(r8), POINTER :: rvals(:)
+INTEGER(i4) :: i
+DEBUG_STACK_PUSH
+lag_rep => ml_lag%current_level
+NULLIFY(pdop, rvals)
+CALL oft_lag_getpdop(lag_rep, pdop, B_interp, 'list', perp=perp_ratio, be_flag=lag_rep%global%gbe)
+CALL pdop%apply(p_vec, rhs_out)
+CALL rhs_out%get_local(rvals)
+DO i = 1, lag_rep%ne
+  IF(lag_rep%global%gbe(i))rvals(i) = 0.0_r8
+END DO
+CALL rhs_out%restore_local(rvals); DEALLOCATE(rvals)
+CALL pdop%delete(); DEALLOCATE(pdop)
+DEBUG_STACK_POP
+END SUBROUTINE equil_eval_pdop_rhs
+!------------------------------------------------------------------------------
+!> Solve SPD anisotropic conduction \f$ A_T(\mathbf{B})\,p = \mathbf{b}_Q \f$ with
+!! a fixed precomputed RHS vector \f$ \mathbf{b}_Q \f$ (ET-1v / ET-2).
+!------------------------------------------------------------------------------
+SUBROUTINE equil_solve_fixed_p(ml_lag, B_interp, rhs_fixed, p_vec, perp_ratio, rel_res_out)
+TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ml_lag
+CLASS(fem_interp), INTENT(inout) :: B_interp
+CLASS(oft_vector), INTENT(inout) :: rhs_fixed, p_vec
+REAL(r8), INTENT(in) :: perp_ratio
+REAL(r8), OPTIONAL, INTENT(out) :: rel_res_out
+CLASS(oft_matrix), POINTER :: pdop
+CLASS(oft_afem_type), POINTER :: lag_rep
+CLASS(oft_solver), POINTER :: cg_sol, bj_pre
+CLASS(oft_vector), POINTER :: rhs_tmp
+REAL(r8) :: rhs_norm, res_norm
+DEBUG_STACK_PUSH
+lag_rep => ml_lag%current_level
+NULLIFY(pdop, cg_sol, bj_pre, rhs_tmp)
+CALL ml_lag%vec_create(rhs_tmp)
+CALL rhs_tmp%add(0.0_r8, 1.0_r8, rhs_fixed)
+rhs_norm = SQRT(MAX(rhs_tmp%dot(rhs_tmp), 0.0_r8))
+CALL oft_lag_getpdop(lag_rep, pdop, B_interp, 'list', perp=perp_ratio, be_flag=lag_rep%global%gbe)
+CALL create_cg_solver(cg_sol)
+CALL create_bjacobi_pre(bj_pre, 1)
+cg_sol%A => pdop; bj_pre%A => pdop; cg_sol%pre => bj_pre
+cg_sol%its = 10000
+cg_sol%atol = MAX(1.0d-11 * rhs_norm, 1.0d-15)
+cg_sol%rtol = 1.0d-11
+cg_sol%pm = .FALSE.
+CALL cg_sol%apply(p_vec, rhs_tmp)
+res_norm = SQRT(MAX(rhs_tmp%dot(rhs_tmp), 0.0_r8))
+IF(PRESENT(rel_res_out))rel_res_out = res_norm / MAX(rhs_norm, 1.0d-30)
+CALL cg_sol%delete(); DEALLOCATE(cg_sol)
+CALL bj_pre%delete(); DEALLOCATE(bj_pre)
+CALL pdop%delete(); DEALLOCATE(pdop)
+CALL rhs_tmp%delete(); DEALLOCATE(rhs_tmp)
+DEBUG_STACK_POP
+END SUBROUTINE equil_solve_fixed_p
 END MODULE xmhd_equil_diag

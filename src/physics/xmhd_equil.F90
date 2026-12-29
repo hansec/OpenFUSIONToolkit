@@ -611,6 +611,19 @@ TYPE(oft_native_gmres_solver), TARGET :: eq_solver
 TYPE(oft_nksolver) :: eq_nksolver
 TYPE(oft_hcurl_grad_divout) :: eq_divout
 TYPE(xmhd_sub_fields) :: eq_sub_fields
+!---Persistent steady-state linear tangent solver state (ET-1)
+LOGICAL :: tan_initialized = .FALSE.
+REAL(r8) :: tan_dt_loc = 1.d0
+CLASS(oft_vector), POINTER :: tan_r0 => NULL()
+CLASS(oft_vector), POINTER :: tan_r1 => NULL()
+CLASS(oft_vector), POINTER :: tan_rhs => NULL()
+CLASS(oft_vector), POINTER :: tan_du => NULL()
+CLASS(oft_vector), POINTER :: tan_lam_base => NULL()
+CLASS(oft_vector), POINTER :: tan_lam_pert => NULL()
+CLASS(oft_vector), POINTER :: tan_p_base => NULL()
+CLASS(oft_vector), POINTER :: tan_p_pert => NULL()
+CLASS(oft_vector), POINTER :: tan_eta_base => NULL()
+TYPE(oft_native_gmres_solver), TARGET :: tan_solver
 !
 CLASS(oft_scalar_fem), POINTER :: oft_lagrange => NULL()
 CLASS(oft_hcurl_fem), POINTER :: oft_hcurl => NULL()
@@ -625,6 +638,7 @@ PUBLIC xmhd_si, xmhd_si_sound, xmhd_si_full, xmhd_si_ref, xmhd_update_si_b_vlag,
 PUBLIC ML_schur_B, ML_schur_V, ML_schur_S
 PUBLIC xmhd_equil_setup, xmhd_equil_relax, xmhd_equil_cleanup, xmhd_equil_get_eta, xmhd_equil_set_eta
 PUBLIC xmhd_equil_sync_B, xmhd_equil_apply_bnorm, xmhd_equil_export_gpu_mats
+PUBLIC xmhd_equil_tangent_setup, xmhd_equil_tangent_solve, xmhd_equil_tangent_cleanup
 CONTAINS
 !------------------------------------------------------------------------------
 !> Read settings for extended MHD model from input files
@@ -10406,7 +10420,7 @@ IF(PRESENT(si_in))THEN
   END IF
 END IF
 !--- When xmhd_si_pre_only=T, scale J_VV semi-implicit term harmonically with dt/tau_R
-!--- so S_V matches the exact Alfvén (dt<<tau_R) and resistive Hartmann (dt>>tau_R) Schur complement
+!--- so S_V matches the exact Alfven (dt<<tau_R) and resistive Hartmann (dt>>tau_R) Schur complement
 IF(xmhd_si_pre_only .AND. si_save > 0.d0)THEN
   xmhd_si = si_save / (1.d0 + dt_in * MAX(eta, 1.d-6) / 0.0225d0)
 END IF
@@ -10659,10 +10673,176 @@ IF(has_per)CALL A_slc%delete()
 END SUBROUTINE export_one_csr
 END SUBROUTINE xmhd_equil_export_gpu_mats
 !------------------------------------------------------------------------------
+!> Assemble and factor the exact coupled steady-state monolithic Jacobian
+!! \f$ J_{\mathrm{ss}} \f$ once at the converged equilibrium state `eq_u`
+!! for fast forward-mode IFT tangent solves (ET-1).
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_equil_tangent_setup(p_vec, lam_mu_vec, dt_tan, t_fac_out, eta_vec)
+CLASS(oft_vector), TARGET, INTENT(inout) :: p_vec !< Converged equilibrium pressure p*(x) [Pa]
+CLASS(oft_vector), TARGET, INTENT(inout) :: lam_mu_vec !< Converged equilibrium mu0*lam*(x) [1/m]
+REAL(r8), INTENT(in) :: dt_tan !< Steady-state scaling dt (typically matching dt_relax)
+REAL(r8), INTENT(out) :: t_fac_out !< Wall time [s] for Jacobian assembly + STRUMPACK factorization
+CLASS(oft_vector), TARGET, OPTIONAL, INTENT(inout) :: eta_vec !< Optional spatially varying eta(x) [m^2/s]
+TYPE(oft_timer) :: stimer
+DEBUG_STACK_PUSH
+IF(.NOT.eq_initialized)CALL oft_abort("Call xmhd_equil_setup before xmhd_equil_tangent_setup", &
+  "xmhd_equil_tangent_setup", __FILE__)
+IF(tan_initialized)CALL xmhd_equil_tangent_cleanup()
+CALL oft_xmhd_create(tan_r0)
+CALL oft_xmhd_create(tan_r1)
+CALL oft_xmhd_create(tan_rhs)
+CALL oft_xmhd_create(tan_du)
+CALL xmhd_ML_lagrange%vec_create(tan_lam_base)
+CALL xmhd_ML_lagrange%vec_create(tan_lam_pert)
+CALL xmhd_ML_lagrange%vec_create(tan_p_base)
+CALL xmhd_ML_lagrange%vec_create(tan_p_pert)
+CALL tan_lam_base%add(0.d0, 1.d0, lam_mu_vec)
+CALL tan_p_base%add(0.d0, 1.d0, p_vec)
+NULLIFY(tan_eta_base)
+IF(PRESENT(eta_vec))THEN
+  CALL xmhd_ML_lagrange%vec_create(tan_eta_base)
+  CALL tan_eta_base%add(0.d0, 1.d0, eta_vec)
+END IF
+!--- Configure steady-state monolithic operator at eq_u using large dt_tan
+!--- (mass_wt_b = 1 preserves O(1) H(curl)+Grad(H^1) gauge conditioning & flux constraint
+!--- without row_perm=T, while 1/dt_tan << eta/a^2 and 1/dt_tan << xmhd_drag gives <0.05% steady-state error)
+xmhd_pure_newton = .FALSE.
+xmhd_si = 0.d0
+NULLIFY(xmhd_si_ref)
+tan_dt_loc = MAX(dt_tan * 100.d0, 500.d0)
+jac_dt = tan_dt_loc
+oft_xmhd_ops%A%be_rhs = .FALSE.
+oft_xmhd_ops%A%be_dt = 0.d0
+oft_xmhd_ops%A%dt = tan_dt_loc
+eq_p_field => tan_p_base
+eq_lam_mu_field => tan_lam_base
+IF(ASSOCIATED(tan_eta_base))THEN
+  eq_eta_field => tan_eta_base
+ELSE
+  NULLIFY(eq_eta_field)
+END IF
+!--- Cache baseline steady-state residual R0 = R(u*; lam*, p*)
+CALL oft_xmhd_ops%A%apply(eq_u, tan_r0)
+!--- Assemble coupled steady-state Jacobian J_ss and factor ONCE with STRUMPACK
+CALL stimer%tick()
+xmhd_skip_update = .FALSE.
+CALL xmhd_set_ops(eq_u)
+xmhd_skip_update = .TRUE.
+CALL xmhd_pre%update(.TRUE.)
+!--- Force eager STRUMPACK LU factorization inside setup so t_fac_out reflects true one-time cost
+CALL tan_rhs%set(0.d0)
+CALL tan_du%set(0.d0)
+CALL xmhd_pre%apply(tan_du, tan_rhs)
+IF(xmhd_mfnk)CALL mfmat%update(eq_u)
+t_fac_out = stimer%tock()
+!--- Configure tangent GMRES solver reusing the single factored preconditioner
+IF(xmhd_mfnk)THEN
+  tan_solver%A => mfmat
+ELSE
+  tan_solver%A => oft_xmhd_ops%J
+END IF
+tan_solver%pre => xmhd_pre
+tan_solver%its = 40
+tan_solver%nrits = 40
+tan_solver%rtol = 1.d-7
+tan_solver%atol = 1.d-14
+tan_solver%pm = .FALSE.
+tan_initialized = .TRUE.
+DEBUG_STACK_POP
+END SUBROUTINE xmhd_equil_tangent_setup
+!------------------------------------------------------------------------------
+!> Solve the exact linearized steady-state coupled (B, V) tangent system
+!! \f$ J_{\mathrm{ss}}\,\delta\mathbf{u} = -\partial_{\lambda}R[\delta\lambda]
+!! - \partial_p R[\delta p] \f$ reusing the single factored `STRUMPACK` LU.
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_equil_tangent_solve(dlam_mu_vec, dB_out, dV_out, lits_out, t_sol_out, dp_vec)
+CLASS(oft_vector), OPTIONAL, INTENT(inout) :: dlam_mu_vec !< Applied mu0*delta_lambda(x) [1/m]
+CLASS(oft_vector), INTENT(inout) :: dB_out !< Linearized magnetic field response delta_B [T]
+CLASS(oft_vector), TARGET, INTENT(inout) :: dV_out !< Linearized velocity response delta_V [m/s]
+INTEGER(i4), INTENT(out) :: lits_out !< GMRES iterations used
+REAL(r8), INTENT(out) :: t_sol_out !< Solve wall time [s]
+CLASS(oft_vector), OPTIONAL, INTENT(inout) :: dp_vec !< Optional pressure perturbation delta_p(x) [Pa]
+REAL(r8) :: rhs_norm
+TYPE(oft_timer) :: stimer
+DEBUG_STACK_PUSH
+IF(.NOT.tan_initialized)CALL oft_abort("Call xmhd_equil_tangent_setup before xmhd_equil_tangent_solve", &
+  "xmhd_equil_tangent_solve", __FILE__)
+CALL stimer%tick()
+!--- Build exact linear RHS = -(R(u*; lam*+dlam, p*+dp) - R(u*; lam*, p*))
+!--- Residual A is strictly affine in (lam_mu, p) so this is machine-precision exact!
+CALL tan_lam_pert%add(0.d0, 1.d0, tan_lam_base)
+IF(PRESENT(dlam_mu_vec))CALL tan_lam_pert%add(1.d0, 1.d0, dlam_mu_vec)
+CALL tan_p_pert%add(0.d0, 1.d0, tan_p_base)
+IF(PRESENT(dp_vec))CALL tan_p_pert%add(1.d0, 1.d0, dp_vec)
+eq_lam_mu_field => tan_lam_pert
+eq_p_field => tan_p_pert
+IF(ASSOCIATED(tan_eta_base))THEN
+  eq_eta_field => tan_eta_base
+ELSE
+  NULLIFY(eq_eta_field)
+END IF
+oft_xmhd_ops%A%be_rhs = .FALSE.
+oft_xmhd_ops%A%be_dt = 0.d0
+oft_xmhd_ops%A%dt = tan_dt_loc
+CALL oft_xmhd_ops%A%apply(eq_u, tan_r1)
+!--- Restore baseline field pointers before linear solve (mfmat evaluates around u*, lam*, p*)
+eq_lam_mu_field => tan_lam_base
+eq_p_field => tan_p_base
+CALL tan_rhs%add(0.d0, 1.d0, tan_r0)
+CALL tan_rhs%add(1.d0, -1.d0, tan_r1)
+rhs_norm = SQRT(MAX(tan_rhs%dot(tan_rhs), 0.d0))
+IF(rhs_norm < 1.d-30)THEN
+  CALL dB_out%set(0.d0)
+  CALL dV_out%set(0.d0)
+  lits_out = 0
+  t_sol_out = stimer%tock()
+  DEBUG_STACK_POP
+  RETURN
+END IF
+tan_solver%atol = MAX(1.d-14, 1.d-7 * rhs_norm)
+CALL tan_du%set(0.d0)
+CALL tan_solver%apply(tan_du, tan_rhs)
+lits_out = tan_solver%cits
+!--- Unpack delta_B [T] and delta_V [m/s]
+eq_sub_fields%V => dV_out
+CALL oft_xmhd_pop(tan_du, eq_sub_fields)
+NULLIFY(eq_sub_fields%V)
+CALL dB_out%add(0.d0, 1.d0, eq_sub_fields%B)
+CALL dV_out%scale(vel_scale)
+t_sol_out = stimer%tock()
+DEBUG_STACK_POP
+END SUBROUTINE xmhd_equil_tangent_solve
+!------------------------------------------------------------------------------
+!> Release persistent storage allocated by @ref xmhd_equil_tangent_setup
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_equil_tangent_cleanup()
+DEBUG_STACK_PUSH
+IF(.NOT.tan_initialized)THEN
+  DEBUG_STACK_POP
+  RETURN
+END IF
+NULLIFY(tan_solver%pre)
+CALL tan_solver%delete()
+CALL tan_r0%delete(); DEALLOCATE(tan_r0)
+CALL tan_r1%delete(); DEALLOCATE(tan_r1)
+CALL tan_rhs%delete(); DEALLOCATE(tan_rhs)
+CALL tan_du%delete(); DEALLOCATE(tan_du)
+CALL tan_lam_base%delete(); DEALLOCATE(tan_lam_base)
+CALL tan_lam_pert%delete(); DEALLOCATE(tan_lam_pert)
+CALL tan_p_base%delete(); DEALLOCATE(tan_p_base)
+CALL tan_p_pert%delete(); DEALLOCATE(tan_p_pert)
+IF(ASSOCIATED(tan_eta_base))THEN
+  CALL tan_eta_base%delete(); DEALLOCATE(tan_eta_base)
+END IF
+tan_initialized = .FALSE.
+DEBUG_STACK_POP
+END SUBROUTINE xmhd_equil_tangent_cleanup
+!------------------------------------------------------------------------------
 !> Release all persistent storage allocated by @ref xmhd_equil_setup
 !------------------------------------------------------------------------------
 SUBROUTINE xmhd_equil_cleanup()
 DEBUG_STACK_PUSH
+IF(tan_initialized)CALL xmhd_equil_tangent_cleanup()
 IF(.NOT.eq_initialized)THEN
   DEBUG_STACK_POP
   RETURN

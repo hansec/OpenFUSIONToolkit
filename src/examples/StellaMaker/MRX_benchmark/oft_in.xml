@@ -1,0 +1,28 @@
+<oft>
+  <xmhd>
+    <pre type="block_schur">
+      <schur_type>lower</schur_type>
+      <sv_scale>1.0</sv_scale>
+      <b_pre>
+        <solver type="lu">
+          <package>strumpack</package>
+          <row_perm>F</row_perm>
+          <single_prec>T</single_prec>
+          <strumpack>
+            <comp_type>none</comp_type>
+          </strumpack>
+        </solver>
+      </b_pre>
+      <v_pre>
+        <solver type="lu">
+          <package>strumpack</package>
+          <row_perm>F</row_perm>
+          <single_prec>T</single_prec>
+          <strumpack>
+            <comp_type>none</comp_type>
+          </strumpack>
+        </solver>
+      </v_pre>
+    </pre>
+  </xmhd>
+</oft>

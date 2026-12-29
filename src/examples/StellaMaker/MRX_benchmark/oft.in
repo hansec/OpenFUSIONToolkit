@@ -1,0 +1,90 @@
+&runtime_options
+ ppn=1
+ debug=0
+/
+&mesh_options
+ meshname='w7x_mrx'
+ cad_type=0
+ nlevels=1
+ nbase=1
+ grid_order=2
+/
+&native_mesh_options
+ filename='w7x_eim_b10_hex_h1_720.h5'
+ reflect=F
+ ref_periodic=T
+/
+&xmhd_options
+ xmhd_jcb=T
+ xmhd_advec=F
+ xmhd_adv_den=F
+ xmhd_adv_temp=F
+ xmhd_hall=F
+ xmhd_ohmic=F
+ xmhd_visc_heat=F
+ xmhd_brag=F
+ xmhd_upwind=F
+ xmhd_therm_equil=F
+ xmhd_mfnk=T
+ xmhd_diss_centered=T
+ xmhd_si=0.25
+ xmhd_si_sound=0.0
+ ew_forcing=T
+ ew_eta_max=0.35
+ bbc='bc'
+ vbc='all'
+ nbc='n'
+ tbc='d'
+ visc_type='kin'
+ mu_ion=200.0
+ dt=0.002
+ eta=1.0
+ eta_temp=-1.0
+ nu_visc=150.0
+ nu_par=-1.0
+ lin_tol=1.e-8
+ lin_rtol=1.e-10
+ nl_tol=1.e-7
+ gmres_ninner=100
+ gmres_maxits=250
+ xmhd_prefreq=20
+ nl_update=8
+ xmhd_nparts=1,1,1
+/
+&stellamaker_options
+ order=2
+ nfp=5
+ flux=2.10706
+ vac_R0=5.9685
+ vac_Z0=0.0
+ ns=100
+ ntr=60
+ nfp_trace=200
+ trace_phi_frac=0.0
+ prof_type=2
+ n0=1.0e20
+ n_edge=1.0e19
+ T0=1948.9
+ T_edge=100.0
+ perp_ratio=1.0e-5
+ tracer_core_cut=0.0
+ profile_mode='tracer_lcfs'
+ n_outer=6
+ nsteps_first=4
+ nsteps_inner=4
+ dt_relax=0.002
+ dt_max=0.006
+ ser_factor=1.3
+ divclean_freq=2
+ dB_tol=1.0e-5
+ use_psi_profile=T
+ ext_prof_on_psi=T
+ write_poinc=T
+ write_poinc_p=T
+ vmec_init_file=''
+ ext_p_file=''
+ ext_lam_file=''
+ restart_file=''
+ save_file='w7x_eim_b10.h5'
+ out_prefix='w7x_eim_b10'
+/

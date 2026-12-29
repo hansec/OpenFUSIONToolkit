@@ -1,0 +1,12 @@
+<oft>
+  <xmhd>
+    <pre type="lu">
+      <package>strumpack</package>
+      <row_perm>F</row_perm>
+      <single_prec>T</single_prec>
+      <strumpack>
+        <comp_type>none</comp_type>
+      </strumpack>
+    </pre>
+  </xmhd>
+</oft>

@@ -109,9 +109,46 @@ TYPE, EXTENDS(fem_interp) :: tok_seed_interp
 CONTAINS
   PROCEDURE :: interp => tok_seed_interp_apply
 END TYPE tok_seed_interp
+!------------------------------------------------------------------------------
+!> Axisymmetric 2D (R, Z) bilinear magnetic-field interpolator for TokaMaker init
+!------------------------------------------------------------------------------
+TYPE, EXTENDS(fem_interp) :: tok2d_field_interp
+  INTEGER(i4) :: nr = 0
+  INTEGER(i4) :: nz = 0
+  INTEGER(i4) :: taxis = 1
+  REAL(r8) :: R_min = 0.0_r8
+  REAL(r8) :: R_max = 1.0_r8
+  REAL(r8) :: Z_min = -1.0_r8
+  REAL(r8) :: Z_max = 1.0_r8
+  REAL(r8), ALLOCATABLE :: BR(:,:)
+  REAL(r8), ALLOCATABLE :: Bphi(:,:)
+  REAL(r8), ALLOCATABLE :: BZ(:,:)
+CONTAINS
+  PROCEDURE :: interp => tok2d_field_interp_apply
+END TYPE tok2d_field_interp
+!------------------------------------------------------------------------------
+!> Periodic 3D (R, Z, phi) trilinear magnetic-field interpolator for VMEC init
+!------------------------------------------------------------------------------
+TYPE, EXTENDS(fem_interp) :: vmec3d_field_interp
+  INTEGER(i4) :: nfp = 1
+  INTEGER(i4) :: nr = 0
+  INTEGER(i4) :: nz = 0
+  INTEGER(i4) :: nphi = 0
+  INTEGER(i4) :: taxis = 1
+  REAL(r8) :: R_min = 0.0_r8
+  REAL(r8) :: R_max = 1.0_r8
+  REAL(r8) :: Z_min = -1.0_r8
+  REAL(r8) :: Z_max = 1.0_r8
+  REAL(r8), ALLOCATABLE :: BR(:,:,:)
+  REAL(r8), ALLOCATABLE :: Bphi(:,:,:)
+  REAL(r8), ALLOCATABLE :: BZ(:,:,:)
+CONTAINS
+  PROCEDURE :: interp => vmec3d_field_interp_apply
+END TYPE vmec3d_field_interp
 !---
 PUBLIC :: freeb_load_coils, freeb_eval_Bcoil, freeb_init_vacuum, freeb_level2_update, &
-  freeb_project_to_vlag, freeb_level2_update_vlag, freeb_project_eta, freeb_add_tokamak_seed, freeb_delete
+  freeb_project_to_vlag, freeb_level2_update_vlag, freeb_project_eta, freeb_add_tokamak_seed, &
+  freeb_add_tok2d, freeb_init_vmec3d, freeb_delete
 CONTAINS
 !------------------------------------------------------------------------------
 !> Quintic C^2 smoothstep on [0, 1]
@@ -762,6 +799,309 @@ CALL rhs%delete(); DEALLOCATE(rhs)
 CALL B_seed%delete(); DEALLOCATE(B_seed)
 DEBUG_STACK_POP
 END SUBROUTINE freeb_add_tokamak_seed
+!------------------------------------------------------------------------------
+!> Evaluate bilinearly interpolated axisymmetric (BR, Bphi, BZ) field on (R, Z)
+!------------------------------------------------------------------------------
+SUBROUTINE tok2d_field_eval_pt(self, pt, val)
+TYPE(tok2d_field_interp), INTENT(in) :: self
+REAL(r8), INTENT(in) :: pt(3)
+REAL(r8), INTENT(out) :: val(3)
+INTEGER(i4) :: ir, iz
+REAL(r8) :: R, phi, Z, fr, fz, wr, wz, BR, Bphi, BZ, cph, sph
+CALL equil_cyl_coords(pt, self%taxis, R, phi, Z)
+fr = (R - self%R_min) / MAX(self%R_max - self%R_min, 1.0d-12) * REAL(self%nr - 1, r8)
+fz = (Z - self%Z_min) / MAX(self%Z_max - self%Z_min, 1.0d-12) * REAL(self%nz - 1, r8)
+fr = MIN(MAX(fr, 0.0_r8), REAL(self%nr - 1, r8) - 1.0d-12)
+fz = MIN(MAX(fz, 0.0_r8), REAL(self%nz - 1, r8) - 1.0d-12)
+ir = INT(fr, i4) + 1
+iz = INT(fz, i4) + 1
+wr = fr - REAL(ir - 1, r8)
+wz = fz - REAL(iz - 1, r8)
+BR = (1.0_r8 - wr)*(1.0_r8 - wz)*self%BR(ir, iz) + wr*(1.0_r8 - wz)*self%BR(ir+1, iz) &
+   + (1.0_r8 - wr)*wz*self%BR(ir, iz+1) + wr*wz*self%BR(ir+1, iz+1)
+Bphi = (1.0_r8 - wr)*(1.0_r8 - wz)*self%Bphi(ir, iz) + wr*(1.0_r8 - wz)*self%Bphi(ir+1, iz) &
+     + (1.0_r8 - wr)*wz*self%Bphi(ir, iz+1) + wr*wz*self%Bphi(ir+1, iz+1)
+BZ = (1.0_r8 - wr)*(1.0_r8 - wz)*self%BZ(ir, iz) + wr*(1.0_r8 - wz)*self%BZ(ir+1, iz) &
+   + (1.0_r8 - wr)*wz*self%BZ(ir, iz+1) + wr*wz*self%BZ(ir+1, iz+1)
+cph = COS(phi); sph = SIN(phi)
+SELECT CASE(self%taxis)
+  CASE(1) ! (x,y,z) = (Z, R cos phi, R sin phi); e_phi = (0, -sin phi, cos phi)
+    val = (/ BZ, BR*cph - Bphi*sph, BR*sph + Bphi*cph /)
+  CASE(2)
+    val = (/ BR*sph + Bphi*cph, BZ, BR*cph - Bphi*sph /)
+  CASE DEFAULT
+    val = (/ BR*cph - Bphi*sph, BR*sph + Bphi*cph, BZ /)
+END SELECT
+END SUBROUTINE tok2d_field_eval_pt
+!------------------------------------------------------------------------------
+!> FEM interpolator callback for axisymmetric 2D TokaMaker field
+!------------------------------------------------------------------------------
+SUBROUTINE tok2d_field_interp_apply(self, cell, f, gop, val)
+CLASS(tok2d_field_interp), INTENT(inout) :: self
+INTEGER(i4), INTENT(in) :: cell
+REAL(r8), INTENT(in) :: f(:)
+REAL(r8), INTENT(in) :: gop(3,4)
+REAL(r8), INTENT(out) :: val(:)
+REAL(r8) :: pt(3)
+pt = self%mesh%log2phys(cell, f)
+CALL tok2d_field_eval_pt(self, pt, val)
+END SUBROUTINE tok2d_field_interp_apply
+!------------------------------------------------------------------------------
+!> Add a divergence-free L2-projected 2D axisymmetric (BR, Bphi, BZ) equilibrium
+!! plasma field from a regular (R, Z) table onto B_vec (preserving any 3D vacuum
+!! coil perturbation already in B_vec)
+!------------------------------------------------------------------------------
+SUBROUTINE freeb_add_tok2d(fb, ml_mesh, ml_hcurl_grad, ml_h1grad, B_vec, filename, keep_coil_bn)
+TYPE(freeb_state), INTENT(inout) :: fb
+TYPE(multigrid_mesh), INTENT(inout) :: ml_mesh
+TYPE(oft_ml_fem_comp_type), TARGET, INTENT(inout) :: ml_hcurl_grad
+TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ml_h1grad
+CLASS(oft_vector), INTENT(inout) :: B_vec
+CHARACTER(LEN=*), INTENT(in) :: filename
+LOGICAL, OPTIONAL, INTENT(in) :: keep_coil_bn
+INTEGER(i4) :: io_unit, ir, iz, q, nr, nz, ios
+LOGICAL :: keep_bn
+REAL(r8) :: R_min, R_max, Z_min, Z_max, rhs_norm, Badd_pt(3)
+REAL(r8), ALLOCATABLE :: Bn_new(:)
+CLASS(oft_vector), POINTER :: rhs, B_add, bnorm_init
+CLASS(oft_matrix), POINTER :: mop
+CLASS(oft_solver), POINTER :: cg_sol, diag_pre
+TYPE(tok2d_field_interp) :: t2d_fe
+TYPE(oft_hcurl_grad_divout) :: add_divout
+DEBUG_STACK_PUSH
+keep_bn = .FALSE.
+IF(PRESENT(keep_coil_bn))keep_bn = keep_coil_bn
+OPEN(NEWUNIT=io_unit, FILE=TRIM(filename), STATUS='OLD', ACTION='READ', IOSTAT=ios)
+IF(ios /= 0)CALL oft_abort('Could not open tok2d_init_file', 'freeb_add_tok2d', __FILE__)
+READ(io_unit, *, IOSTAT=ios) nr, nz, R_min, R_max, Z_min, Z_max
+IF(ios /= 0 .OR. nr < 2 .OR. nz < 2)CALL oft_abort('Invalid header in tok2d_init_file', 'freeb_add_tok2d', __FILE__)
+t2d_fe%nr = nr; t2d_fe%nz = nz; t2d_fe%taxis = fb%taxis
+t2d_fe%R_min = R_min; t2d_fe%R_max = R_max
+t2d_fe%Z_min = Z_min; t2d_fe%Z_max = Z_max
+ALLOCATE(t2d_fe%BR(nr, nz), t2d_fe%Bphi(nr, nz), t2d_fe%BZ(nr, nz))
+DO ir = 1, nr
+  DO iz = 1, nz
+    READ(io_unit, *, IOSTAT=ios) t2d_fe%BR(ir, iz), t2d_fe%Bphi(ir, iz), t2d_fe%BZ(ir, iz)
+    IF(ios /= 0)CALL oft_abort('Truncated tok2d_init_file', 'freeb_add_tok2d', __FILE__)
+  END DO
+END DO
+CLOSE(io_unit)
+NULLIFY(rhs, B_add, bnorm_init, mop, cg_sol, diag_pre)
+t2d_fe%mesh => ml_mesh%mesh
+CALL ml_hcurl_grad%vec_create(rhs)
+CALL ml_hcurl_grad%vec_create(B_add)
+CALL oft_hcurl_grad_project(ml_hcurl_grad%current_level, t2d_fe, rhs)
+rhs_norm = SQRT(MAX(rhs%dot(rhs), 0.0_r8))
+IF(rhs_norm > 1.0d-30)THEN
+  CALL hcurl_grad_getmop(ml_hcurl_grad%current_level, mop, 'none')
+  CALL create_cg_solver(cg_sol)
+  CALL create_diag_pre(diag_pre)
+  cg_sol%A => mop
+  cg_sol%pre => diag_pre
+  diag_pre%A => mop
+  cg_sol%its = 800
+  cg_sol%atol = MAX(1.0d-12 * rhs_norm, 1.0d-20)
+  cg_sol%rtol = 1.0d-11
+  cg_sol%pm = .FALSE.
+  CALL B_add%set(0.0_r8)
+  CALL cg_sol%apply(B_add, rhs)
+  CALL B_vec%add(1.0_r8, 1.0_r8, B_add)
+  IF(.NOT.keep_bn)THEN
+    ALLOCATE(Bn_new(MAX(fb%nqb, 1)))
+    DO q = 1, fb%nqb
+      CALL tok2d_field_eval_pt(t2d_fe, fb%pt_b(:, q), Badd_pt)
+      Bn_new(q) = fb%Bn_target(q) + DOT_PRODUCT(Badd_pt, fb%norm_b(:, q))
+    END DO
+    fb%Bn_target = Bn_new
+    DEALLOCATE(Bn_new)
+  END IF
+  CALL ml_h1grad%vec_create(bnorm_init)
+  CALL assemble_h1_bnorm(fb, ml_h1grad, fb%Bn_target, bnorm_init)
+  CALL add_divout%setup(ml_hcurl_grad, 'grnd')
+  add_divout%pm = .FALSE.
+  CALL ml_h1grad%vec_create(add_divout%bnorm)
+  CALL add_divout%bnorm%add(0.0_r8, 1.0_r8, bnorm_init)
+  CALL add_divout%apply(B_vec)
+  CALL add_divout%delete()
+  CALL bnorm_init%delete(); DEALLOCATE(bnorm_init)
+  CALL cg_sol%delete(); DEALLOCATE(cg_sol)
+  CALL diag_pre%delete(); DEALLOCATE(diag_pre)
+  CALL mop%delete(); DEALLOCATE(mop)
+  IF(oft_env%head_proc)WRITE(*,'(2A,I4,A,I4)') &
+    'Added divergence-free 2D TokaMaker field from ', TRIM(filename), nr, 'x', nz
+END IF
+CALL rhs%delete(); DEALLOCATE(rhs)
+CALL B_add%delete(); DEALLOCATE(B_add)
+DEALLOCATE(t2d_fe%BR, t2d_fe%Bphi, t2d_fe%BZ)
+DEBUG_STACK_POP
+END SUBROUTINE freeb_add_tok2d
+!------------------------------------------------------------------------------
+!> Evaluate trilinearly interpolated periodic 3D (BR, Bphi, BZ) field on (R, Z, phi)
+!------------------------------------------------------------------------------
+SUBROUTINE vmec3d_field_eval_pt(self, pt, val)
+TYPE(vmec3d_field_interp), INTENT(in) :: self
+REAL(r8), INTENT(in) :: pt(3)
+REAL(r8), INTENT(out) :: val(3)
+INTEGER(i4) :: ir, iz, ip0, ip1
+REAL(r8) :: R, phi, Z, dphi_per, phi_mod, fr, fz, fp, wr, wz, wp
+REAL(r8) :: w00, w10, w01, w11, br0, br1, bp0, bp1, bz0, bz1
+REAL(r8) :: BR, Bphi, BZ, cph, sph
+CALL equil_cyl_coords(pt, self%taxis, R, phi, Z)
+dphi_per = 2.0_r8 * pi / REAL(MAX(self%nfp, 1), r8)
+phi_mod = MODULO(phi, dphi_per)
+fr = (R - self%R_min) / MAX(self%R_max - self%R_min, 1.0d-12) * REAL(self%nr - 1, r8)
+fz = (Z - self%Z_min) / MAX(self%Z_max - self%Z_min, 1.0d-12) * REAL(self%nz - 1, r8)
+fp = (phi_mod / dphi_per) * REAL(self%nphi, r8)
+fr = MIN(MAX(fr, 0.0_r8), REAL(self%nr - 1, r8) - 1.0d-12)
+fz = MIN(MAX(fz, 0.0_r8), REAL(self%nz - 1, r8) - 1.0d-12)
+ir = INT(fr, i4) + 1
+iz = INT(fz, i4) + 1
+ip0 = MODULO(INT(FLOOR(fp), i4), self%nphi) + 1
+ip1 = MODULO(ip0, self%nphi) + 1
+wr = fr - REAL(ir - 1, r8)
+wz = fz - REAL(iz - 1, r8)
+wp = fp - REAL(FLOOR(fp), r8)
+w00 = (1.0_r8 - wr) * (1.0_r8 - wz)
+w10 = wr * (1.0_r8 - wz)
+w01 = (1.0_r8 - wr) * wz
+w11 = wr * wz
+br0 = w00*self%BR(ir,iz,ip0) + w10*self%BR(ir+1,iz,ip0) + w01*self%BR(ir,iz+1,ip0) + w11*self%BR(ir+1,iz+1,ip0)
+br1 = w00*self%BR(ir,iz,ip1) + w10*self%BR(ir+1,iz,ip1) + w01*self%BR(ir,iz+1,ip1) + w11*self%BR(ir+1,iz+1,ip1)
+bp0 = w00*self%Bphi(ir,iz,ip0) + w10*self%Bphi(ir+1,iz,ip0) + w01*self%Bphi(ir,iz+1,ip0) + w11*self%Bphi(ir+1,iz+1,ip0)
+bp1 = w00*self%Bphi(ir,iz,ip1) + w10*self%Bphi(ir+1,iz,ip1) + w01*self%Bphi(ir,iz+1,ip1) + w11*self%Bphi(ir+1,iz+1,ip1)
+bz0 = w00*self%BZ(ir,iz,ip0) + w10*self%BZ(ir+1,iz,ip0) + w01*self%BZ(ir,iz+1,ip0) + w11*self%BZ(ir+1,iz+1,ip0)
+bz1 = w00*self%BZ(ir,iz,ip1) + w10*self%BZ(ir+1,iz,ip1) + w01*self%BZ(ir,iz+1,ip1) + w11*self%BZ(ir+1,iz+1,ip1)
+BR   = (1.0_r8 - wp)*br0 + wp*br1
+Bphi = (1.0_r8 - wp)*bp0 + wp*bp1
+BZ   = (1.0_r8 - wp)*bz0 + wp*bz1
+cph = COS(phi); sph = SIN(phi)
+SELECT CASE(self%taxis)
+  CASE(1) ! (x,y,z) = (Z, R cos phi, R sin phi); e_phi = (0, -sin phi, cos phi)
+    val = (/ BZ, BR*cph - Bphi*sph, BR*sph + Bphi*cph /)
+  CASE(2)
+    val = (/ BR*sph + Bphi*cph, BZ, BR*cph - Bphi*sph /)
+  CASE DEFAULT
+    val = (/ BR*cph - Bphi*sph, BR*sph + Bphi*cph, BZ /)
+END SELECT
+END SUBROUTINE vmec3d_field_eval_pt
+!------------------------------------------------------------------------------
+!> FEM interpolator callback for periodic 3D VMEC equilibrium magnetic field
+!------------------------------------------------------------------------------
+SUBROUTINE vmec3d_field_interp_apply(self, cell, f, gop, val)
+CLASS(vmec3d_field_interp), INTENT(inout) :: self
+INTEGER(i4), INTENT(in) :: cell
+REAL(r8), INTENT(in) :: f(:)
+REAL(r8), INTENT(in) :: gop(3,4)
+REAL(r8), INTENT(out) :: val(:)
+REAL(r8) :: pt(3)
+pt = self%mesh%log2phys(cell, f)
+CALL vmec3d_field_eval_pt(self, pt, val)
+END SUBROUTINE vmec3d_field_interp_apply
+!------------------------------------------------------------------------------
+!> Initialize B_vec on a fixed-boundary periodic domain from a precomputed 3D
+!! VMEC field binary grid via exact divergence-free L2 projection onto
+!! H(curl)+grad(H^1) with zero normal boundary flux (B . n = 0)
+!------------------------------------------------------------------------------
+SUBROUTINE freeb_init_vmec3d(ml_mesh, ml_hcurl_grad, ml_h1grad, B_vec, filename, &
+    taxis, rel_proj_err)
+TYPE(multigrid_mesh), INTENT(inout) :: ml_mesh
+TYPE(oft_ml_fem_comp_type), TARGET, INTENT(inout) :: ml_hcurl_grad
+TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ml_h1grad
+CLASS(oft_vector), TARGET, INTENT(inout) :: B_vec
+CHARACTER(LEN=*), INTENT(in) :: filename
+INTEGER(i4), OPTIONAL, INTENT(in) :: taxis
+REAL(r8), OPTIONAL, INTENT(out) :: rel_proj_err
+INTEGER(i4) :: io_unit, ios, nfp, nr, nz, nphi, i, m, qord, ierr
+REAL(r8) :: R_min, R_max, Z_min, Z_max, rhs_norm, vol, det, goptmp(3,4)
+REAL(r8) :: b_ref(3), b_fe_val(3), err_loc(2), err_glob(2), proj_err
+LOGICAL :: curved
+CLASS(oft_mesh), POINTER :: mesh
+CLASS(oft_vector), POINTER :: rhs
+CLASS(oft_matrix), POINTER :: mop
+CLASS(oft_solver), POINTER :: cg_sol, diag_pre
+TYPE(oft_quad_type) :: vquad
+TYPE(vmec3d_field_interp) :: v3d_fe
+TYPE(oft_hcurl_grad_rinterp) :: B_fe
+TYPE(oft_hcurl_grad_divout) :: init_divout
+DEBUG_STACK_PUSH
+OPEN(NEWUNIT=io_unit, FILE=TRIM(filename), STATUS='OLD', ACTION='READ', &
+  ACCESS='STREAM', FORM='UNFORMATTED', IOSTAT=ios)
+IF(ios /= 0)CALL oft_abort('Could not open vmec_init_file', 'freeb_init_vmec3d', __FILE__)
+READ(io_unit, IOSTAT=ios) nfp, nr, nz, nphi, R_min, R_max, Z_min, Z_max
+IF(ios /= 0 .OR. nr < 2 .OR. nz < 2 .OR. nphi < 2) &
+  CALL oft_abort('Invalid header in vmec_init_file', 'freeb_init_vmec3d', __FILE__)
+v3d_fe%nfp = nfp; v3d_fe%nr = nr; v3d_fe%nz = nz; v3d_fe%nphi = nphi
+v3d_fe%taxis = 1
+IF(PRESENT(taxis))v3d_fe%taxis = taxis
+v3d_fe%R_min = R_min; v3d_fe%R_max = R_max
+v3d_fe%Z_min = Z_min; v3d_fe%Z_max = Z_max
+ALLOCATE(v3d_fe%BR(nr, nz, nphi), v3d_fe%Bphi(nr, nz, nphi), v3d_fe%BZ(nr, nz, nphi))
+READ(io_unit, IOSTAT=ios) v3d_fe%BR
+IF(ios == 0)READ(io_unit, IOSTAT=ios) v3d_fe%Bphi
+IF(ios == 0)READ(io_unit, IOSTAT=ios) v3d_fe%BZ
+CLOSE(io_unit)
+IF(ios /= 0)CALL oft_abort('Truncated vmec_init_file', 'freeb_init_vmec3d', __FILE__)
+mesh => ml_mesh%mesh
+v3d_fe%mesh => mesh
+NULLIFY(rhs, mop, cg_sol, diag_pre)
+CALL ml_hcurl_grad%vec_create(rhs)
+CALL oft_hcurl_grad_project(ml_hcurl_grad%current_level, v3d_fe, rhs)
+rhs_norm = SQRT(MAX(rhs%dot(rhs), 0.0_r8))
+IF(rhs_norm <= 1.0d-30)CALL oft_abort('Zero VMEC projection RHS', 'freeb_init_vmec3d', __FILE__)
+CALL hcurl_grad_getmop(ml_hcurl_grad%current_level, mop, 'none')
+CALL create_cg_solver(cg_sol)
+CALL create_diag_pre(diag_pre)
+cg_sol%A => mop
+cg_sol%pre => diag_pre
+diag_pre%A => mop
+cg_sol%its = 800
+cg_sol%atol = MAX(1.0d-12 * rhs_norm, 1.0d-20)
+cg_sol%rtol = 1.0d-11
+cg_sol%pm = .FALSE.
+CALL B_vec%set(0.0_r8)
+CALL cg_sol%apply(B_vec, rhs)
+!--- Exact divergence-free and B.n = 0 projection in H(curl)+grad(H^1)
+CALL init_divout%setup(ml_hcurl_grad, 'grnd')
+init_divout%pm = .FALSE.
+CALL init_divout%apply(B_vec)
+CALL init_divout%delete()
+!--- Measure exact k=0 L2 projection error ||B_0 - B_VMEC|| / ||B_VMEC||
+B_fe%u => B_vec
+CALL B_fe%setup(ml_hcurl_grad%current_level)
+qord = MIN(2 * ml_h1grad%current_level%order, 8_i4)
+CALL mesh%quad_rule(qord, vquad)
+err_loc = 0.0_r8
+DO i = 1, mesh%nc
+  curved = cell_is_curved(mesh, i)
+  IF(.NOT.curved)CALL mesh%jacobian(i, vquad%pts(:, 1), goptmp, vol)
+  DO m = 1, vquad%np
+    IF(curved)CALL mesh%jacobian(i, vquad%pts(:, m), goptmp, vol)
+    det = vol * vquad%wts(m)
+    CALL v3d_fe%interp(i, vquad%pts(:, m), goptmp, b_ref)
+    CALL B_fe%interp(i, vquad%pts(:, m), goptmp, b_fe_val)
+    err_loc(1) = err_loc(1) + SUM((b_fe_val - b_ref)**2) * det
+    err_loc(2) = err_loc(2) + SUM(b_ref**2) * det
+  END DO
+END DO
+CALL vquad%delete()
+CALL B_fe%delete()
+#ifdef HAVE_MPI
+CALL MPI_ALLREDUCE(err_loc, err_glob, 2, OFT_MPI_R8, MPI_SUM, oft_env%COMM, ierr)
+#else
+err_glob = err_loc
+#endif
+proj_err = SQRT(err_glob(1) / MAX(err_glob(2), 1.0d-30))
+IF(PRESENT(rel_proj_err))rel_proj_err = proj_err
+IF(oft_env%head_proc)WRITE(*,'(2A,I4,A,I4,A,I4,A,ES10.3)') &
+  'Initialized divergence-free 3D VMEC field from ', TRIM(filename), &
+  nr, 'x', nz, 'x', nphi, '  rel_L2_err=', proj_err
+CALL cg_sol%delete(); DEALLOCATE(cg_sol)
+CALL diag_pre%delete(); DEALLOCATE(diag_pre)
+CALL mop%delete(); DEALLOCATE(mop)
+CALL rhs%delete(); DEALLOCATE(rhs)
+DEALLOCATE(v3d_fe%BR, v3d_fe%Bphi, v3d_fe%BZ)
+DEBUG_STACK_POP
+END SUBROUTINE freeb_init_vmec3d
 !------------------------------------------------------------------------------
 !> Level-2 open free-boundary update: 3D multi-period plasma Biot-Savart normal
 !! field update + toroidal circulation image elimination + harmonic Neumann lift
