@@ -81,6 +81,21 @@ TYPE :: tw_hodlr_dev
   TYPE(tw_dev_vec) :: bbuf !< Results of products with arrays
 END TYPE tw_hodlr_dev
 !---------------------------------------------------------------------------------
+!> Data for a block-Jacobi preconditioner on the GPU, see @ref rbjprecond_dev_setup
+!---------------------------------------------------------------------------------
+TYPE :: tw_hodlr_pre_dev
+  LOGICAL :: ready = .FALSE. !< Data of the current blocks was set up?
+  LOGICAL :: coarse_ready = .FALSE. !< Data of the current coarse space was set up?
+  LOGICAL :: failed = .FALSE. !< Preconditioner does not fit in GPU memory?
+  TYPE(tw_block_vals) :: vals !< Values of the inverted blocks
+  TYPE(tw_block_vals) :: jvals !< Values of the interior-interface coupling and inverse Schur complement (junction models)
+  TYPE(tw_block_vals) :: cvals !< Values of the coarse space (two-level preconditioner)
+  TYPE(tw_block_prod) :: prod !< Product with the inverted blocks
+  TYPE(tw_block_prod) :: jprod !< Interface correction (junction models)
+  TYPE(tw_block_prod) :: cprod(3) !< Balancing correction (two-level preconditioner), see @ref rbjprecond_dev_coarse
+  TYPE(tw_dev_vec) :: buf !< Projected residual and coarse solution (two-level preconditioner)
+END TYPE tw_hodlr_pre_dev
+!---------------------------------------------------------------------------------
 !> Needs docs
 !---------------------------------------------------------------------------------
 type, extends(oft_noop_matrix) :: oft_tw_hodlr_op
@@ -147,9 +162,9 @@ end type oft_tw_hodlr_op
 !> Needs docs
 !------------------------------------------------------------------------------
 TYPE :: cmat_container
-  COMPLEX(c8), POINTER, DIMENSION(:,:) :: M => NULL() !< Double precision matrix
-  COMPLEX(c4), POINTER, DIMENSION(:,:) :: M4 => NULL() !< Single precision matrix
-  COMPLEX(c8), POINTER, DIMENSION(:,:) :: W => NULL() !< Interior-interface coupling \f$ G_{II}^{-1} G_{IF} \f$ (junction models)
+  COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: M => NULL() !< Double precision matrix
+  COMPLEX(c4), POINTER, CONTIGUOUS, DIMENSION(:,:) :: M4 => NULL() !< Single precision matrix
+  COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: W => NULL() !< Interior-interface coupling \f$ G_{II}^{-1} G_{IF} \f$ (junction models)
 END TYPE
 !------------------------------------------------------------------------------
 !> Complex block-Jacobi preconditioner for ThinCurr HODLR matrices
@@ -162,7 +177,8 @@ TYPE, PUBLIC, EXTENDS(oft_csolver) :: oft_tw_hodlr_bjpre
   TYPE(oft_tw_hodlr_op), POINTER :: mf_obj => NULL()
   TYPE(oft_native_matrix), POINTER :: Rmat => NULL()
   TYPE(cmat_container), POINTER, DIMENSION(:) :: inverse_mats => NULL()
-  COMPLEX(c8), POINTER, DIMENSION(:,:) :: sinv => NULL() !< Inverse of the interface Schur complement (junction models)
+  COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: sinv => NULL() !< Inverse of the interface Schur complement (junction models)
+  TYPE(tw_hodlr_pre_dev) :: dev !< Data for the GPU
 CONTAINS
   !> Solve system
   PROCEDURE :: apply => bjprecond_apply
@@ -173,9 +189,9 @@ END TYPE oft_tw_hodlr_bjpre
 !> Needs docs
 !------------------------------------------------------------------------------
 TYPE :: rmat_container
-  REAL(r8), POINTER, DIMENSION(:,:) :: M => NULL() !< Double precision matrix
-  REAL(r4), POINTER, DIMENSION(:,:) :: M4 => NULL() !< Single precision matrix
-  REAL(r8), POINTER, DIMENSION(:,:) :: W => NULL() !< Interior-interface coupling \f$ G_{II}^{-1} G_{IF} \f$ (junction models)
+  REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: M => NULL() !< Double precision matrix
+  REAL(r4), POINTER, CONTIGUOUS, DIMENSION(:,:) :: M4 => NULL() !< Single precision matrix
+  REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: W => NULL() !< Interior-interface coupling \f$ G_{II}^{-1} G_{IF} \f$ (junction models)
 END TYPE
 !------------------------------------------------------------------------------
 !> Real block-Jacobi preconditioner for ThinCurr HODLR matrices
@@ -187,16 +203,17 @@ TYPE, PUBLIC, EXTENDS(oft_solver) :: oft_tw_hodlr_rbjpre
   REAL(r8) :: coarse_alpha = 0.d0 !< `alpha` of the operator the coarse space was built for
   REAL(r8) :: coarse_beta = 0.d0 !< `beta` of the operator the coarse space was built for
   REAL(r8), POINTER, DIMENSION(:,:) :: z_glob => NULL() !< Global vectors to add to the coarse space [nelems,:] (optional, not owned)
-  REAL(r8), POINTER, DIMENSION(:,:) :: z => NULL() !< Coarse vectors, smoothed and orthonormal (first `nz` columns) [nelems,>=nz]
-  REAL(r8), POINTER, DIMENSION(:,:) :: az => NULL() !< Products A Z of the coarse vectors [nelems,nz]
-  REAL(r8), POINTER, DIMENSION(:,:) :: einv => NULL() !< \f$ (Z^T A Z)^{-1} \f$
+  REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: z => NULL() !< Coarse vectors, smoothed and orthonormal (first `nz` columns) [nelems,>=nz]
+  REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: az => NULL() !< Products A Z of the coarse vectors [nelems,nz]
+  REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: einv => NULL() !< \f$ (Z^T A Z)^{-1} \f$
   REAL(r8) :: alpha = 1.d0
   REAL(r8) :: beta = 1.d0
   REAL(r8) :: times = 0.d0
   TYPE(oft_tw_hodlr_op), POINTER :: mf_obj => NULL()
   TYPE(oft_native_matrix), POINTER :: Rmat => NULL()
   TYPE(rmat_container), POINTER, DIMENSION(:) :: inverse_mats => NULL()
-  REAL(r8), POINTER, DIMENSION(:,:) :: sinv => NULL() !< Inverse of the interface Schur complement (junction models)
+  REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: sinv => NULL() !< Inverse of the interface Schur complement (junction models)
+  TYPE(tw_hodlr_pre_dev) :: dev !< Data for the GPU
 CONTAINS
   !> Solve system
   PROCEDURE :: apply => rbjprecond_apply
@@ -3158,6 +3175,7 @@ IF(junc)THEN
 END IF
 IF(.NOT.ASSOCIATED(self%inverse_mats))ALLOCATE(self%inverse_mats(nb))
 IF(self%refactor)THEN
+  CALL bjprecond_dev_release(self)
   IF(junc)THEN
     IF(ASSOCIATED(self%sinv))DEALLOCATE(self%sinv)
     ALLOCATE(self%sinv(nface,nface))
@@ -3240,6 +3258,10 @@ IF(self%refactor)THEN
     IF(info/=0)CALL oft_abort("Junction interface inversion failed","bjprecond_apply",__FILE__)
   END IF
   self%refactor=.FALSE.
+END IF
+IF(bjprecond_dev_apply(self,u,g))THEN
+  DEBUG_STACK_POP
+  RETURN
 END IF
 !
 NULLIFY(utmp,gtmp)
@@ -3499,6 +3521,8 @@ class(oft_tw_hodlr_bjpre), intent(inout) :: self
 LOGICAL, optional, intent(in) :: propogate !< Update matrix non-zero pattern? (optional)
 INTEGER(i4) :: i
 DEBUG_STACK_PUSH
+CALL bjprecond_dev_release(self)
+self%dev%failed=.FALSE.
 !---Destroy local solvers
 IF(ASSOCIATED(self%inverse_mats))THEN
   DO i=1,SIZE(self%inverse_mats)
@@ -3563,6 +3587,7 @@ IF(junc)THEN
 END IF
 IF(.NOT.ASSOCIATED(self%inverse_mats))ALLOCATE(self%inverse_mats(nb))
 IF(self%refactor)THEN
+  CALL rbjprecond_dev_release(self)
   IF(junc)THEN
     IF(ASSOCIATED(self%sinv))DEALLOCATE(self%sinv)
     ALLOCATE(self%sinv(nface,nface))
@@ -3652,6 +3677,10 @@ IF(self%refactor)THEN
       CALL rbjprecond_coarse_setup(self)
   END IF
   self%refactor=.FALSE.
+END IF
+IF(rbjprecond_dev_apply(self,u,g))THEN
+  DEBUG_STACK_POP
+  RETURN
 END IF
 !
 NULLIFY(utmp,gtmp)
@@ -4155,6 +4184,7 @@ ne=tw_nelems_exp(tw)
 nunit=tw%nholes+tw%n_vcoils
 nglob=0
 IF(ASSOCIATED(self%z_glob))nglob=SIZE(self%z_glob,DIM=2)
+CALL rbjprecond_dev_release_coarse(self)
 IF(ASSOCIATED(self%z))DEALLOCATE(self%z)
 IF(ASSOCIATED(self%az))DEALLOCATE(self%az)
 IF(ASSOCIATED(self%einv))DEALLOCATE(self%einv)
@@ -4333,6 +4363,9 @@ class(oft_tw_hodlr_rbjpre), intent(inout) :: self
 LOGICAL, optional, intent(in) :: propogate !< Update matrix non-zero pattern? (optional)
 INTEGER(i4) :: i
 DEBUG_STACK_PUSH
+CALL rbjprecond_dev_release(self)
+CALL rbjprecond_dev_release_coarse(self)
+self%dev%failed=.FALSE.
 !---Destroy local solvers
 IF(ASSOCIATED(self%inverse_mats))THEN
   DO i=1,SIZE(self%inverse_mats)
@@ -4760,4 +4793,466 @@ DO j0=0,m-1,chunk
 END DO
 done=.TRUE.
 END FUNCTION tw_hodlr_dev_apply_multi
+!------------------------------------------------------------------------------
+!> Set up the product with the inverted blocks of a block-Jacobi preconditioner (without device copies)
+!------------------------------------------------------------------------------
+SUBROUTINE tw_hodlr_pre_prod(op,prod,offsets,nvals)
+CLASS(oft_tw_hodlr_op), INTENT(in) :: op !< HODLR operator
+TYPE(tw_block_prod), INTENT(inout) :: prod !< Product
+INTEGER(i8), INTENT(out) :: offsets(:) !< Position of each block in the packed blocks [ndense+1]
+INTEGER(i8), INTENT(out) :: nvals !< Number of values in all blocks
+INTEGER(i4) :: i,j,n,is,ix
+INTEGER(i4), ALLOCATABLE :: rows(:)
+TYPE(oft_tw_block), POINTER :: blk
+CALL prod%init(op%tw_obj%nelems,1)
+nvals=0
+DO i=1,op%ndense+1
+  offsets(i)=nvals+1
+  IF(ASSOCIATED(op%tw_obj%junc))THEN
+    rows=op%jblocks(i)%cols(1:op%jblocks(i)%nint)
+  ELSE IF(i<=op%ndense)THEN
+    blk=>op%levels(op%dense_blocks(1,i))%blocks(op%dense_blocks(2,i))
+    rows=blk%ielem(1:blk%nelems)
+  ELSE
+    rows=[(op%tw_obj%np_active+j,j=1,op%tw_obj%nholes+op%tw_obj%n_vcoils)]
+  END IF
+  n=SIZE(rows)
+  IF(n==0)CYCLE
+  ix=prod%add_input(rows)
+  is=prod%add_block(1,n,n,n,offsets(i),.FALSE.,ix,1)
+  CALL prod%add_output(is,n,n,rows=rows)
+  nvals=nvals+INT(n,i8)*n
+END DO
+END SUBROUTINE tw_hodlr_pre_prod
+!------------------------------------------------------------------------------
+!> Set up the interface correction of a block-Jacobi preconditioner for junction models (without device copies)
+!!
+!! With the block solution \f$ u_I = G_{II}^{-1} g_I \f$ already in the result, this adds
+!! \f$ u_F = S^{-1} (g_F - \sum_i W_i^T g_{I,i}) \f$ for the interface unknowns and \f$ -W_i u_F \f$ for
+!! the interior unknowns of each block.
+!------------------------------------------------------------------------------
+SUBROUTINE tw_hodlr_pre_jprod(op,prod,offsets,nvals)
+CLASS(oft_tw_hodlr_op), INTENT(in) :: op !< HODLR operator
+TYPE(tw_block_prod), INTENT(inout) :: prod !< Product
+INTEGER(i8), INTENT(out) :: offsets(:) !< Position of W for each block, \f$ S^{-1} \f$, and the value one [ndense+3]
+INTEGER(i8), INTENT(out) :: nvals !< Number of values
+INTEGER(i4) :: i,nb,ni,nf,nface,is,if0,iz0
+INTEGER(i4), ALLOCATABLE :: ix(:),iz(:)
+nb=op%ndense+1
+nface=op%jface_n
+nvals=0
+DO i=1,nb
+  offsets(i)=nvals+1
+  nvals=nvals+INT(op%jblocks(i)%nint,i8)*op%jblocks(i)%nface
+END DO
+offsets(nb+1)=nvals+1
+nvals=nvals+INT(nface,i8)*nface+1
+offsets(nb+2)=nvals
+CALL prod%init(op%tw_obj%nelems,3)
+ALLOCATE(ix(nb),iz(nb))
+!---Interface residual (copy of the entries of g, then the coupling of each block)
+if0=prod%add_coef(1,nface)
+is=prod%add_copy(1,nface,offsets(nb+2),prod%add_input(op%jface(1:nface)))
+CALL prod%add_output(is,nface,1,ix=if0)
+DO i=1,nb
+  ni=op%jblocks(i)%nint
+  nf=op%jblocks(i)%nface
+  IF(ni*nf==0)CYCLE
+  ix(i)=prod%add_input(op%jblocks(i)%cols(1:ni))
+  is=prod%add_block(1,ni,nf,ni,offsets(i),.TRUE.,ix(i),-1)
+  CALL prod%add_output(is,nf,ni,rows=if0+1-op%jblocks(i)%fidx(1:nf))
+END DO
+!---Interface solution, with a copy of the entries for each block in the order it needs them
+is=prod%add_block(2,nface,nface,nface,offsets(nb+1),.FALSE.,if0,1)
+iz0=prod%add_coef(2,nface)
+CALL prod%add_output(is,nface,nface,ix=iz0)
+DO i=1,nb
+  nf=op%jblocks(i)%nface
+  IF(op%jblocks(i)%nint*nf==0)CYCLE
+  iz(i)=prod%add_coef(2,nf)
+  CALL prod%add_output(is,nface,nface,ix=iz(i),sel=op%jblocks(i)%fidx(1:nf))
+END DO
+!---Result
+is=prod%add_copy(3,nface,offsets(nb+2),iz0)
+CALL prod%add_output(is,nface,1,rows=op%jface(1:nface))
+DO i=1,nb
+  ni=op%jblocks(i)%nint
+  nf=op%jblocks(i)%nface
+  IF(ni*nf==0)CYCLE
+  is=prod%add_block(3,ni,nf,ni,offsets(i),.FALSE.,iz(i),-1)
+  CALL prod%add_output(is,ni,nf,rows=op%jblocks(i)%cols(1:ni))
+END DO
+END SUBROUTINE tw_hodlr_pre_jprod
+!------------------------------------------------------------------------------
+!> Pack the inverted blocks into one array and set up products on the GPU (complex)
+!!
+!! Must be called again after the blocks are computed again. As for the inductance matrix
+!! (@ref tw_hodlr_dev_setup) the packed array is the only host copy.
+!------------------------------------------------------------------------------
+SUBROUTINE bjprecond_dev_setup(self)
+CLASS(oft_tw_hodlr_bjpre), INTENT(inout) :: self !< Solver object
+INTEGER(i4) :: i,nb
+INTEGER(i8) :: nvals,njvals,nbytes
+INTEGER(i8), ALLOCATABLE :: offsets(:),joffsets(:)
+LOGICAL :: single,face
+nb=self%mf_obj%ndense+1
+single=self%mf_obj%pre_single
+face=.FALSE.
+IF(ASSOCIATED(self%mf_obj%tw_obj%junc))face=(self%mf_obj%jface_n>0)
+ALLOCATE(offsets(nb),joffsets(nb+2))
+CALL tw_hodlr_pre_prod(self%mf_obj,self%dev%prod,offsets,nvals)
+nbytes=nvals*MERGE(8,16,single)+tw_hodlr_prod_bytes(self%dev%prod)
+njvals=0
+IF(face)THEN
+  CALL tw_hodlr_pre_jprod(self%mf_obj,self%dev%jprod,joffsets,njvals)
+  nbytes=nbytes+njvals*16+tw_hodlr_prod_bytes(self%dev%jprod)
+END IF
+!---Blocks have not been changed yet, so the CPU can still be used if there is not enough memory
+IF(.NOT.tw_hodlr_dev_fits(nbytes,'Block-Jacobi preconditioner'))THEN
+  CALL self%dev%prod%delete()
+  CALL self%dev%jprod%delete()
+  self%dev%failed=.TRUE.
+  RETURN
+END IF
+CALL self%dev%prod%finalize(scaled=single)
+IF(single)THEN
+  ALLOCATE(self%dev%vals%c4(nvals))
+ELSE
+  ALLOCATE(self%dev%vals%c8(nvals))
+END IF
+!$omp parallel do schedule(dynamic,1)
+DO i=1,nb
+  IF(single)THEN
+    IF(ASSOCIATED(self%inverse_mats(i)%M4))CALL tw_hodlr_move_block(self%inverse_mats(i)%M4,self%dev%vals%c4,offsets(i))
+  ELSE
+    IF(ASSOCIATED(self%inverse_mats(i)%M))CALL tw_hodlr_move_block(self%inverse_mats(i)%M,self%dev%vals%c8,offsets(i))
+  END IF
+END DO
+CALL self%dev%vals%setup()
+IF(face)THEN
+  CALL self%dev%jprod%finalize()
+  ALLOCATE(self%dev%jvals%c8(njvals))
+  DO i=1,nb
+    IF(ASSOCIATED(self%inverse_mats(i)%W))CALL tw_hodlr_move_block(self%inverse_mats(i)%W,self%dev%jvals%c8,joffsets(i))
+  END DO
+  CALL tw_hodlr_move_block(self%sinv,self%dev%jvals%c8,joffsets(nb+1))
+  self%dev%jvals%c8(joffsets(nb+2))=(1.d0,0.d0)
+  CALL self%dev%jvals%setup()
+END IF
+self%dev%ready=.TRUE.
+END SUBROUTINE bjprecond_dev_setup
+!------------------------------------------------------------------------------
+!> Remove packed blocks, before the blocks are computed again (complex)
+!------------------------------------------------------------------------------
+SUBROUTINE bjprecond_dev_release(self)
+CLASS(oft_tw_hodlr_bjpre), INTENT(inout) :: self !< Solver object
+INTEGER(i4) :: i
+IF(.NOT.self%dev%ready)RETURN
+DO i=1,SIZE(self%inverse_mats)
+  NULLIFY(self%inverse_mats(i)%M,self%inverse_mats(i)%M4,self%inverse_mats(i)%W)
+END DO
+IF(ASSOCIATED(self%dev%jvals%c8))NULLIFY(self%sinv)
+CALL self%dev%prod%delete()
+CALL self%dev%jprod%delete()
+CALL self%dev%vals%delete()
+CALL self%dev%jvals%delete()
+self%dev%ready=.FALSE.
+END SUBROUTINE bjprecond_dev_release
+!------------------------------------------------------------------------------
+!> Apply the preconditioner on the GPU, if it is used (complex)
+!!
+!! The blocks must have been computed. The residual is set to zero, as on the CPU.
+!------------------------------------------------------------------------------
+FUNCTION bjprecond_dev_apply(self,u,g) RESULT(done)
+CLASS(oft_tw_hodlr_bjpre), INTENT(inout) :: self !< Solver object
+CLASS(oft_cvector), INTENT(inout) :: u !< Solution
+CLASS(oft_cvector), INTENT(inout) :: g !< Residual
+LOGICAL :: done !< Preconditioner was applied? (otherwise nothing is changed)
+done=.FALSE.
+IF(self%dev%failed.OR.(.NOT.oft_dev_use(self%mf_obj%tw_obj%nelems)))RETURN
+SELECT TYPE(u)
+CLASS IS(oft_native_cvector)
+  SELECT TYPE(g)
+  CLASS IS(oft_native_cvector)
+    IF(.NOT.self%dev%ready)CALL bjprecond_dev_setup(self)
+    IF(self%dev%failed)RETURN
+    CALL bjprecond_dev_solve(self,u,g)
+    done=.TRUE.
+  END SELECT
+END SELECT
+END FUNCTION bjprecond_dev_apply
+!------------------------------------------------------------------------------
+!> Apply the preconditioner to native vectors on the GPU (complex)
+!------------------------------------------------------------------------------
+SUBROUTINE bjprecond_dev_solve(self,u,g)
+CLASS(oft_tw_hodlr_bjpre), INTENT(inout) :: self !< Solver object
+CLASS(oft_native_cvector), INTENT(inout) :: u !< Solution
+CLASS(oft_native_cvector), INTENT(inout) :: g !< Residual
+INTEGER(i4) :: n
+COMPLEX(c8), POINTER, CONTIGUOUS :: up(:),gp(:),gb(:),vals(:)
+COMPLEX(c4), POINTER, CONTIGUOUS :: vals4(:)
+n=self%mf_obj%tw_obj%nelems
+CALL u%borrow_device(up,OFT_ACCESS_WRITE)
+CALL g%borrow_device(gp,OFT_ACCESS_READ)
+gb=>gp
+!---Block solves
+IF(self%mf_obj%pre_single)THEN
+  CALL oft_dev_get(self%dev%vals%dev,vals4)
+  CALL self%dev%prod%apply(vals4,gb,up)
+ELSE
+  CALL oft_dev_get(self%dev%vals%dev,vals)
+  CALL self%dev%prod%apply(vals,1,SIZE(gb),gb,n,up,.FALSE.)
+END IF
+!---Interface unknowns (junction models)
+IF(ASSOCIATED(self%dev%jvals%c8))THEN
+  CALL oft_dev_get(self%dev%jvals%dev,vals)
+  CALL self%dev%jprod%apply(vals,1,SIZE(gb),gb,n,up,.TRUE.)
+END IF
+NULLIFY(gb)
+CALL u%release_device(up,OFT_ACCESS_WRITE)
+CALL g%release_device(gp,OFT_ACCESS_READ)
+CALL g%set((0.d0,0.d0))
+END SUBROUTINE bjprecond_dev_solve
+!------------------------------------------------------------------------------
+!> Pack the inverted blocks into one array and set up products on the GPU
+!!
+!! Must be called again after the blocks are computed again. As for the inductance matrix
+!! (@ref tw_hodlr_dev_setup) the packed array is the only host copy.
+!------------------------------------------------------------------------------
+SUBROUTINE rbjprecond_dev_setup(self)
+CLASS(oft_tw_hodlr_rbjpre), INTENT(inout) :: self !< Solver object
+INTEGER(i4) :: i,nb
+INTEGER(i8) :: nvals,njvals,nbytes
+INTEGER(i8), ALLOCATABLE :: offsets(:),joffsets(:)
+LOGICAL :: single,face
+nb=self%mf_obj%ndense+1
+single=self%mf_obj%pre_single
+face=.FALSE.
+IF(ASSOCIATED(self%mf_obj%tw_obj%junc))face=(self%mf_obj%jface_n>0)
+ALLOCATE(offsets(nb),joffsets(nb+2))
+CALL tw_hodlr_pre_prod(self%mf_obj,self%dev%prod,offsets,nvals)
+nbytes=nvals*MERGE(4,8,single)+tw_hodlr_prod_bytes(self%dev%prod)
+njvals=0
+IF(face)THEN
+  CALL tw_hodlr_pre_jprod(self%mf_obj,self%dev%jprod,joffsets,njvals)
+  nbytes=nbytes+njvals*8+tw_hodlr_prod_bytes(self%dev%jprod)
+END IF
+!---Blocks have not been changed yet, so the CPU can still be used if there is not enough memory
+IF(.NOT.tw_hodlr_dev_fits(nbytes,'Block-Jacobi preconditioner'))THEN
+  CALL self%dev%prod%delete()
+  CALL self%dev%jprod%delete()
+  self%dev%failed=.TRUE.
+  RETURN
+END IF
+CALL self%dev%prod%finalize(scaled=single)
+IF(single)THEN
+  ALLOCATE(self%dev%vals%r4(nvals))
+ELSE
+  ALLOCATE(self%dev%vals%r8(nvals))
+END IF
+!$omp parallel do schedule(dynamic,1)
+DO i=1,nb
+  IF(single)THEN
+    IF(ASSOCIATED(self%inverse_mats(i)%M4))CALL tw_hodlr_move_block(self%inverse_mats(i)%M4,self%dev%vals%r4,offsets(i))
+  ELSE
+    IF(ASSOCIATED(self%inverse_mats(i)%M))CALL tw_hodlr_move_block(self%inverse_mats(i)%M,self%dev%vals%r8,offsets(i))
+  END IF
+END DO
+CALL self%dev%vals%setup()
+IF(face)THEN
+  CALL self%dev%jprod%finalize()
+  ALLOCATE(self%dev%jvals%r8(njvals))
+  DO i=1,nb
+    IF(ASSOCIATED(self%inverse_mats(i)%W))CALL tw_hodlr_move_block(self%inverse_mats(i)%W,self%dev%jvals%r8,joffsets(i))
+  END DO
+  CALL tw_hodlr_move_block(self%sinv,self%dev%jvals%r8,joffsets(nb+1))
+  self%dev%jvals%r8(joffsets(nb+2))=1.d0
+  CALL self%dev%jvals%setup()
+END IF
+self%dev%ready=.TRUE.
+END SUBROUTINE rbjprecond_dev_setup
+!------------------------------------------------------------------------------
+!> Remove packed blocks, before the blocks are computed again
+!------------------------------------------------------------------------------
+SUBROUTINE rbjprecond_dev_release(self)
+CLASS(oft_tw_hodlr_rbjpre), INTENT(inout) :: self !< Solver object
+INTEGER(i4) :: i
+IF(.NOT.self%dev%ready)RETURN
+DO i=1,SIZE(self%inverse_mats)
+  NULLIFY(self%inverse_mats(i)%M,self%inverse_mats(i)%M4,self%inverse_mats(i)%W)
+END DO
+IF(ASSOCIATED(self%dev%jvals%r8))NULLIFY(self%sinv)
+CALL self%dev%prod%delete()
+CALL self%dev%jprod%delete()
+CALL self%dev%vals%delete()
+CALL self%dev%jvals%delete()
+self%dev%ready=.FALSE.
+END SUBROUTINE rbjprecond_dev_release
+!------------------------------------------------------------------------------
+!> Pack the coarse space of the two-level preconditioner and set up its products on the GPU
+!!
+!! With \f$ E = Z^T A Z \f$ the products are
+!! 1. \f$ (g - A Z c, c) \f$ with \f$ c = E^{-1} Z^T g \f$, before the block solves,
+!! 2. \f$ -Z E^{-1} (A Z)^T u \f$, added to the solution \f$ u \f$ of the block solves,
+!! 3. \f$ Z c \f$, also added to \f$ u \f$.
+!------------------------------------------------------------------------------
+SUBROUTINE rbjprecond_dev_coarse(self)
+CLASS(oft_tw_hodlr_rbjpre), INTENT(inout) :: self !< Solver object
+INTEGER(i4) :: i,j,n,nz,is,ig,iw,ic
+INTEGER(i4), ALLOCATABLE :: rows(:),crows(:)
+INTEGER(i8) :: oz,oaz,oe,one
+REAL(r8), POINTER, CONTIGUOUS :: ztmp(:,:)
+n=self%mf_obj%tw_obj%nelems
+nz=self%nz
+oz=1
+oaz=oz+INT(n,i8)*nz
+oe=oaz+INT(n,i8)*nz
+one=oe+INT(nz,i8)*nz
+rows=[(i,i=1,n)]
+crows=[(n+i,i=1,nz)]
+ASSOCIATE(p1=>self%dev%cprod(1),p2=>self%dev%cprod(2),p3=>self%dev%cprod(3))
+!---Projected residual and coarse solution
+CALL p1%init(n+nz,3)
+ig=p1%add_input(rows)
+iw=p1%add_coef(1,nz)
+is=p1%add_block(1,n,nz,n,oz,.TRUE.,ig,1)
+CALL p1%add_output(is,nz,n,ix=iw)
+ic=p1%add_coef(2,nz)
+is=p1%add_block(2,nz,nz,nz,oe,.FALSE.,iw,1)
+CALL p1%add_output(is,nz,nz,ix=ic)
+is=p1%add_block(3,n,nz,n,oaz,.FALSE.,ic,-1)
+CALL p1%add_output(is,n,nz,rows=rows)
+is=p1%add_copy(3,n,one,ig)
+CALL p1%add_output(is,n,1,rows=rows)
+is=p1%add_copy(3,nz,one,ic)
+CALL p1%add_output(is,nz,1,rows=crows)
+!---Correction of the block solution
+CALL p2%init(n,3)
+ig=p2%add_input(rows)
+iw=p2%add_coef(1,nz)
+is=p2%add_block(1,n,nz,n,oaz,.TRUE.,ig,1)
+CALL p2%add_output(is,nz,n,ix=iw)
+ic=p2%add_coef(2,nz)
+is=p2%add_block(2,nz,nz,nz,oe,.FALSE.,iw,1)
+CALL p2%add_output(is,nz,nz,ix=ic)
+is=p2%add_block(3,n,nz,n,oz,.FALSE.,ic,-1)
+CALL p2%add_output(is,n,nz,rows=rows)
+!---Coarse solution
+CALL p3%init(n,1)
+ic=p3%add_input(crows)
+is=p3%add_block(1,n,nz,n,oz,.FALSE.,ic,1)
+CALL p3%add_output(is,n,nz,rows=rows)
+IF(.NOT.tw_hodlr_dev_fits(8*one+tw_hodlr_prod_bytes(p1)+tw_hodlr_prod_bytes(p2)+tw_hodlr_prod_bytes(p3), &
+  'Coarse space of the two-level preconditioner'))THEN
+  CALL p1%delete()
+  CALL p2%delete()
+  CALL p3%delete()
+  self%dev%failed=.TRUE.
+  RETURN
+END IF
+CALL p1%finalize()
+CALL p2%finalize()
+CALL p3%finalize()
+END ASSOCIATE
+!---Only the first `nz` columns of Z are used
+IF(SIZE(self%z,DIM=2)>nz)THEN
+  ALLOCATE(ztmp(n,nz))
+  DO j=1,nz
+    ztmp(:,j)=self%z(:,j)
+  END DO
+  DEALLOCATE(self%z)
+  self%z=>ztmp
+END IF
+ALLOCATE(self%dev%cvals%r8(one))
+CALL tw_hodlr_move_block(self%z,self%dev%cvals%r8,oz)
+CALL tw_hodlr_move_block(self%az,self%dev%cvals%r8,oaz)
+CALL tw_hodlr_move_block(self%einv,self%dev%cvals%r8,oe)
+self%dev%cvals%r8(one)=1.d0
+CALL self%dev%cvals%setup()
+CALL self%dev%buf%setup(INT(n,i8)+nz)
+self%dev%coarse_ready=.TRUE.
+END SUBROUTINE rbjprecond_dev_coarse
+!------------------------------------------------------------------------------
+!> Remove the packed coarse space, before it is computed again
+!------------------------------------------------------------------------------
+SUBROUTINE rbjprecond_dev_release_coarse(self)
+CLASS(oft_tw_hodlr_rbjpre), INTENT(inout) :: self !< Solver object
+INTEGER(i4) :: i
+IF(.NOT.self%dev%coarse_ready)RETURN
+NULLIFY(self%z,self%az,self%einv)
+DO i=1,3
+  CALL self%dev%cprod(i)%delete()
+END DO
+CALL self%dev%cvals%delete()
+CALL self%dev%buf%delete()
+self%dev%coarse_ready=.FALSE.
+END SUBROUTINE rbjprecond_dev_release_coarse
+!------------------------------------------------------------------------------
+!> Apply the preconditioner on the GPU, if it is used
+!!
+!! The blocks must have been computed. The residual is set to zero, as on the CPU.
+!------------------------------------------------------------------------------
+FUNCTION rbjprecond_dev_apply(self,u,g) RESULT(done)
+CLASS(oft_tw_hodlr_rbjpre), INTENT(inout) :: self !< Solver object
+CLASS(oft_vector), INTENT(inout) :: u !< Solution
+CLASS(oft_vector), INTENT(inout) :: g !< Residual
+LOGICAL :: done !< Preconditioner was applied? (otherwise nothing is changed)
+done=.FALSE.
+IF(self%dev%failed.OR.(.NOT.oft_dev_use(self%mf_obj%tw_obj%nelems)))RETURN
+SELECT TYPE(u)
+CLASS IS(oft_native_vector)
+  SELECT TYPE(g)
+  CLASS IS(oft_native_vector)
+    IF(.NOT.self%dev%ready)CALL rbjprecond_dev_setup(self)
+    IF(self%dev%ready.AND.(self%nz>0).AND.(.NOT.self%dev%coarse_ready))CALL rbjprecond_dev_coarse(self)
+    IF(self%dev%failed)RETURN
+    CALL rbjprecond_dev_solve(self,u,g)
+    done=.TRUE.
+  END SELECT
+END SELECT
+END FUNCTION rbjprecond_dev_apply
+!------------------------------------------------------------------------------
+!> Apply the preconditioner to native vectors on the GPU
+!------------------------------------------------------------------------------
+SUBROUTINE rbjprecond_dev_solve(self,u,g)
+CLASS(oft_tw_hodlr_rbjpre), INTENT(inout) :: self !< Solver object
+CLASS(oft_native_vector), INTENT(inout) :: u !< Solution
+CLASS(oft_native_vector), INTENT(inout) :: g !< Residual
+INTEGER(i4) :: n
+REAL(r8), POINTER, CONTIGUOUS :: up(:),gp(:),gb(:),vals(:)
+REAL(r4), POINTER, CONTIGUOUS :: vals4(:)
+n=self%mf_obj%tw_obj%nelems
+CALL u%borrow_device(up,OFT_ACCESS_WRITE)
+CALL g%borrow_device(gp,OFT_ACCESS_READ)
+gb=>gp
+!---Balancing coarse correction, first half
+IF(self%nz>0)THEN
+  CALL self%dev%buf%get_r(gb)
+  CALL oft_dev_get(self%dev%cvals%dev,vals)
+  CALL self%dev%cprod(1)%apply(vals,1,n,gp,n+self%nz,gb,.FALSE.)
+END IF
+!---Block solves
+IF(self%mf_obj%pre_single)THEN
+  CALL oft_dev_get(self%dev%vals%dev,vals4)
+  CALL self%dev%prod%apply(vals4,gb,up)
+ELSE
+  CALL oft_dev_get(self%dev%vals%dev,vals)
+  CALL self%dev%prod%apply(vals,1,SIZE(gb),gb,n,up,.FALSE.)
+END IF
+!---Interface unknowns (junction models)
+IF(ASSOCIATED(self%dev%jvals%r8))THEN
+  CALL oft_dev_get(self%dev%jvals%dev,vals)
+  CALL self%dev%jprod%apply(vals,1,SIZE(gb),gb,n,up,.TRUE.)
+END IF
+!---Balancing coarse correction, second half
+IF(self%nz>0)THEN
+  CALL oft_dev_get(self%dev%cvals%dev,vals)
+  CALL self%dev%cprod(2)%apply(vals,1,n,up,n,up,.TRUE.)
+  CALL self%dev%cprod(3)%apply(vals,1,n+self%nz,gb,n,up,.TRUE.)
+END IF
+NULLIFY(gb)
+CALL u%release_device(up,OFT_ACCESS_WRITE)
+CALL g%release_device(gp,OFT_ACCESS_READ)
+CALL g%set(0.d0)
+END SUBROUTINE rbjprecond_dev_solve
 END MODULE thin_wall_hodlr
