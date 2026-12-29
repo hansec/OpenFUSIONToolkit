@@ -20,10 +20,14 @@ USE oft_base
 USE oft_device, ONLY: oft_dev_stats, oft_dev_get
 USE oft_la_base, ONLY: oft_vector, oft_cvector, oft_matrix
 USE oft_native_la, ONLY: oft_native_vector, oft_native_matrix
+USE oft_deriv_matrices, ONLY: oft_sum_matrix
+USE oft_solver_base, ONLY: oft_solver
+USE oft_solver_utils, ONLY: create_cg_solver
 USE oft_trimesh_type, ONLY: oft_trimesh
 USE thin_wall, ONLY: tw_type, tw_junctions, tw_nelems_exp
 USE thin_wall_hodlr_dev, ONLY: tw_block_prod, tw_block_vals, tw_dev_vec
 USE thin_wall_hodlr, ONLY: oft_tw_hodlr_op, oft_tw_hodlr_rbjpre, oft_tw_hodlr_bjpre, tw_hodlr_Lapply_multi
+USE thin_wall_solvers, ONLY: frequency_response
 IMPLICIT NONE
 INTEGER(i4), PARAMETER :: nleaf = 5 ! Leaf blocks
 INTEGER(i4), PARAMETER :: leaf_size(nleaf) = [150,64,65,1,130] ! Around multiples of the width of a tile (64)
@@ -44,6 +48,7 @@ IF(ierr/=0)CALL oft_abort('Error reading "test_hodlr_options"','test_thin_wall_h
 IF(.NOT.oft_env%use_gpu)CALL oft_abort('Test requires "use_gpu"','test_thin_wall_hodlr',__FILE__)
 CALL build_model
 nbytes_start=oft_dev_stats%bytes_alloc
+CALL test_matrix_on_cpu
 CALL test_products
 CALL test_real_pre
 CALL test_complex_pre
@@ -342,6 +347,84 @@ CALL tw_hodlr_Lapply_multi(op,1,am(:,1:1),bm(:,1:1))
 op%dev%failed=.FALSE.
 CALL check(CMPLX(bm(:,1),0.d0,c8),b(:,1,1),1.d-13,'real product with packed blocks on the CPU')
 END SUBROUTINE test_products
+! Solvers with a matrix that does not fit in GPU memory: the preconditioners must not use the GPU either
+SUBROUTINE test_matrix_on_cpu
+INTEGER(i4) :: iopt,run,vec_size
+INTEGER(i8) :: nup,ndown,nbytes
+REAL(r8) :: driver(tw%nelems,2,2),rhs(tw%nelems)
+COMPLEX(c8) :: u(tw%nelems,2)
+REAL(r8), POINTER :: tmp(:),z_glob(:,:)
+CHARACTER(LEN=50) :: msg
+CLASS(oft_vector), POINTER :: uv,gv
+CLASS(oft_solver), POINTER :: solver
+TYPE(oft_sum_matrix), TARGET :: mat
+TYPE(oft_tw_hodlr_rbjpre), TARGET :: pre
+ALLOCATE(z_glob(tw%nelems,2))
+CALL RANDOM_NUMBER(z_glob)
+vec_size=oft_env%gpu_min_vec_size
+oft_env%gpu_min_vec_size=100000 ! Default value, vectors only use the GPU in products and preconditioners
+DO iopt=0,3
+  op%pre_single=BTEST(iopt,0)
+  op%pre_coarse=BTEST(iopt,1)
+  WRITE(msg,'(A,2L2)')'matrix on the CPU (single, coarse)',op%pre_single,op%pre_coarse
+  driver(:,1,1)=REAL(random_vec(),r8)
+  driver(:,2,1)=REAL(random_vec(),r8)
+  driver(:,:,2)=driver(:,:,1)
+  rhs=REAL(random_vec(),r8)
+  DO run=1,2
+    oft_env%use_gpu=(run==2)
+    op%dev%failed=(run==2)
+    nup=oft_dev_stats%nupload; ndown=oft_dev_stats%ndownload; nbytes=oft_dev_stats%bytes_alloc
+    !---Complex, the two-level preconditioner is not used
+    IF(.NOT.op%pre_coarse)THEN
+      CALL frequency_response(tw,.FALSE.,0,1.d0,driver(:,:,run),hodlr_op=op)
+    END IF
+    !---Real, same solver as for time-dependent runs
+    CALL tw%Uloc%new(uv)
+    CALL tw%Uloc%new(gv)
+    mat%nr=tw%nelems; mat%nc=tw%nelems
+    mat%nrg=tw%nelems; mat%ncg=tw%nelems
+    mat%J=>op
+    mat%K=>tw%Rmat
+    mat%alam=2.d0
+    CALL mat%assemble(uv)
+    pre%mf_obj=>op
+    pre%Rmat=>tw%Rmat
+    IF(junction)pre%Rmat=>tw%junc%Rmat_exp
+    pre%beta=mat%alam
+    IF(op%pre_coarse)pre%z_glob=>z_glob
+    CALL create_cg_solver(solver)
+    solver%A=>mat
+    solver%its=-2
+    solver%atol=1.d-14
+    solver%rtol=1.d-12
+    solver%pre=>pre
+    ALLOCATE(tmp(tw%nelems))
+    tmp=rhs
+    CALL gv%restore_local(tmp)
+    CALL uv%set(0.d0)
+    CALL solver%apply(uv,gv)
+    CALL uv%get_local(tmp)
+    u(:,run)=tmp
+    CALL check_true(.NOT.(pre%dev%ready.OR.pre%dev%coarse_ready),TRIM(msg)//' keeps the preconditioner on the CPU')
+    CALL check_true((nup==oft_dev_stats%nupload).AND.(ndown==oft_dev_stats%ndownload),TRIM(msg)//' without transfers')
+    CALL check_true(nbytes==oft_dev_stats%bytes_alloc,TRIM(msg)//' uses no GPU memory')
+    CALL pre%delete
+    CALL solver%delete
+    CALL uv%delete
+    CALL gv%delete
+    DEALLOCATE(solver,uv,gv,tmp)
+  END DO
+  IF(.NOT.op%pre_coarse)CALL check(CMPLX(driver(:,1,2),driver(:,2,2),c8),CMPLX(driver(:,1,1),driver(:,2,1),c8), &
+    1.d-8,TRIM(msg)//' complex')
+  CALL check(u(:,2),u(:,1),1.d-8,TRIM(msg)//' real')
+END DO
+op%pre_single=.FALSE.
+op%pre_coarse=.FALSE.
+op%dev%failed=.FALSE.
+oft_env%gpu_min_vec_size=vec_size
+DEALLOCATE(z_glob)
+END SUBROUTINE test_matrix_on_cpu
 ! Blocks with so many columns that sums for rows and coefficients are divided more than once
 SUBROUTINE test_long_sums
 INTEGER(i4), PARAMETER :: n = 64**3+1, nr = 3, m = 2

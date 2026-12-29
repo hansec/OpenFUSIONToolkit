@@ -387,5 +387,6 @@ time-dependent and frequency-response runs stay there between iterations. Partit
 the preconditioner blocks, and all B-field operators use the CPU.
 
 The \f$ \textrm{L} \f$ matrix is copied to the GPU for the first product and stays there until it is computed again. The
-preconditioner, which is about as large as the dense diagonal blocks, stays there for the length of a run. If either does not
-fit in the available GPU memory a warning is printed and the CPU is used for it instead.
+preconditioner, which is about as large as the dense diagonal blocks, stays there for the length of a run. If the
+\f$ \textrm{L} \f$ matrix does not fit in the available GPU memory a warning is printed and the CPU is used for both. If only
+the preconditioner does not fit the CPU is used for it instead.

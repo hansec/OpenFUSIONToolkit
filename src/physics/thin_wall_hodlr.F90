@@ -5065,7 +5065,8 @@ END SUBROUTINE bjprecond_dev_release
 !------------------------------------------------------------------------------
 !> Apply the preconditioner on the GPU, if it is used (complex)
 !!
-!! The blocks must have been computed. The residual is set to zero, as on the CPU.
+!! The blocks must have been computed. The residual is set to zero, as on the CPU. The GPU is only used if it is also
+!! used for products with the inductance matrix, as vectors would be copied in each iteration of a solver otherwise.
 !------------------------------------------------------------------------------
 FUNCTION bjprecond_dev_apply(self,u,g) RESULT(done)
 CLASS(oft_tw_hodlr_bjpre), INTENT(inout) :: self !< Solver object
@@ -5073,7 +5074,8 @@ CLASS(oft_cvector), INTENT(inout) :: u !< Solution
 CLASS(oft_cvector), INTENT(inout) :: g !< Residual
 LOGICAL :: done !< Preconditioner was applied? (otherwise nothing is changed)
 done=.FALSE.
-IF(self%dev%failed.OR.(.NOT.oft_dev_use(self%mf_obj%tw_obj%nelems)))RETURN
+IF(self%dev%failed)RETURN
+IF(.NOT.tw_hodlr_dev_use(self%mf_obj))RETURN
 SELECT TYPE(u)
 CLASS IS(oft_native_cvector)
   SELECT TYPE(g)
@@ -5294,7 +5296,8 @@ END SUBROUTINE rbjprecond_dev_release_coarse
 !------------------------------------------------------------------------------
 !> Apply the preconditioner on the GPU, if it is used
 !!
-!! The blocks must have been computed. The residual is set to zero, as on the CPU.
+!! The blocks must have been computed. The residual is set to zero, as on the CPU. The GPU is only used if it is also
+!! used for products with the inductance matrix, as vectors would be copied in each iteration of a solver otherwise.
 !------------------------------------------------------------------------------
 FUNCTION rbjprecond_dev_apply(self,u,g) RESULT(done)
 CLASS(oft_tw_hodlr_rbjpre), INTENT(inout) :: self !< Solver object
@@ -5302,7 +5305,8 @@ CLASS(oft_vector), INTENT(inout) :: u !< Solution
 CLASS(oft_vector), INTENT(inout) :: g !< Residual
 LOGICAL :: done !< Preconditioner was applied? (otherwise nothing is changed)
 done=.FALSE.
-IF(self%dev%failed.OR.(.NOT.oft_dev_use(self%mf_obj%tw_obj%nelems)))RETURN
+IF(self%dev%failed)RETURN
+IF(.NOT.tw_hodlr_dev_use(self%mf_obj))RETURN
 SELECT TYPE(u)
 CLASS IS(oft_native_vector)
   SELECT TYPE(g)
