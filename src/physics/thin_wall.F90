@@ -5477,12 +5477,26 @@ DEALLOCATE(pt_kr,pt_lc,pt_val,tmp,mark,kr,lc,mvals,acc,ind)
 END SUBROUTINE tw_junction_reduce_sparse
 !---------------------------------------------------------------------------------
 !> Compute the resistance matrix (reduced to the junction unknowns if present)
+!!
+!! Matrices from an earlier call are freed, on the host and the GPU, once the new ones exist.
 !---------------------------------------------------------------------------------
 SUBROUTINE tw_compute_Rmat(tw_obj,keep_closures)
 TYPE(tw_type), INTENT(inout) :: tw_obj !< Thin-wall model object
 LOGICAL, INTENT(in) :: keep_closures !< Keep diagonal entries (1) for closure elements
+TYPE(oft_native_matrix), POINTER :: Rold,Rold_exp
+Rold=>tw_obj%Rmat
+NULLIFY(Rold_exp)
+IF(ASSOCIATED(tw_obj%junc))Rold_exp=>tw_obj%junc%Rmat_exp
 CALL tw_compute_Rmat_exp(tw_obj,keep_closures)
 IF(ASSOCIATED(tw_obj%junc))CALL tw_junction_reduce_sparse(tw_obj)
+IF(ASSOCIATED(Rold))THEN
+  CALL Rold%delete()
+  DEALLOCATE(Rold)
+END IF
+IF(ASSOCIATED(Rold_exp))THEN
+  CALL Rold_exp%delete()
+  DEALLOCATE(Rold_exp)
+END IF
 END SUBROUTINE tw_compute_Rmat
 !---------------------------------------------------------------------------------
 !> Reconstruct the surface current on each cell (expanding junction unknowns if present)

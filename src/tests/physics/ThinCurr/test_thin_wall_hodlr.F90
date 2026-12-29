@@ -31,6 +31,7 @@ INTEGER(i4), PARAMETER :: ranks(10) = [1,10,64,1,0,70,3,1,0,1] ! Rank of each of
 INTEGER(i4), PARAMETER :: nholes = 2, nvcoils = 1, nvec = 11
 INTEGER(i4) :: nfail = 0, ncheck = 0
 INTEGER(i4) :: ierr,io_unit
+INTEGER(i8) :: nbytes_start
 TYPE(tw_type), TARGET :: tw
 TYPE(oft_tw_hodlr_op), TARGET :: op
 LOGICAL :: junction = .FALSE.
@@ -42,11 +43,15 @@ CLOSE(io_unit)
 IF(ierr/=0)CALL oft_abort('Error reading "test_hodlr_options"','test_thin_wall_hodlr',__FILE__)
 IF(.NOT.oft_env%use_gpu)CALL oft_abort('Test requires "use_gpu"','test_thin_wall_hodlr',__FILE__)
 CALL build_model
+nbytes_start=oft_dev_stats%bytes_alloc
 CALL test_products
 CALL test_real_pre
 CALL test_complex_pre
 CALL test_long_sums
 CALL test_products ! Blocks are still the same
+CALL check_true(oft_dev_stats%bytes_alloc>nbytes_start,'matrix uses GPU memory')
+CALL op%delete()
+CALL check_true(oft_dev_stats%bytes_alloc==nbytes_start,'matrix frees GPU memory')
 OPEN(NEWUNIT=io_unit,FILE='thin_wall_hodlr.results')
 WRITE(io_unit,'(2I8)')nfail,ncheck
 CLOSE(io_unit)

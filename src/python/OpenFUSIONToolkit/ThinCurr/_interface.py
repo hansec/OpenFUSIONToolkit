@@ -58,6 +58,10 @@ thincurr_cross_eval = ctypes_subroutine(oftpy_lib.thincurr_cross_eval,
 thincurr_Lmat = ctypes_subroutine(oftpy_lib.thincurr_Lmat,
     [c_void_p, c_bool, c_void_ptr_ptr, c_char_p, c_char_p])
 
+# Free HODLR operator thincurr_delete_hodlr(hodlr_ptr)
+thincurr_delete_hodlr = ctypes_subroutine(oftpy_lib.thincurr_delete_hodlr,
+    [c_void_p])
+
 # thincurr_Bmat(tw_ptr,hodlr_ptr,B_dx,Bmat_ptr,Bdr_ptr,cache_file,error_str)
 thincurr_Bmat = ctypes_subroutine(oftpy_lib.thincurr_Bmat,
     [c_void_p, c_void_p, c_double, c_void_ptr_ptr, c_void_ptr_ptr, c_char_p, c_char_p])

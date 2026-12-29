@@ -608,6 +608,19 @@ END IF
 tw_obj%model_frozen=.TRUE.
 END SUBROUTINE thincurr_Lmat
 !---------------------------------------------------------------------------------
+!> Free a HODLR operator created by @ref thincurr_lmat
+!!
+!! The I-coil matrix returned by @ref thincurr_bmat stays valid.
+!---------------------------------------------------------------------------------
+SUBROUTINE thincurr_delete_hodlr(hodlr_ptr) BIND(C,NAME="thincurr_delete_hodlr")
+TYPE(c_ptr), VALUE, INTENT(in) :: hodlr_ptr !< Pointer to HODLR operator
+TYPE(oft_tw_hodlr_op), POINTER :: hodlr_op
+IF(.NOT.c_associated(hodlr_ptr))RETURN
+CALL c_f_pointer(hodlr_ptr,hodlr_op)
+CALL hodlr_op%delete()
+DEALLOCATE(hodlr_op)
+END SUBROUTINE thincurr_delete_hodlr
+!---------------------------------------------------------------------------------
 !> Compute magnetic field reconstruction operators for a ThinCurr model
 !---------------------------------------------------------------------------------
 SUBROUTINE thincurr_Bmat(tw_ptr,hodlr_ptr,B_dx,Bmat_ptr,Bdr_ptr,cache_file,error_str) BIND(C,NAME="thincurr_Bmat")

@@ -433,6 +433,9 @@ class ThinCurr():
     def compute_Lmat(self,cache_file=None,use_hodlr=False):
         '''! Compute the self-inductance matrix for this model
 
+        @note If a HODLR matrix is computed again the previous one is freed, on the host and the GPU, once the new one
+        exists. Copies of the old reference `Lmat_hodlr` must not be used after that.
+
         @param cache_file Path to cache file to store/load matrix
         @param use_hodlr Use HODLR compression for the matrix
         @result Self-inductance matrix (`(:,:)` if `use_hodlr=False` else reference to HODLR object)
@@ -447,7 +450,10 @@ class ThinCurr():
         if error_string.value != b'':
             raise Exception(error_string.value.decode())
         if use_hodlr:
+            old_hodlr = self.Lmat_hodlr
             self.Lmat_hodlr = Lmat_loc
+            if old_hodlr:
+                thincurr_delete_hodlr(old_hodlr)
         else:
             self.Lmat = numpy.ctypeslib.as_array(ctypes.cast(Lmat_loc, c_double_ptr),shape=(self.nelems,self.nelems))
 

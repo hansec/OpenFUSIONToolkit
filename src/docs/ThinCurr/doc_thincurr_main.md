@@ -386,6 +386,6 @@ If offload is enabled (`use_gpu` in \ref OpenFUSIONToolkit._core.OFT_env "OFT_en
 time-dependent and frequency-response runs stay there between iterations. Partitioning and compression, factorization of
 the preconditioner blocks, and all B-field operators use the CPU.
 
-The \f$ \textrm{L} \f$ matrix is copied to the GPU for the first product and stays there for as long as the model exists. The
+The \f$ \textrm{L} \f$ matrix is copied to the GPU for the first product and stays there until it is computed again. The
 preconditioner, which is about as large as the dense diagonal blocks, stays there for the length of a run. If either does not
 fit in the available GPU memory a warning is printed and the CPU is used for it instead.

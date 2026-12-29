@@ -157,6 +157,8 @@ contains
   procedure :: apply_bop => tw_hodlr_Bapply
   !> Assemble matrix (L)
   procedure :: assemble => tw_hodlr_Lassemble
+  !> Free all storage except for `Icoil_Bmat`
+  PROCEDURE :: delete => tw_hodlr_delete
 end type oft_tw_hodlr_op
 !------------------------------------------------------------------------------
 !> Needs docs
@@ -931,6 +933,108 @@ END DO
 DEALLOCATE(cell_mark)
 CALL oft_decrease_indent
 END SUBROUTINE tw_hodlr_setup
+!---------------------------------------------------------------------------------
+!> Free all storage of a HODLR operator, on the host and the GPU
+!!
+!! Preconditioners using the operator must be deleted first.
+!!
+!! @note The I-coil B-field matrix `Icoil_Bmat` is not freed, as it is also used by the model (`Bdr`) and is returned
+!! to Python without a copy.
+!---------------------------------------------------------------------------------
+SUBROUTINE tw_hodlr_delete(self)
+CLASS(oft_tw_hodlr_op), INTENT(inout) :: self !< HODLR operator
+INTEGER(i4) :: i,j
+LOGICAL :: packed
+DEBUG_STACK_PUSH
+!---Blocks that were packed for the GPU are parts of one array, so they are not freed one by one
+packed=self%dev%ready
+IF(packed)NULLIFY(self%hole_Vcoil_mat%M)
+CALL self%hole_Vcoil_mat%delete()
+CALL free_blocks(self%dense_mats,packed)
+CALL free_blocks(self%aca_dense,packed)
+CALL free_blocks(self%aca_U_mats,packed)
+CALL free_blocks(self%aca_V_mats,packed)
+CALL self%dev%prod%delete()
+CALL self%dev%vals%delete()
+CALL self%dev%p%delete()
+CALL self%dev%pt%delete()
+CALL self%dev%aexp%delete()
+CALL self%dev%bexp%delete()
+CALL self%dev%abuf%delete()
+CALL self%dev%bbuf%delete()
+self%dev%ready=.FALSE.
+self%dev%failed=.FALSE.
+!---B-field operators
+CALL free_bblocks(self%dense_B_mats)
+CALL free_bblocks(self%aca_B_dense)
+CALL free_bblocks(self%aca_BU_mats)
+CALL free_bblocks(self%aca_BV_mats)
+IF(ASSOCIATED(self%hole_Vcoil_Bmat))DEALLOCATE(self%hole_Vcoil_Bmat)
+NULLIFY(self%Icoil_Bmat) ! Used by others
+!---Data for preconditioners
+IF(ASSOCIATED(self%D))THEN
+  CALL self%D%delete()
+  DEALLOCATE(self%D)
+END IF
+IF(ASSOCIATED(self%pre_evecs))DEALLOCATE(self%pre_evecs)
+IF(ASSOCIATED(self%jblocks))DEALLOCATE(self%jblocks)
+IF(ASSOCIATED(self%jface))DEALLOCATE(self%jface)
+self%pre_evecs_hash=0
+self%jface_n=0
+self%jblocks_nexp=0
+self%jblocks_nred=0
+!---Block structure
+IF(ASSOCIATED(self%dense_blocks))DEALLOCATE(self%dense_blocks)
+IF(ASSOCIATED(self%sparse_blocks))DEALLOCATE(self%sparse_blocks)
+IF(ASSOCIATED(self%L_thread_ptr))DEALLOCATE(self%L_thread_ptr)
+IF(ASSOCIATED(self%B_thread_ptr))DEALLOCATE(self%B_thread_ptr)
+NULLIFY(self%blocks) ! Blocks of the last level
+IF(ASSOCIATED(self%levels))THEN
+  DO i=1,SIZE(self%levels)
+    IF(ASSOCIATED(self%levels(i)%mat_mask))DEALLOCATE(self%levels(i)%mat_mask)
+    IF(.NOT.ASSOCIATED(self%levels(i)%blocks))CYCLE
+    DO j=1,SIZE(self%levels(i)%blocks)
+      IF(ASSOCIATED(self%levels(i)%blocks(j)%ielem))DEALLOCATE(self%levels(i)%blocks(j)%ielem)
+      IF(ASSOCIATED(self%levels(i)%blocks(j)%inv_map))DEALLOCATE(self%levels(i)%blocks(j)%inv_map)
+      IF(ASSOCIATED(self%levels(i)%blocks(j)%ipts))DEALLOCATE(self%levels(i)%blocks(j)%ipts)
+      IF(ASSOCIATED(self%levels(i)%blocks(j)%icell))DEALLOCATE(self%levels(i)%blocks(j)%icell)
+    END DO
+    DEALLOCATE(self%levels(i)%blocks)
+  END DO
+  DEALLOCATE(self%levels)
+END IF
+self%nlevels=0
+self%nblocks=0
+self%ndense=0
+self%nsparse=0
+NULLIFY(self%tw_obj)
+DEBUG_STACK_POP
+CONTAINS
+!> Free blocks of the inductance matrix
+SUBROUTINE free_blocks(mats,shared)
+TYPE(oft_native_dense_matrix), POINTER, INTENT(inout) :: mats(:) !< Blocks
+LOGICAL, INTENT(in) :: shared !< Are the values part of a packed array?
+INTEGER(i4) :: k
+IF(.NOT.ASSOCIATED(mats))RETURN
+DO k=1,SIZE(mats)
+  IF(shared)NULLIFY(mats(k)%M)
+  CALL mats(k)%delete()
+END DO
+DEALLOCATE(mats)
+END SUBROUTINE free_blocks
+!> Free blocks of the B-field operators
+SUBROUTINE free_bblocks(mats)
+TYPE(oft_native_dense_matrix), POINTER, INTENT(inout) :: mats(:,:) !< Blocks for each direction
+INTEGER(i4) :: k,dim
+IF(.NOT.ASSOCIATED(mats))RETURN
+DO dim=1,SIZE(mats,DIM=2)
+  DO k=1,SIZE(mats,DIM=1)
+    CALL mats(k,dim)%delete()
+  END DO
+END DO
+DEALLOCATE(mats)
+END SUBROUTINE free_bblocks
+END SUBROUTINE tw_hodlr_delete
 !---------------------------------------------------------------------------------
 !> Needs Docs
 !---------------------------------------------------------------------------------

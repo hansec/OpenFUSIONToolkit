@@ -13,7 +13,7 @@ from thincurr_testing import mp_run, mu0, test_dir, oft_testing
 from test_ThinCurr_direct import gpu_stats
 from test_ThinCurr_junctions import ring, write_pair
 from OpenFUSIONToolkit.io import write_oft_xml
-from OpenFUSIONToolkit.ThinCurr.coils import ThinCurr_Vcoil, ThinCurr_XML
+from OpenFUSIONToolkit.ThinCurr.coils import ThinCurr_Icoil, ThinCurr_Vcoil, ThinCurr_XML
 from OpenFUSIONToolkit._interface import oftpy_dump_cov
 
 FREQ = 5.E3
@@ -88,23 +88,81 @@ def run_hodlr(mesh_file, xml_file, use_gpu, mp_q):
     mp_q.put(result)
 
 
-@pytest.fixture(scope='module', params=('torus', 'junction'))
-def hodlr_results(request):
-    '''Results on the CPU and GPU for a closed torus with two holes, and for a flanged ring with a junction, each with
-    a V-coil'''
-    os.chdir(test_dir)
-    oft_testing.skip_without_gpu()
-    if request.param == 'torus':
+def run_recompute(mesh_file, xml_file, use_gpu, mp_q):
+    '''Matrices that are computed several times, with a product, a frequency response, and a time-dependent run
+    after each time'''
+    result = None
+    try:
+        from OpenFUSIONToolkit import OFT_env
+        from OpenFUSIONToolkit.ThinCurr import ThinCurr
+        myOFT = OFT_env(nthreads=-1, use_gpu=use_gpu)
+        tw_model = ThinCurr(myOFT)
+        tw_model.setup_model(mesh_file=mesh_file, xml_filename=xml_file)
+        tw_model.setup_io(basepath='hodlr_recompute')
+        tw_model.set_hodlr_options(target_size=100, aca_min_its=20, L_svd_tol=1.E-8, L_aca_rel_tol=0.05,
+                                   B_svd_tol=1.E-3, B_aca_rel_tol=0.05, pre_coarse=True, pre_neigs=4)
+        # Compression starts from random rows, so all matrices are read from the same file
+        cache_file = 'hodlr_recompute.save'
+        if os.path.exists(cache_file):
+            os.remove(cache_file)
+        tw_model.compute_Mcoil()
+        rng = np.random.default_rng(1)
+        vec = rng.standard_normal(tw_model.nelems)
+        currents = np.ones((tw_model.n_icoils,))
+        driver = rng.standard_normal((2, tw_model.nelems))
+        volts = np.hstack((np.r_[0.0, 1.0][:, np.newaxis], driver))
+        result = {'L': [], 'fr': [], 'td': [], 'B': [], 'R': [], 'stats': []}
+        coil_mats = []
+        for _ in range(4):
+            tw_model.compute_Lmat(use_hodlr=True, cache_file=cache_file)
+            tw_model.compute_Rmat()
+            result['L'].append(tw_model.apply_Lmat(vec))
+            result['R'].append(tw_model.Rmat.dot(vec))
+            result['fr'].append(tw_model.compute_freq_response(vdriver=driver, freq=FREQ).ravel())
+            tw_model.run_td(times=np.r_[0.0, 1.0, 2.0]*DT, full_volts=volts, lin_tol=1.E-12, lin_rtol=1.E-12,
+                            status_freq=1, plot_freq=1)
+            with h5py.File(os.path.join('hodlr_recompute', 'pThinCurr_0002.rst'), 'r') as fid:
+                result['td'].append(np.array(fid['U']).ravel())
+            # Matrices returned for the I-coils are not copies
+            coil_mats.append(tw_model.compute_Bmat(cache_file='hodlr_recompute_B.save')[1])
+            result['B'].append(tw_model.reconstruct_Bfield(vec, currents).ravel())
+            result['stats'].append(gpu_stats())
+            if len(coil_mats) == 1:
+                coil_mat = coil_mats[0].copy()
+        result['coil_mats'] = [np.array_equal(mat, coil_mat) for mat in coil_mats]
+    except BaseException as e:
+        print(e)
+        result = None
+    oftpy_dump_cov()
+    mp_q.put(result)
+
+
+def write_model(name):
+    '''Write files for a closed torus with two holes, or a flanged ring with a junction, each with an I-coil and a
+    V-coil'''
+    if name == 'torus':
         mesh_file, xml_file = 'tw_test-torus.h5', 'oft_in_gpu.xml'
+        icoil = ThinCurr_Icoil(name='IC')
+        icoil.add_circular_subcoil([1.5, -0.5])
         vcoil = ThinCurr_Vcoil(name='VC', resistivity_per_length=1.E-5, radius=1.E-2)
         vcoil.add_circular_subcoil([1.5, 0.5])
         xml = ThinCurr_XML()
         xml.set_eta([10.0*mu0])
+        xml.add_Icoil(icoil)
         xml.add_Vcoil(vcoil)
         write_oft_xml([xml], xml_file)
     else:
         files, _ = write_pair(*ring(), 'junction_gpu', vcoil=True)
         mesh_file, xml_file = files[0], None
+    return mesh_file, xml_file
+
+
+@pytest.fixture(scope='module', params=('torus', 'junction'))
+def hodlr_results(request):
+    '''Results on the CPU and GPU for each model'''
+    os.chdir(test_dir)
+    oft_testing.skip_without_gpu()
+    mesh_file, xml_file = write_model(request.param)
     results = [mp_run(run_hodlr, (mesh_file, xml_file, use_gpu)) for use_gpu in (False, True)]
     assert all(result is not None for result in results)  # Timeout, crash, or exception
     return results
@@ -159,6 +217,26 @@ def test_hodlr_gpu_memory(hodlr_results):
     assert stats[1, 0] > 0
     assert np.all(stats[1:, 0] == stats[1, 0])
     assert np.all(np.diff(stats[:, 1]) > 0)
+
+
+@pytest.mark.coverage
+@pytest.mark.parametrize('use_gpu', (False, pytest.param(True, marks=pytest.mark.gpu)), ids=('cpu', 'gpu'))
+@pytest.mark.parametrize('model', ('torus', 'junction'))
+def test_hodlr_recompute(model, use_gpu):
+    '''Matrices that are computed again give the same results, and the previous ones do not stay in GPU memory'''
+    os.chdir(test_dir)
+    if use_gpu:
+        oft_testing.skip_without_gpu()
+    if os.path.exists('hodlr_recompute_B.save'):
+        os.remove('hodlr_recompute_B.save')
+    result = mp_run(run_recompute, (*write_model(model), use_gpu))
+    assert result is not None  # Timeout, crash, or exception
+    for name, tol in (('L', 1.E-13), ('R', 1.E-14), ('B', 1.E-13), ('fr', 1.E-8), ('td', 1.E-8)):
+        assert max_error(np.array(result[name]), result[name][0]) < tol
+    assert all(result['coil_mats'])
+    memory = np.array(result['stats'])[:, 0]
+    assert (memory[0] > 0) == use_gpu
+    assert np.all(memory == memory[0])
 
 
 @pytest.mark.gpu
