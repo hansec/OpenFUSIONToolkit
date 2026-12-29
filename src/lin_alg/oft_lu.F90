@@ -1513,6 +1513,7 @@ CASE("superd")
       self%mumps_struct%job = 2
       IF(self%update_graph)self%mumps_struct%job = 4
       CALL dmumps(self%mumps_struct)
+      IF(self%mumps_struct%infog(1)<0)CALL oft_abort('Factorization failed (MUMPS)','lusolver_apply',__FILE__)
       self%refactor=.FALSE.
       self%update_graph=.FALSE.
     END IF
@@ -1523,6 +1524,7 @@ CASE("superd")
     !---
     self%mumps_struct%job = 3 ! Solve phase
     CALL dmumps(self%mumps_struct)
+    IF(self%mumps_struct%infog(1)<0)CALL oft_abort('Solve failed (MUMPS)','lusolver_apply',__FILE__)
 #else
     CALL oft_abort('OFT not compiled with MUMPS','lusolver_apply',__FILE__)
 #endif
