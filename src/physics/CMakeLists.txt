@@ -22,6 +22,8 @@ set( OBJS
   thin_wall.F90
   thin_wall_solvers.F90
   thin_wall_hodlr.F90
+  thin_wall_hodlr_kernels.F90
+  thin_wall_hodlr_dev.F90
   mugtok_td.F90
 )
 
