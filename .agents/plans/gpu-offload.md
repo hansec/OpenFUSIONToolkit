@@ -1,23 +1,25 @@
 # GPU offload plan for OFT
 
-Status, 28 December 2026: **The Stage 1 gates are met, and the MUG linear solver (WPs 3.2 and 3.3) works on one
+Status, 29 December 2026: **The Stage 1 gates are met, and the MUG linear solver (WPs 3.2 and 3.3) works on one
 GPU.** On the A100, 3D MUG time steps are 2 to 8 times faster than with ILU on 32 cores at the same `lin_tol` of 1e-10
-(end of Stage 3), and ThinCurr's direct time-dependent solver is 11.6 times faster (end of Stage 1). This work, with C1, is on the
-branch `claude/gpu-stage1` (`b99f57a95`), which has no PR yet. The CPU improvements and fixes are in open PRs. Surveyed at
-commit `c6cae5d5`; line numbers refer to that commit.
+(end of Stage 3), and ThinCurr's direct time-dependent solver is 11.6 times faster (end of Stage 1). The CPU
+improvements, the fixes and the groundwork are merged. The GPU work is on the fork branch `claude/gpu-stage1`, which is
+up to date with `main` (`d807c84b9`) and goes to `main` in five PRs (end of section 5). Surveyed at commit `c6cae5d5`;
+line numbers refer to that commit.
 
 | PR | Content | State |
 |---|---|---|
-| [557][R17] | Correct the SuperLU ILUTP iteration counts in two tests, and run them in CI | Open, CI passes |
-| [558][R18] | WP 0.5: CPU tests pass with NVHPC | Open, CI passes |
-| [560][R19] | C1: ThinCurr Q2, Q3 and Q5 | Open, CI passes |
-| [561][R20] | C2: MUG Q1 and Q7 | Open, CI passes |
-| [562][R21] | WP 0.1: `oft_device` module, `none` and `shadow` backends | Open, CI passes |
-| [563][R22] | CPU build fixes for amdflang, and single-precision SuperLU checks | Open, CI passes |
-| [564][R23] | Outward normals of the boundary mesh | Open, CI passes |
-| [565][R24] | Leak of LU factors after a full update with periodic grids | Open, CI passes |
-| [566][R25] | Linear tolerance of the matrix-free sound wave tests | Open, CI passes |
-| [567][R26] | TokaMaker: time-dependent and stability solves without a plasma | Open, CI passes |
+| [557][R17] | Correct the SuperLU ILUTP iteration counts in two tests, and run them in CI | Merged |
+| [558][R18] | WP 0.5: CPU tests pass with NVHPC | Merged |
+| [560][R19] | C1: ThinCurr Q2, Q3 and Q5 | Merged |
+| [561][R20] | C2: MUG Q1 and Q7 | Merged |
+| [562][R21] | WP 0.1: `oft_device` module, `none` and `shadow` backends | Merged |
+| [563][R22] | CPU build fixes for amdflang, and single-precision SuperLU checks | Merged |
+| [564][R23] | Outward normals of the boundary mesh | Merged |
+| [565][R24] | Leak of LU factors after a full update with periodic grids | Merged |
+| [566][R25] | Linear tolerance of the matrix-free sound wave tests | Merged |
+| [567][R26] | TokaMaker: time-dependent and stability solves without a plasma | Merged |
+| [568][R27] | CI builds with the NVIDIA and AMD compilers (CPU only) | Merged |
 | [549][R16] | Threaded assembly without `ordered` regions (Q9) | Draft, conflicts with `main` |
 | [457][R11] | Quadrature cache for `xmhd.F90` (Q8) | Open, conflicts with `main` |
 
@@ -923,6 +925,23 @@ can reach.
 TokaMaker, Marklin, mugtok physics, ACA+ compression, field-line tracing, ARPACK, and
 multi-GPU ThinCurr.
 
+### PRs for the GPU work
+
+`claude/gpu-stage1` is too large for one review, so it is split. Each PR starts from `main` once the ones it needs are
+merged, and has to pass its GPU tests on the A100 first, as CI has no GPU.
+
+| # | Content | WPs | Needs |
+|---|---|---|---|
+| 1 | cuDSS as a package of the native LU solver, with the matrix and vectors on the host (branch `claude/cudss-solver`) | 1.4 | - |
+| 2 | `nvidia` backend; native vectors and matrices track their device copies; sparse, dense and vector kernels; cuDSS with vectors on the GPU | 1.1a, 1.1b, 1.2, 3.2 | 1 |
+| 3 | ThinCurr direct solvers: dense factorizations and threaded matrix fill | 1.3 | 2 |
+| 4 | MUG: symbolic factorization reused in 3D runs, GPU option in the 3D examples | 3.3 | 2 |
+| 5 | ThinCurr HODLR: packed blocks, matvec and block-Jacobi preconditioner on the GPU | 2.3, 2.4 | 2 |
+
+PR 5 is linear algebra only: assembly of the blocks (2.5) stays on the CPU. It is new work, and its gates are those of
+Stage 2. PRs 475 (MPI for HODLR models) and 549 are open and change the same file, so whichever comes later has
+to be updated.
+
 ### Order and parallel work
 
 ```
@@ -1137,6 +1156,7 @@ Vendor documentation, read December 2026. Recheck versions when starting a packa
 - [R24] PR 565: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/565
 - [R25] PR 566: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/566
 - [R26] PR 567: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/567
+- [R27] PR 568: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/568
 
 [R11]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/457
 [R15]: https://github.com/hansec/OpenFUSIONToolkit/blob/claude/gpu-stage0-543baf/.agents/plans/gpu-stage0-results.md
@@ -1150,4 +1170,5 @@ Vendor documentation, read December 2026. Recheck versions when starting a packa
 [R23]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/564
 [R24]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/565
 [R25]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/566
+[R27]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/568
 [R26]: https://github.com/OpenFUSIONToolkit/OpenFUSIONToolkit/pull/567
