@@ -379,3 +379,13 @@ With `pre_coarse=T`, setting `pre_neigs` to a positive value (`pre_neigs=N` in
 slowest \f$ \textrm{L}/\textrm{R} \f$ eigenmodes to the coarse space before smoothing. The eigenmodes are computed with
 ARPACK on the first run and reused by later runs on the same model while the resistivity is unchanged. These physical
 decay modes are usually not the modes that limit convergence, so they rarely reduce the iteration count further.
+
+\subsection doc_tw_main_hodlr_gpu Using a GPU
+If offload is enabled (`use_gpu` in \ref OpenFUSIONToolkit._core.OFT_env "OFT_env") products with the HODLR
+\f$ \textrm{L} \f$ matrix and the block-Jacobi preconditioner, with all of its options, run on the GPU. The vectors of
+time-dependent and frequency-response runs stay there between iterations. Partitioning and compression, factorization of
+the preconditioner blocks, and all B-field operators use the CPU.
+
+The \f$ \textrm{L} \f$ matrix is copied to the GPU for the first product and stays there for as long as the model exists. The
+preconditioner, which is about as large as the dense diagonal blocks, stays there for the length of a run. If either does not
+fit in the available GPU memory a warning is printed and the CPU is used for it instead.
