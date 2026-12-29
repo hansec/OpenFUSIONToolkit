@@ -237,21 +237,23 @@ def sound_setup(representation,nbase,nlevels,order,minlev,nu_mhd='-1',linear=Fal
     '''Write the input for a traveling sound wave and run test_sound (`representation` 'hcurl') or test_sound_lag
     ('lagrange')
 
-    `nu_mhd` gives the multigrid smoother iterations per level. Matrix-free Jacobian products (`mf`, nonlinear runs
-    only) are finite-difference approximations, so the linear tolerance is relaxed. `periodic=False` replaces the
-    triply periodic box by a box with walls (the wave is then no longer a solution, so errors are regression values
-    only), `xml` replaces the XML file of native runs and `nparts` sets the number of local partitions per process
-    (`xmhd_nparts`). `lin_tol` overrides the linear tolerance, `run_options` adds lines to `runtime_options` and
-    `return_stdout` also returns the run's standard output.
+    `nu_mhd` gives the multigrid smoother iterations per level and `mf` selects the matrix-free Newton-Krylov solver
+    (nonlinear runs only). `periodic=False` replaces the triply periodic box by a box with walls (the wave is then no
+    longer a solution, so errors are regression values only), `xml` replaces the XML file of native runs and `nparts`
+    sets the number of local partitions per process (`xmhd_nparts`). `lin_tol` overrides the linear tolerance,
+    `run_options` adds lines to `runtime_options` and `return_stdout` also returns the run's standard output.
     '''
     exe, rep_options, timeout = {'hcurl': ('./test_sound', " bbc='bc'\n nu_visc=0.\n", 2000),
                                  'lagrange': ('./test_sound_lag', " bbc='bc'\n nu_visc=0.\n k_db=1.\n", 1000)}[representation]
     # Start linear BDF2 runs with a backward Euler step
     if linear:
         rep_options += " xmhd_lin_euler_start=T\n"
-    mfnk = (not linear) and mf
+    # lin_tol is an absolute tolerance (solver%atol) and sets the accuracy of the solution, since steps typically take
+    # one Newton iteration. Automatic vel_scale makes the wave small (|dV/vel_scale| ~ 2e-6), so matrix-free runs need
+    # the same tolerance as the others; it is well above the error of their finite-difference Jacobian products
     if lin_tol is None:
-        lin_tol = '1.E-9' if mfnk else '1.E-12'
+        lin_tol = '1.E-12'
+    mfnk = (not linear) and mf
     nprocs = mpi_ranks(nbase, nlevels)
     if nparts > 1:
         # Total partitions per FE level, divided across processes
