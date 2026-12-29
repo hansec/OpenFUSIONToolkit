@@ -16,7 +16,11 @@
 MODULE thin_wall_hodlr
 USE, INTRINSIC :: iso_c_binding, ONLY: c_int, c_float, c_sizeof
 USE thin_wall
-USE oft_la_base, ONLY: OFT_ACCESS_READ, OFT_ACCESS_WRITE
+USE oft_la_base, ONLY: OFT_ACCESS_READ, OFT_ACCESS_WRITE, matrix_apply_cvec
+USE oft_native_la, ONLY: oft_native_cvector
+USE oft_gpu_lib, ONLY: gpu_free_memory
+USE oft_device, ONLY: oft_dev_get, oft_dev_use
+USE thin_wall_hodlr_dev, ONLY: tw_block_vals, tw_block_prod, tw_dev_vec, tw_dev_csr
 IMPLICIT NONE
 #include "local.h"
 !---------------------------------------------------------------------------------
@@ -61,6 +65,21 @@ type oft_tw_level
   INTEGER(4), POINTER, DIMENSION(:,:) :: mat_mask => NULL()
   TYPE(oft_tw_block), POINTER, DIMENSION(:) :: blocks => NULL()
 end type oft_tw_level
+!---------------------------------------------------------------------------------
+!> Data for products with a HODLR inductance matrix on the GPU, see @ref tw_hodlr_dev_setup
+!---------------------------------------------------------------------------------
+TYPE :: tw_hodlr_dev
+  LOGICAL :: ready = .FALSE. !< Data was set up?
+  LOGICAL :: failed = .FALSE. !< Matrix does not fit in GPU memory?
+  TYPE(tw_block_vals) :: vals !< Values of all blocks (the arrays of the matrix point to parts of it)
+  TYPE(tw_block_prod) :: prod !< Product with the blocks
+  TYPE(tw_dev_csr) :: p !< Junction map P (junction models)
+  TYPE(tw_dev_csr) :: pt !< Transpose of P (junction models)
+  TYPE(tw_dev_vec) :: aexp !< Source vectors on the expanded elements (junction models)
+  TYPE(tw_dev_vec) :: bexp !< Results on the expanded elements (junction models)
+  TYPE(tw_dev_vec) :: abuf !< Source vectors in products with arrays
+  TYPE(tw_dev_vec) :: bbuf !< Results of products with arrays
+END TYPE tw_hodlr_dev
 !---------------------------------------------------------------------------------
 !> Needs docs
 !---------------------------------------------------------------------------------
@@ -107,6 +126,7 @@ type, extends(oft_noop_matrix) :: oft_tw_hodlr_op
   INTEGER(4), POINTER, DIMENSION(:) :: jface => NULL() !< Reduced unknowns spanning several blocks (junction models) [jface_n]
   TYPE(tw_hodlr_jblock), POINTER, DIMENSION(:) :: jblocks => NULL() !< Reduced unknowns of each diagonal block and the hole/V-coil block (junction models) [ndense+1]
   type(tw_type), pointer :: tw_obj => NULL()
+  TYPE(tw_hodlr_dev) :: dev !< Data for products on the GPU
 contains
   !> Setup HODLR by performing partitioning and tagging block-block interactions
   procedure :: setup => tw_hodlr_setup
@@ -116,6 +136,8 @@ contains
   procedure :: compute_B => tw_hodlr_Bcompute
   !> Apply the matrix (L)
   procedure :: apply_real => tw_hodlr_Lapply
+  !> Apply the matrix to a complex vector (L)
+  PROCEDURE :: apply_complex => tw_hodlr_Lapply_comp
   !> Apply B-field operator
   procedure :: apply_bop => tw_hodlr_Bapply
   !> Assemble matrix (L)
@@ -231,6 +253,18 @@ CONTAINS
   PROCEDURE :: row => tw_aca_cellblock_row
   PROCEDURE :: col => tw_aca_cellblock_col
 END TYPE tw_aca_cellblock
+!------------------------------------------------------------------------------
+!> Move a block to a packed array, where the block pointer points to afterwards
+!------------------------------------------------------------------------------
+INTERFACE tw_hodlr_move_block
+  MODULE PROCEDURE move_block_r8
+  MODULE PROCEDURE move_block_r4
+  MODULE PROCEDURE move_block_c8
+  MODULE PROCEDURE move_block_c4
+END INTERFACE tw_hodlr_move_block
+PRIVATE :: move_block_r8, move_block_r4, move_block_c8, move_block_c4
+PRIVATE :: tw_block_vals, tw_block_prod, tw_dev_vec, tw_dev_csr
+PRIVATE :: oft_dev_get, oft_dev_use, gpu_free_memory, matrix_apply_cvec, oft_native_cvector
 CONTAINS
 !------------------------------------------------------------------------------
 !> Hole and V-coil columns of the inductance matrix, with ACA for groups of cells far from each hole
@@ -1711,6 +1745,7 @@ class(oft_vector), intent(inout) :: b
 integer(4) :: i,j,k,iblock,jblock,level
 real(8), allocatable :: row_tmp(:),col_tmp(:),int_tmp1(:),int_tmp2(:)
 REAL(8), POINTER :: avals(:),bvals(:),ared(:),bred(:)
+IF(tw_hodlr_dev_apply(self,a,b))RETURN
 NULLIFY(avals,bvals,ared,bred)
 CALL a%get_local(ared)
 CALL b%set(0.d0)
@@ -1841,6 +1876,7 @@ INTEGER(4), PARAMETER :: chunk = 64
 INTEGER(4) :: i,j,k,c0,mc,ne,np,nh,ni,nj,iblock,jblock,level,nbmax,kmax
 REAL(8), ALLOCATABLE :: av(:,:),bv(:,:),row_tmp(:,:),col_tmp(:,:),int_tmp1(:,:),int_tmp2(:,:)
 LOGICAL :: junc
+IF(tw_hodlr_dev_apply_multi(self,m,a,b))RETURN
 junc=ASSOCIATED(self%tw_obj%junc)
 ne=tw_nelems_exp(self%tw_obj)
 np=self%tw_obj%np_active
@@ -4320,4 +4356,408 @@ self%refactor=.TRUE.
 NULLIFY(self%mf_obj)
 DEBUG_STACK_POP
 end subroutine rbjprecond_delete
+!------------------------------------------------------------------------------
+!> Is there enough free GPU memory for new data?
+!!
+!! Prints a warning if there is not. Always `.TRUE.` if the free memory is not known.
+!------------------------------------------------------------------------------
+FUNCTION tw_hodlr_dev_fits(nbytes,name) RESULT(fits)
+INTEGER(i8), INTENT(in) :: nbytes !< Memory needed in bytes
+CHARACTER(LEN=*), INTENT(in) :: name !< Description of data for warning
+LOGICAL :: fits !< Is there enough free memory?
+INTEGER(i8) :: nfree
+CHARACTER(LEN=12) :: num(2)
+nfree=gpu_free_memory()
+fits=(nfree<0).OR.(nbytes<=nfree)
+IF(.NOT.fits)THEN
+  WRITE(num(1),'(F12.2)')REAL(nbytes,8)/1.d9
+  WRITE(num(2),'(F12.2)')REAL(nfree,8)/1.d9
+  CALL oft_warn(name//' needs '//TRIM(ADJUSTL(num(1)))//' GB of GPU memory but only '//TRIM(ADJUSTL(num(2)))// &
+    ' GB are free, using the CPU')
+END IF
+END FUNCTION tw_hodlr_dev_fits
+!------------------------------------------------------------------------------
+!> Device memory of a product before `finalize`, with work space for complex vectors [bytes]
+!------------------------------------------------------------------------------
+FUNCTION tw_hodlr_prod_bytes(prod) RESULT(nbytes)
+TYPE(tw_block_prod), INTENT(in) :: prod !< Product
+INTEGER(i8) :: nbytes !< Size in bytes
+nbytes=20_i8*prod%ns+5_i8*prod%nterm+36_i8*prod%nt+24_i8*(prod%ninput+prod%ncoef)+4_i8*prod%nout
+END FUNCTION tw_hodlr_prod_bytes
+!------------------------------------------------------------------------------
+!> Pack the blocks of the inductance matrix into one array and set up products on the GPU
+!!
+!! Blocks are moved one at a time, and the pointers to them are changed to parts of the packed array, so there
+!! is only one host copy of each block and all other code can use them as before. The device copy is current from
+!! then on, as the blocks do not change after they are computed. It is kept for as long as the matrix exists.
+!!
+!! The hole and V-coil columns are an off-diagonal block for the rows of surface elements, and a
+!! diagonal block for the rows of holes and V-coils.
+!------------------------------------------------------------------------------
+SUBROUTINE tw_hodlr_dev_setup(self)
+CLASS(oft_tw_hodlr_op), INTENT(inout) :: self !< HODLR operator
+INTEGER(i4) :: i,k,ni,nj,ne,np,nh,level,iblock,jblock,is,ix,jx,ic
+INTEGER(i4), ALLOCATABLE :: xpos(:,:),ncoef(:),kr(:),lc(:),hinds(:),einds(:)
+INTEGER(i8) :: nvals
+INTEGER(i8), ALLOCATABLE :: odense(:),ofull(:),ou(:),ov(:)
+REAL(r8), ALLOCATABLE :: vals(:)
+TYPE(tw_type), POINTER :: tw
+TYPE(oft_tw_block), POINTER :: bi,bj
+tw=>self%tw_obj
+ne=tw_nelems_exp(tw)
+np=tw%np_active
+nh=tw%nholes+tw%n_vcoils
+hinds=[(np+i,i=1,nh)]
+!---Position of each block
+ALLOCATE(odense(self%ndense),ofull(self%nsparse),ou(self%nsparse),ov(self%nsparse),ncoef(self%nsparse))
+nvals=0
+DO i=1,self%ndense
+  odense(i)=nvals+1
+  nvals=nvals+SIZE(self%dense_mats(i)%M,KIND=i8)
+END DO
+DO i=1,self%nsparse
+  ncoef(i)=0
+  IF(ASSOCIATED(self%aca_dense(i)%M))THEN
+    ofull(i)=nvals+1
+    nvals=nvals+SIZE(self%aca_dense(i)%M,KIND=i8)
+  ELSE
+    ncoef(i)=SIZE(self%aca_V_mats(i)%M,DIM=1)
+    ou(i)=nvals+1
+    ov(i)=ou(i)+SIZE(self%aca_U_mats(i)%M,KIND=i8)
+    nvals=ov(i)-1+SIZE(self%aca_V_mats(i)%M,KIND=i8)
+  END IF
+END DO
+!---First stage: diagonal and uncompressed blocks, and coefficients of compressed blocks (V a and U^T a)
+k=0
+DO i=1,self%nlevels
+  k=MAX(k,self%levels(i)%nblocks)
+END DO
+ALLOCATE(xpos(k,self%nlevels))
+xpos=0
+CALL self%dev%prod%init(ne,2)
+ic=-1
+IF(ANY(ncoef>0))ic=self%dev%prod%add_coef(1,2*SUM(ncoef))
+DO i=1,self%ndense
+  level=self%dense_blocks(1,i)
+  iblock=self%dense_blocks(2,i)
+  jblock=self%dense_blocks(3,i)
+  bi=>self%levels(level)%blocks(iblock)
+  bj=>self%levels(level)%blocks(jblock)
+  ix=block_input(level,iblock)
+  is=self%dev%prod%add_block(1,bj%nelems,bi%nelems,bj%nelems,odense(i),.FALSE.,ix,1)
+  CALL self%dev%prod%add_output(is,bj%nelems,bi%nelems,rows=bj%ielem(1:bj%nelems))
+END DO
+DO i=1,self%nsparse
+  level=self%sparse_blocks(1,i)
+  iblock=self%sparse_blocks(2,i)
+  jblock=self%sparse_blocks(3,i)
+  bi=>self%levels(level)%blocks(iblock)
+  bj=>self%levels(level)%blocks(jblock)
+  ni=bi%nelems
+  nj=bj%nelems
+  ix=block_input(level,iblock)
+  jx=block_input(level,jblock)
+  k=ncoef(i)
+  IF(k==0)THEN
+    is=self%dev%prod%add_block(1,nj,ni,nj,ofull(i),.FALSE.,ix,1)
+    CALL self%dev%prod%add_output(is,nj,ni,rows=bj%ielem(1:nj))
+    is=self%dev%prod%add_block(1,nj,ni,nj,ofull(i),.TRUE.,jx,1)
+    CALL self%dev%prod%add_output(is,ni,nj,rows=bi%ielem(1:ni))
+  ELSE
+    is=self%dev%prod%add_block(1,k,ni,k,ov(i),.FALSE.,ix,1)
+    CALL self%dev%prod%add_output(is,k,ni,ix=ic)
+    is=self%dev%prod%add_block(1,nj,k,nj,ou(i),.TRUE.,jx,1)
+    CALL self%dev%prod%add_output(is,k,nj,ix=ic-k)
+    ic=ic-2*k
+  END IF
+END DO
+IF(nh>0)THEN
+  einds=[(i,i=1,np)]
+  ix=self%dev%prod%add_input(hinds)
+  jx=self%dev%prod%add_input(einds)
+  is=self%dev%prod%add_block(1,ne,nh,ne,nvals+1,.FALSE.,ix,1)
+  CALL self%dev%prod%add_output(is,ne,nh,rows=[einds,hinds])
+  is=self%dev%prod%add_block(1,np,nh,ne,nvals+1,.TRUE.,jx,1)
+  CALL self%dev%prod%add_output(is,nh,np,rows=hinds)
+  nvals=nvals+INT(ne,i8)*nh
+END IF
+!---Second stage: other factor of the compressed blocks
+ic=-1
+DO i=1,self%nsparse
+  k=ncoef(i)
+  IF(k==0)CYCLE
+  level=self%sparse_blocks(1,i)
+  bi=>self%levels(level)%blocks(self%sparse_blocks(2,i))
+  bj=>self%levels(level)%blocks(self%sparse_blocks(3,i))
+  ni=bi%nelems
+  nj=bj%nelems
+  is=self%dev%prod%add_block(2,nj,k,nj,ou(i),.FALSE.,ic,1)
+  CALL self%dev%prod%add_output(is,nj,k,rows=bj%ielem(1:nj))
+  is=self%dev%prod%add_block(2,k,ni,k,ov(i),.TRUE.,ic-k,1)
+  CALL self%dev%prod%add_output(is,ni,k,rows=bi%ielem(1:ni))
+  ic=ic-2*k
+END DO
+!---Nothing has been changed yet, so the CPU can still be used if there is not enough memory
+IF(.NOT.tw_hodlr_dev_fits(8*nvals+tw_hodlr_prod_bytes(self%dev%prod),'HODLR inductance matrix'))THEN
+  CALL self%dev%prod%delete()
+  self%dev%failed=.TRUE.
+  RETURN
+END IF
+CALL self%dev%prod%finalize()
+!---Move blocks
+ALLOCATE(self%dev%vals%r8(nvals))
+!$omp parallel do schedule(static)
+DO i=1,self%ndense
+  CALL tw_hodlr_move_block(self%dense_mats(i)%M,self%dev%vals%r8,odense(i))
+END DO
+!$omp parallel do schedule(static)
+DO i=1,self%nsparse
+  IF(ncoef(i)==0)THEN
+    CALL tw_hodlr_move_block(self%aca_dense(i)%M,self%dev%vals%r8,ofull(i))
+  ELSE
+    CALL tw_hodlr_move_block(self%aca_U_mats(i)%M,self%dev%vals%r8,ou(i))
+    CALL tw_hodlr_move_block(self%aca_V_mats(i)%M,self%dev%vals%r8,ov(i))
+  END IF
+END DO
+IF(nh>0)CALL tw_hodlr_move_block(self%hole_Vcoil_mat%M,self%dev%vals%r8,nvals+1-INT(ne,i8)*nh)
+CALL self%dev%vals%setup()
+!---Junction map
+IF(ASSOCIATED(tw%junc))THEN
+  CALL tw_junction_map(tw,kr,lc,vals)
+  CALL self%dev%p%setup(ne,tw%nelems,kr,lc,vals,.FALSE.)
+  CALL self%dev%pt%setup(ne,tw%nelems,kr,lc,vals,.TRUE.)
+END IF
+self%dev%ready=.TRUE.
+CONTAINS
+!> Position of the entries of a block in the work vector of the product
+FUNCTION block_input(ilevel,ib) RESULT(ipos)
+INTEGER(i4), INTENT(in) :: ilevel !< Level
+INTEGER(i4), INTENT(in) :: ib !< Block
+INTEGER(i4) :: ipos !< Position of the first entry
+IF(xpos(ib,ilevel)==0)xpos(ib,ilevel)=self%dev%prod%add_input( &
+  self%levels(ilevel)%blocks(ib)%ielem(1:self%levels(ilevel)%blocks(ib)%nelems))
+ipos=xpos(ib,ilevel)
+END FUNCTION block_input
+END SUBROUTINE tw_hodlr_dev_setup
+!------------------------------------------------------------------------------
+!> Move a block to a packed array, where the block pointer points to afterwards
+!------------------------------------------------------------------------------
+SUBROUTINE move_block_r8(M,vals,offset)
+REAL(r8), POINTER, CONTIGUOUS, INTENT(inout) :: M(:,:) !< Block
+REAL(r8), POINTER, CONTIGUOUS, INTENT(in) :: vals(:) !< Packed blocks
+INTEGER(i8), INTENT(in) :: offset !< Position of the first value of the block
+INTEGER(i4) :: j,k,n1,n2
+n1=SIZE(M,DIM=1)
+n2=SIZE(M,DIM=2)
+DO k=1,n2
+  DO j=1,n1
+    vals(offset+INT(k-1,i8)*n1+j-1)=M(j,k)
+  END DO
+END DO
+DEALLOCATE(M)
+M(1:n1,1:n2)=>vals(offset:offset+INT(n1,i8)*n2-1)
+END SUBROUTINE move_block_r8
+!------------------------------------------------------------------------------
+!> Move a block to a packed array, where the block pointer points to afterwards (single precision)
+!------------------------------------------------------------------------------
+SUBROUTINE move_block_r4(M,vals,offset)
+REAL(r4), POINTER, CONTIGUOUS, INTENT(inout) :: M(:,:) !< Block
+REAL(r4), POINTER, CONTIGUOUS, INTENT(in) :: vals(:) !< Packed blocks
+INTEGER(i8), INTENT(in) :: offset !< Position of the first value of the block
+INTEGER(i4) :: j,k,n1,n2
+n1=SIZE(M,DIM=1)
+n2=SIZE(M,DIM=2)
+DO k=1,n2
+  DO j=1,n1
+    vals(offset+INT(k-1,i8)*n1+j-1)=M(j,k)
+  END DO
+END DO
+DEALLOCATE(M)
+M(1:n1,1:n2)=>vals(offset:offset+INT(n1,i8)*n2-1)
+END SUBROUTINE move_block_r4
+!------------------------------------------------------------------------------
+!> Move a block to a packed array, where the block pointer points to afterwards (complex)
+!------------------------------------------------------------------------------
+SUBROUTINE move_block_c8(M,vals,offset)
+COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(inout) :: M(:,:) !< Block
+COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(in) :: vals(:) !< Packed blocks
+INTEGER(i8), INTENT(in) :: offset !< Position of the first value of the block
+INTEGER(i4) :: j,k,n1,n2
+n1=SIZE(M,DIM=1)
+n2=SIZE(M,DIM=2)
+DO k=1,n2
+  DO j=1,n1
+    vals(offset+INT(k-1,i8)*n1+j-1)=M(j,k)
+  END DO
+END DO
+DEALLOCATE(M)
+M(1:n1,1:n2)=>vals(offset:offset+INT(n1,i8)*n2-1)
+END SUBROUTINE move_block_c8
+!------------------------------------------------------------------------------
+!> Move a block to a packed array, where the block pointer points to afterwards (complex, single precision)
+!------------------------------------------------------------------------------
+SUBROUTINE move_block_c4(M,vals,offset)
+COMPLEX(c4), POINTER, CONTIGUOUS, INTENT(inout) :: M(:,:) !< Block
+COMPLEX(c4), POINTER, CONTIGUOUS, INTENT(in) :: vals(:) !< Packed blocks
+INTEGER(i8), INTENT(in) :: offset !< Position of the first value of the block
+INTEGER(i4) :: j,k,n1,n2
+n1=SIZE(M,DIM=1)
+n2=SIZE(M,DIM=2)
+DO k=1,n2
+  DO j=1,n1
+    vals(offset+INT(k-1,i8)*n1+j-1)=M(j,k)
+  END DO
+END DO
+DEALLOCATE(M)
+M(1:n1,1:n2)=>vals(offset:offset+INT(n1,i8)*n2-1)
+END SUBROUTINE move_block_c4
+!------------------------------------------------------------------------------
+!> Should products with the inductance matrix use the GPU? Sets up the data they need
+!------------------------------------------------------------------------------
+FUNCTION tw_hodlr_dev_use(self) RESULT(use_dev)
+CLASS(oft_tw_hodlr_op), INTENT(inout) :: self !< HODLR operator
+LOGICAL :: use_dev !< Use the GPU?
+use_dev=.FALSE.
+IF(self%dev%failed.OR.(.NOT.oft_dev_use(self%tw_obj%nelems)))RETURN
+IF(.NOT.self%dev%ready)CALL tw_hodlr_dev_setup(self)
+use_dev=self%dev%ready
+END FUNCTION tw_hodlr_dev_use
+!------------------------------------------------------------------------------
+!> Products of the inductance matrix with real vectors on the GPU
+!------------------------------------------------------------------------------
+SUBROUTINE tw_hodlr_dev_prod_r(self,m,a,b)
+CLASS(oft_tw_hodlr_op), INTENT(inout) :: self !< HODLR operator
+INTEGER(i4), INTENT(in) :: m !< Number of vectors
+REAL(r8), POINTER, CONTIGUOUS, INTENT(in) :: a(:) !< Source vectors (device) [nelems*m]
+REAL(r8), POINTER, CONTIGUOUS, INTENT(in) :: b(:) !< Results (device) [nelems*m]
+INTEGER(i4) :: ne
+REAL(r8), POINTER, CONTIGUOUS :: vals(:),ae(:),be(:)
+ne=tw_nelems_exp(self%tw_obj)
+CALL oft_dev_get(self%dev%vals%dev,vals)
+IF(ASSOCIATED(self%tw_obj%junc))THEN
+  CALL self%dev%aexp%setup(INT(ne,i8)*m)
+  CALL self%dev%bexp%setup(INT(ne,i8)*m)
+  CALL self%dev%aexp%get_r(ae)
+  CALL self%dev%bexp%get_r(be)
+  CALL self%dev%p%apply(m,a,ae)
+  CALL self%dev%prod%apply(vals,m,ne,ae,ne,be,.FALSE.)
+  CALL self%dev%pt%apply(m,be,b)
+ELSE
+  CALL self%dev%prod%apply(vals,m,ne,a,ne,b,.FALSE.)
+END IF
+END SUBROUTINE tw_hodlr_dev_prod_r
+!------------------------------------------------------------------------------
+!> Products of the inductance matrix with complex vectors on the GPU
+!------------------------------------------------------------------------------
+SUBROUTINE tw_hodlr_dev_prod_c(self,m,a,b)
+CLASS(oft_tw_hodlr_op), INTENT(inout) :: self !< HODLR operator
+INTEGER(i4), INTENT(in) :: m !< Number of vectors
+COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(in) :: a(:) !< Source vectors (device) [nelems*m]
+COMPLEX(c8), POINTER, CONTIGUOUS, INTENT(in) :: b(:) !< Results (device) [nelems*m]
+INTEGER(i4) :: ne
+REAL(r8), POINTER, CONTIGUOUS :: vals(:)
+COMPLEX(c8), POINTER, CONTIGUOUS :: ae(:),be(:)
+ne=tw_nelems_exp(self%tw_obj)
+CALL oft_dev_get(self%dev%vals%dev,vals)
+IF(ASSOCIATED(self%tw_obj%junc))THEN
+  CALL self%dev%aexp%setup(2_i8*ne*m)
+  CALL self%dev%bexp%setup(2_i8*ne*m)
+  CALL self%dev%aexp%get_c(ae)
+  CALL self%dev%bexp%get_c(be)
+  CALL self%dev%p%apply(m,a,ae)
+  CALL self%dev%prod%apply(vals,m,ne,ae,ne,be,.FALSE.)
+  CALL self%dev%pt%apply(m,be,b)
+ELSE
+  CALL self%dev%prod%apply(vals,m,ne,a,ne,b,.FALSE.)
+END IF
+END SUBROUTINE tw_hodlr_dev_prod_c
+!------------------------------------------------------------------------------
+!> Apply the inductance matrix on the GPU, if it is used
+!------------------------------------------------------------------------------
+FUNCTION tw_hodlr_dev_apply(self,a,b) RESULT(done)
+CLASS(oft_tw_hodlr_op), INTENT(inout) :: self !< HODLR operator
+CLASS(oft_vector), TARGET, INTENT(inout) :: a !< Source vector
+CLASS(oft_vector), INTENT(inout) :: b !< Result
+LOGICAL :: done !< Product was computed? (otherwise nothing is changed)
+REAL(r8), POINTER, CONTIGUOUS :: av(:),bv(:)
+done=.FALSE.
+SELECT TYPE(a)
+CLASS IS(oft_native_vector)
+  SELECT TYPE(b)
+  CLASS IS(oft_native_vector)
+    IF(.NOT.tw_hodlr_dev_use(self))RETURN
+    CALL a%borrow_device(av,OFT_ACCESS_READ)
+    CALL b%borrow_device(bv,OFT_ACCESS_WRITE)
+    CALL tw_hodlr_dev_prod_r(self,1,av,bv)
+    CALL a%release_device(av,OFT_ACCESS_READ)
+    CALL b%release_device(bv,OFT_ACCESS_WRITE)
+    done=.TRUE.
+  END SELECT
+END SELECT
+END FUNCTION tw_hodlr_dev_apply
+!------------------------------------------------------------------------------
+!> Apply the inductance matrix to a complex vector
+!!
+!! On the CPU this is one product each for the real and imaginary parts.
+!------------------------------------------------------------------------------
+SUBROUTINE tw_hodlr_Lapply_comp(self,a,b)
+CLASS(oft_tw_hodlr_op), INTENT(inout) :: self !< HODLR operator
+CLASS(oft_cvector), TARGET, INTENT(inout) :: a !< Source vector
+CLASS(oft_cvector), INTENT(inout) :: b !< Result
+COMPLEX(c8), POINTER, CONTIGUOUS :: av(:),bv(:)
+SELECT TYPE(a)
+CLASS IS(oft_native_cvector)
+  SELECT TYPE(b)
+  CLASS IS(oft_native_cvector)
+    IF(tw_hodlr_dev_use(self))THEN
+      CALL a%borrow_device(av,OFT_ACCESS_READ)
+      CALL b%borrow_device(bv,OFT_ACCESS_WRITE)
+      CALL tw_hodlr_dev_prod_c(self,1,av,bv)
+      CALL a%release_device(av,OFT_ACCESS_READ)
+      CALL b%release_device(bv,OFT_ACCESS_WRITE)
+      RETURN
+    END IF
+  END SELECT
+END SELECT
+CALL matrix_apply_cvec(self,a,b)
+END SUBROUTINE tw_hodlr_Lapply_comp
+!------------------------------------------------------------------------------
+!> Apply the inductance matrix to several vectors in host arrays on the GPU, if it is used
+!!
+!! The vectors are processed in small groups to limit memory for work arrays, which are not faster with more vectors.
+!------------------------------------------------------------------------------
+FUNCTION tw_hodlr_dev_apply_multi(self,m,a,b) RESULT(done)
+CLASS(oft_tw_hodlr_op), INTENT(inout) :: self !< HODLR operator
+INTEGER(i4), INTENT(in) :: m !< Number of vectors
+REAL(r8), CONTIGUOUS, INTENT(in) :: a(:,:) !< Source vectors [nelems,m]
+REAL(r8), CONTIGUOUS, INTENT(inout) :: b(:,:) !< Results [nelems,m]
+LOGICAL :: done !< Products were computed? (otherwise nothing is changed)
+INTEGER(i4), PARAMETER :: chunk = 8
+INTEGER(i4) :: i,j,j0,mc,n
+REAL(r8), POINTER, CONTIGUOUS :: av(:),bv(:)
+done=.FALSE.
+IF(.NOT.tw_hodlr_dev_use(self))RETURN
+n=self%tw_obj%nelems
+DO j0=0,m-1,chunk
+  mc=MIN(chunk,m-j0)
+  CALL self%dev%abuf%setup(INT(n,i8)*MIN(chunk,m))
+  CALL self%dev%bbuf%setup(INT(n,i8)*MIN(chunk,m))
+  DO j=1,mc
+    DO i=1,n
+      self%dev%abuf%v((j-1)*n+i)=a(i,j0+j)
+    END DO
+  END DO
+  CALL self%dev%abuf%to_device()
+  CALL self%dev%abuf%get_r(av)
+  CALL self%dev%bbuf%get_r(bv)
+  CALL tw_hodlr_dev_prod_r(self,mc,av,bv)
+  CALL self%dev%bbuf%to_host()
+  DO j=1,mc
+    DO i=1,n
+      b(i,j0+j)=self%dev%bbuf%v((j-1)*n+i)
+    END DO
+  END DO
+END DO
+done=.TRUE.
+END FUNCTION tw_hodlr_dev_apply_multi
 END MODULE thin_wall_hodlr
