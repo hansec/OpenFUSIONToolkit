@@ -18,4 +18,6 @@ install(FILES eval_vmec_b_on_mesh.py DESTINATION examples/StellaMaker/MRX_benchm
 configure_file( eval_vmec_b_on_mesh.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 install(FILES plot_mrx_benchmark.py DESTINATION examples/StellaMaker/MRX_benchmark COMPONENT examples)
 configure_file( plot_mrx_benchmark.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+install(FILES run_stellamaker.py DESTINATION examples/StellaMaker/MRX_benchmark COMPONENT examples)
+configure_file( run_stellamaker.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 oft_add_exe( StellaMaker_MRX.F90 )
