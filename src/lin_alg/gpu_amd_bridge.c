@@ -5,7 +5,8 @@
 *------------------------------------------------------------------------------
 * AMD library interface for GPU offload: sparse products (rocSPARSE) and dense products
 * (rocBLAS). Provides the same functions as gpu_nvidia_bridge.c, except for dense factorizations, which
-* gpu_lib.F90 does on the CPU. Fortran interfaces are in gpu_lib.F90, which is the only caller.
+* gpu_lib.F90 does on the CPU. Fortran interfaces are in gpu_lib.F90, which is the only caller, apart
+* from the functions at the end for STRUMPACK (strumpack_bridge.cxx).
 *
 * All arrays are device addresses, unless noted. Every function waits for completion before
 * returning. Calls are serialized by the caller, as they share one set of library handles.
@@ -247,24 +248,42 @@ int oft_gpu_dense_mult_c(int device, int cmat, int cvec, int trans, int nr, int 
     return ierr;
 }
 
-/* Free device memory in bytes (-1 if unknown). GPUs that are part of a CPU use the same memory as
-*  the host, which HIP does not consider, so what is available to new host allocations is also a limit */
+/* Memory available to new host allocations in bytes if the GPU uses the same memory (-1 if it has its own) */
+int64_t oft_gpu_shared_free_c(int device) {
+    int integrated = 0;
+    int64_t avail = -1;
+    char line[256];
+    unsigned long long kbytes;
+    FILE *fid;
+    if ( hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device) != hipSuccess || !integrated ) return -1;
+    fid = fopen("/proc/meminfo", "r");
+    while ( fid && fgets(line, sizeof(line), fid) ) {
+        if ( sscanf(line, "MemAvailable: %llu kB", &kbytes) != 1 ) continue;
+        avail = 1024*(int64_t)kbytes;
+        break;
+    }
+    if ( fid ) fclose(fid);
+    return avail;
+}
+
+/* Free device memory in bytes (-1 if unknown). HIP does not consider host use of memory shared with the
+*  GPU, so what is available to the host is also a limit */
 int64_t oft_gpu_free_memory_c(int device) {
     size_t avail = 0, total = 0;
-    int integrated = 0;
+    int64_t shared;
     if ( setup(device) != INFO_OK ) return -1;
     if ( hip_error(hipMemGetInfo(&avail, &total), "memory query") != INFO_OK ) return -1;
-    if ( hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device) == hipSuccess && integrated ) {
-        char line[256];
-        unsigned long long kbytes;
-        FILE *fid = fopen("/proc/meminfo", "r");
-        while ( fid && fgets(line, sizeof(line), fid) ) {
-            if ( sscanf(line, "MemAvailable: %llu kB", &kbytes) != 1 ) continue;
-            if ( 1024*kbytes < avail ) avail = 1024*kbytes;
-            break;
-        }
-        if ( fid ) fclose(fid);
-    }
+    shared = oft_gpu_shared_free_c(device);
+    if ( shared >= 0 && (size_t)shared < avail ) avail = shared;
     return (int64_t)avail;
+}
+
+/* Select the device for other libraries, which may call HIP from all OpenMP threads */
+int oft_gpu_select_c(int device) {
+    int nerr = 0;
+    TRY( hip_error(hipSetDevice(device), "device selection") );
+#pragma omp parallel reduction(+:nerr)
+    nerr += (hipSetDevice(device) != hipSuccess);
+    return nerr ? INFO_FAILED : INFO_OK;
 }
 #endif

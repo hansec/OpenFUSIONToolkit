@@ -211,6 +211,11 @@ END TYPE mkl_ilu_struc
 !! the non-zero pattern has not changed. A full factorization is also performed
 !! automatically if the non-zero pattern or any of the options below has changed since
 !! the last factorization.
+!!
+!! @note If offload is enabled in builds for AMD GPUs (`OFT_GPU_BACKEND=amd`) and STRUMPACK was
+!! built with HIP, factorizations use the GPU for matrices of sufficient size (see
+!! @ref oft_device::oft_dev_use "oft_dev_use"), one at a time. Solves always use the CPU, as do
+!! factorizations with compression and distributed ones.
 !------------------------------------------------------------------------------
 TYPE :: strumpack_struc
   INTEGER(i4) :: comp_type = -1 !< Compression type (0 -> none, 1 -> HSS, 2 -> BLR, -1 -> default [none])
@@ -218,6 +223,7 @@ TYPE :: strumpack_struc
   INTEGER(i4) :: max_rank = -1 !< Maximum rank of compressed blocks
   INTEGER(i4) :: min_sep_size = -1 !< Minimum separator size for compression
   LOGICAL :: verbose = .FALSE. !< Print STRUMPACK compression/factorization information
+  LOGICAL :: use_gpu = .TRUE. !< Factor on the GPU if offload is enabled and supported?
   REAL(r8) :: comp_rel_tol = -1.d0 !< Relative compression tolerance
   REAL(r8) :: comp_abs_tol = -1.d0 !< Absolute compression tolerance
   TYPE(C_PTR) :: f_factors = C_NULL_PTR !< STRUMPACK factorization pointer
@@ -752,7 +758,7 @@ INTERFACE
 !------------------------------------------------------------------------------
   SUBROUTINE oft_strumpack_sparse(iopt,n,nnz,nrhs,values,colind,rowptr,b,ldb, &
     f_factors,comp_type,rel_tol,abs_tol,leaf_size,max_rank,min_sep_size, &
-    verbose,matching,info) BIND(C,NAME="oft_strumpack_sparse_c")
+    verbose,matching,gpu,info) BIND(C,NAME="oft_strumpack_sparse_c")
   IMPORT c_int, c_double, c_ptr
   INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> performs LU decomposition for the
   !! first time, 2 -> performs solve, 3 -> refactor matrix with the
@@ -774,6 +780,7 @@ INTERFACE
   INTEGER(c_int), VALUE, INTENT(in) :: min_sep_size !< Minimum separator size for compression (<=0 -> default)
   INTEGER(c_int), VALUE, INTENT(in) :: verbose !< Print STRUMPACK information (0 -> no, 1 -> yes)
   INTEGER(c_int), VALUE, INTENT(in) :: matching !< Row permutation from MC64 matching (0 -> none, 1 -> default)
+  INTEGER(c_int), VALUE, INTENT(in) :: gpu !< Device number of GPU for factorizations (-1 -> use the CPU)
   INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success)
   END SUBROUTINE oft_strumpack_sparse
 #ifdef HAVE_STRUMPACK_MPI
@@ -1804,7 +1811,7 @@ end subroutine lusolver_setup_xml
 !> Read STRUMPACK solver options from XML definition
 !!
 !! Supported elements: `comp_type` {none, hss, blr}, `comp_rel_tol`, `comp_abs_tol`,
-!! `leaf_size`, `max_rank`, `min_sep_size`, `verbose`
+!! `leaf_size`, `max_rank`, `min_sep_size`, `verbose`, `use_gpu`
 !------------------------------------------------------------------------------
 subroutine strumpack_setup_xml(self,strumpack_node)
 TYPE(strumpack_struc), INTENT(inout) :: self
@@ -1859,6 +1866,11 @@ IF(ierr==0)THEN
   CALL xml_read_content(current_node,self%verbose,iostat=ierr)
   IF(ierr/=0)CALL oft_xml_abort("Error reading `verbose` node","strumpack_setup_xml",__FILE__)
 END IF
+CALL xml_get_element(strumpack_node,"use_gpu",current_node,ierr)
+IF(ierr==0)THEN
+  CALL xml_read_content(current_node,self%use_gpu,iostat=ierr)
+  IF(ierr/=0)CALL oft_xml_abort("Error reading `use_gpu` node","strumpack_setup_xml",__FILE__)
+END IF
 DEBUG_STACK_POP
 end subroutine strumpack_setup_xml
 !------------------------------------------------------------------------------
@@ -1899,17 +1911,21 @@ INTEGER(i4), INTENT(in) :: ldb !< Lowest dimension of `b`
 REAL(r8), INTENT(inout) :: b(ldb,nrhs) !< Right hand side -> overwritten with solution [ldb,nrhs]
 LOGICAL(c_bool), INTENT(in) :: row_perm !< Permute rows (MC64 matching) before factorization?
 INTEGER(i4), INTENT(out) :: info !< Solver return status (0 -> success)
-INTEGER(i4) :: idummy(1)
+INTEGER(i4) :: idummy(1),gpu
 DEBUG_STACK_PUSH
+gpu=-1
+#ifdef HAVE_STRUMPACK_GPU
+IF(self%use_gpu.AND.oft_dev_use(n))gpu=oft_env%gpu_device
+#endif
 IF(mode==4)THEN
   idummy=0
   CALL oft_strumpack_sparse(mode,0,0,0,values,idummy,idummy,b,1,self%f_factors, &
     self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
-    self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),info)
+    self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),gpu,info)
 ELSE
   CALL oft_strumpack_sparse(mode,n,nnz,nrhs,values,self%lc,self%kr,b,ldb,self%f_factors, &
     self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
-    self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),info)
+    self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,LOGICAL(row_perm)),gpu,info)
 END IF
 DEBUG_STACK_POP
 END SUBROUTINE strumpack_sparse_call

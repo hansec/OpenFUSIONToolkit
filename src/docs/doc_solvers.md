@@ -79,13 +79,23 @@ Native STRUMPACK options, in a `<strumpack>` group (values of `-1` or omitted us
 | `max_rank`     | Maximum rank of compressed blocks | int | No |
 | `min_sep_size` | Minimum separator size for compression | int | No |
 | `verbose`      | Print STRUMPACK information | bool | No |
+| `use_gpu`      | Factor on the GPU if supported and offload is enabled, see below (default: true) | bool | No |
 
 \note With compression the STRUMPACK factorization is approximate, which is intended for use as a
 preconditioner (eg. Block Jacobi sub-solver). STRUMPACK's iterative refinement is not supported. A
 refactorization with an unchanged non-zero pattern reuses the reordering and MC64 matching/scaling from the
 last full factorization (local and distributed solves). STRUMPACK only pivots within each front, so after large
 changes in matrix values the solution can be inaccurate unless a full factorization is requested
-(`update(.TRUE.)`, as for a change in the non-zero pattern), even though the pattern has not changed.
+(`update(.TRUE.)`, as for a change in the non-zero pattern), even though the pattern has not changed. A
+warning is printed if the first solution after a factorization is inaccurate (local solves without compression).
+
+\note In builds for AMD GPUs (`OFT_GPU_BACKEND=amd`) with a STRUMPACK library built with HIP
+(`--strumpack_hip=<GPU types>` with `build_libs.py`), STRUMPACK factors matrices on the GPU if offload is enabled
+(`use_gpu` runtime option) and the matrix has at least `gpu_min_size` rows. Reordering and all solves use the CPU, as
+STRUMPACK needs the MAGMA library to solve on a GPU, and so do factorizations with compression or with `distributed`.
+Only one factorization in each MPI task uses the GPU at a time. If the GPU shares the memory of the host and there is
+not enough for the factorization, a warning is printed and the CPU is used. This is checked for each task on its
+own, so tasks that share a GPU can still run out of memory, in which case STRUMPACK ends the program.
 
 Native cuDSS options, in a `<cudss>` group
 

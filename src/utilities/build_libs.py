@@ -1959,7 +1959,7 @@ class SCALAPACK(package):
 
 
 class STRUMPACK(package):
-    def __init__(self, build_openmp, with_mpi=False, comp_wrapper=False, shared_libs=False):
+    def __init__(self, build_openmp, with_mpi=False, comp_wrapper=False, shared_libs=False, hip_arch=None):
         self.name = "STRUMPACK"
         self.url = "https://github.com/pghysels/STRUMPACK/archive/refs/tags/v8.1.0.tar.gz"
         self.build_dir = "STRUMPACK-8.1.0"
@@ -1967,6 +1967,7 @@ class STRUMPACK(package):
         self.with_mpi = with_mpi
         self.comp_wrapper = comp_wrapper
         self.shared_libs = shared_libs
+        self.hip_arch = hip_arch
 
     def setup(self, config_dict):
         self.config_dict = config_dict.copy()
@@ -1984,16 +1985,28 @@ class STRUMPACK(package):
         #
         return self.config_dict
 
+    def find_rocm(self):
+        # ROCm installation with all libraries that STRUMPACK uses
+        rocm_path = os.environ.get('ROCM_PATH')
+        if not rocm_path:
+            result, errcode = run_command("hipconfig --rocmpath")
+            rocm_path = result.strip() if errcode == 0 else "/opt/rocm"
+        missing = [name for name in ('hip', 'hipblas', 'hipsparse', 'rocblas', 'rocprim', 'rocsolver')
+                   if not os.path.isdir(os.path.join(rocm_path, 'lib', 'cmake', name))]
+        if missing:
+            error_exit('STRUMPACK with HIP requires missing ROCm packages: ' + ', '.join(missing),
+                       ('Searched in "{0}", set ROCM_PATH to use another ROCm installation'.format(rocm_path),))
+        return rocm_path
+
     def setup_build(self):
         if ver_lt(self.config_dict.get('CMAKE_VERSION','0.0'),"3.21"):
             error_exit('CMAKE >= 3.21 required for STRUMPACK', ('Update or retry with "--build_cmake=1" to build a compatible version',))
-        # Local build (optionally with MPI using ScaLAPACK), all GPU and optional TPLs disabled
+        # Local build (optionally with MPI using ScaLAPACK, and with HIP for AMD GPUs), other GPU and optional TPLs disabled
         cmake_options = [
             "-DCMAKE_INSTALL_PREFIX:PATH={STRUMPACK_ROOT}",
             "-DCMAKE_INSTALL_LIBDIR=lib",
             "-DCMAKE_BUILD_TYPE=Release",
             "-DSTRUMPACK_USE_CUDA:BOOL=OFF",
-            "-DSTRUMPACK_USE_HIP:BOOL=OFF",
             "-DSTRUMPACK_USE_SYCL:BOOL=OFF",
             "-DTPL_ENABLE_SLATE:BOOL=OFF",
             "-DTPL_ENABLE_PARMETIS:BOOL=OFF",
@@ -2014,6 +2027,19 @@ class STRUMPACK(package):
             # 72 columns. STRUMPACK itself only calls their driver ordmmd_.
             '-DCMAKE_Fortran_FLAGS:STRING="-Dgenmmd=spgmmd -Dmmdint=spmint -Dmmdelm=spmelm -Dmmdupd=spmupd -Dmmdnum=spmnum"'
         ]
+        extra_lines = []
+        if self.hip_arch:
+            rocm_path = self.find_rocm()
+            cmake_options += [
+                "-DSTRUMPACK_USE_HIP:BOOL=ON",
+                '-DCMAKE_HIP_ARCHITECTURES:STRING="{0}"'.format(self.hip_arch.replace(',', ';')),
+                "-DCMAKE_PREFIX_PATH:PATH={0}".format(rocm_path)
+            ]
+            # STRUMPACK uses the GPU unless told otherwise, but its constructors (with MPI) already look for one and
+            # exit if there is none. Change the default, as OFT selects the GPU itself and enables its use if needed
+            extra_lines = ["sed -i.orig 's/bool use_gpu_ = true;/bool use_gpu_ = false;/' ../src/StrumpackOptions.hpp"]
+        else:
+            cmake_options.append("-DSTRUMPACK_USE_HIP:BOOL=OFF")
         if self.build_openmp:
             cmake_options.append("-DSTRUMPACK_USE_OPENMP:BOOL=ON")
         else:
@@ -2027,6 +2053,11 @@ class STRUMPACK(package):
                 "-DTPL_SCALAPACK_LIBRARIES:PATH={0}".format(os.path.join(self.config_dict['SCALAPACK_LIB'], 'libscalapack.a'))
             ]
             compilers = {'CC': '{MPI_CC}', 'CXX': '{MPI_CXX}', 'FC': '{MPI_FC}'}
+            if self.hip_arch:
+                # HIP sources are not compiled with the MPI compiler wrappers
+                mpi_root = os.path.dirname(os.path.dirname(self.config_dict['MPI_CXX']))
+                mpi_include = self.config_dict.get('MPI_INCLUDE', os.path.join(mpi_root, 'include'))
+                cmake_options.append('-DCMAKE_HIP_FLAGS:STRING="-I{0}"'.format(mpi_include))
         else:
             cmake_options.append("-DSTRUMPACK_USE_MPI:BOOL=OFF")
         if self.shared_libs:
@@ -2054,7 +2085,8 @@ class STRUMPACK(package):
             "cd build_dir",
             "export CC={0}".format(compilers['CC']),
             "export CXX={0}".format(compilers['CXX']),
-            "export FC={0}".format(compilers['FC']),
+            "export FC={0}".format(compilers['FC'])
+        ] + extra_lines + [
             "{CMAKE} " + " ".join(cmake_options) + " ..",
             "make -j{MAKE_THREADS} strumpack",  # Skip tests and examples
             "make install/fast"
@@ -2396,6 +2428,7 @@ group.add_argument("--umfpack_long", action="store_true", default=False, help="U
 group = parser.add_argument_group("STRUMPACK", "STRUMPACK package options")
 group.add_argument("--build_strumpack", default=0, type=int, choices=(0,1), help="Build STRUMPACK library? (default: 0)")
 group.add_argument("--strumpack_mpi", default=0, type=int, choices=(0,1), help="Build STRUMPACK with MPI support (and ScaLAPACK) for distributed factorization? (default: 0)")
+group.add_argument("--strumpack_hip", default=None, type=str, help="Build STRUMPACK with HIP for these types of AMD GPUs, separated by commas (eg. gfx90a,gfx942). Requires ROCm (default: no GPU support)")
 # Disabled: no install root is passed to CMake, so the library is never enabled
 # group.add_argument("--strumpack_wrapper", action="store_true", default=False, help="STRUMPACK included in compilers")
 #
@@ -2546,7 +2579,9 @@ else:
             if not use_mpi:
                 parser.exit(-1, 'STRUMPACK with MPI requires MPI\n')
             packages.append(SCALAPACK())
-        packages.append(STRUMPACK(options.oft_use_openmp == 1, with_mpi=(options.strumpack_mpi == 1)))
+        if options.strumpack_hip and not re.fullmatch(r'gfx[0-9a-f]+(:[a-z]+[+-])*(,gfx[0-9a-f]+(:[a-z]+[+-])*)*', options.strumpack_hip):
+            parser.exit(-1, 'Invalid value for "--strumpack_hip", use types of AMD GPUs (eg. gfx90a,gfx942)\n')
+        packages.append(STRUMPACK(options.oft_use_openmp == 1, with_mpi=(options.strumpack_mpi == 1), hip_arch=options.strumpack_hip))
 #
 for package in packages:
     config_dict = package.install(config_dict, keep_build_dirs=options.keep_build_dirs)
