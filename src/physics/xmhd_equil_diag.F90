@@ -247,7 +247,7 @@ PUBLIC :: equil_bs_init, equil_bs_delete, equil_eval_profile, equil_solve_tracer
   equil_write_boozer_bc, equil_dump_poloidal_grid, equil_load_ext_lam, equil_load_ext_p, &
   equil_cyl_coords, equil_grad_phi, equil_aa_init, equil_aa_step, equil_aa_delete, &
   equil_dp_tan_setup, equil_dp_tan_apply, equil_dp_tan_delete, &
-  equil_eval_pdop_rhs, equil_solve_fixed_p
+  equil_eval_pdop_rhs, equil_solve_fixed_p, equil_project_grad_masked_p
 !------------------------------------------------------------------------------
 !> Persistent linear anisotropic conduction tangent state (ET-1)
 !!
@@ -538,7 +538,9 @@ IF(self%s_lcfs < 0.9999_r8 .AND. s >= self%s_lcfs)THEN
   val(1) = 0.0_r8
   RETURN
 END IF
-IF(self%mode == 1)THEN
+IF(self%mode == 3)THEN
+  val(1) = MAX(eval_1d_uniform(self%ns, self%p_grid, s), 0.0_r8)
+ELSE IF(self%mode == 1)THEN
   IF(self%use_psi_map)THEN
     s_eval = eval_1d_grid(self%ns, self%s_grid, self%s_psi_grid, s)
   ELSE IF(self%s_lcfs < 0.9999_r8)THEN
@@ -1693,7 +1695,7 @@ END SUBROUTINE eval_mag_axis
 !------------------------------------------------------------------------------
 SUBROUTINE equil_trace_surfaces(ml_mesh, B_interp, T_interp, T_max, T_wall, state, &
     nfp_trace, poinc_file, trace_tol, extract_boozer, booz_mmax, booz_nmax, booz_stel_sym, &
-    phi_launch, p_interp, poinc_p_file, booz_hanning, poinc_T_file)
+    phi_launch, p_interp, poinc_p_file, booz_hanning, poinc_T_file, r_launch_custom)
 TYPE(multigrid_mesh), TARGET, INTENT(inout) :: ml_mesh
 CLASS(fem_interp), TARGET, INTENT(inout) :: B_interp
 CLASS(fem_interp), INTENT(inout) :: T_interp
@@ -1710,6 +1712,7 @@ CLASS(fem_interp), OPTIONAL, INTENT(inout) :: p_interp !< Optional FE pressure i
 CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: poinc_p_file !< Optional 5-column (line,plane,R,Z,p) Poincare output file
 LOGICAL, OPTIONAL, INTENT(in) :: booz_hanning !< Use Hanning-windowed O(1/L^3) c0/iota regression (default .TRUE.)
 CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: poinc_T_file !< Optional 5-column (line,plane,R,Z,T) Poincare tracer output file
+REAL(r8), OPTIONAL, INTENT(in) :: r_launch_custom(:) !< Optional explicit launch radii R at launch plane (Z=0 if stelsym)
 INTEGER(i4) :: ntr, nfpt, i, j, k, q, round, max_rounds, ierr, cell, cell_loc, owner, n_active
 INTEGER(i4) :: max_samp, io_unit, ip, mmax_b, nmax_b, nmodes, p, m_idx, n_idx, info, ns_loc
 INTEGER(i4), ALLOCATABLE :: nsamp(:), ncross(:), status_tr(:), base_to_loc(:), last_bcell(:)
@@ -1850,9 +1853,13 @@ th_tot = 0.0_r8
 zraw_tot = 0.0_r8
 status_tr = 1   ! 1=active, 0=done(target reached), -1=exited/failed
 DO i = 1, ntr
-  frac = REAL(i - 1, r8) / REAL(MAX(ntr - 1, 1), r8)
-  ! Mildly denser spacing near axis and edge using blended linear + cosine
-  state%tr_rstart(i) = r_lo + (r_hi - r_lo) * (0.7_r8 * frac + 0.3_r8 * 0.5_r8 * (1.0_r8 - COS(pi * frac)))
+  IF(PRESENT(r_launch_custom))THEN
+    state%tr_rstart(i) = r_launch_custom(MIN(i, SIZE(r_launch_custom)))
+  ELSE
+    frac = REAL(i - 1, r8) / REAL(MAX(ntr - 1, 1), r8)
+    ! Mildly denser spacing near axis and edge using blended linear + cosine
+    state%tr_rstart(i) = r_lo + (r_hi - r_lo) * (0.7_r8 * frac + 0.3_r8 * 0.5_r8 * (1.0_r8 - COS(pi * frac)))
+  END IF
   pt = equil_mesh_pt(state%tr_rstart(i), phi_use, z_launch, state%taxis)
   tracers(i)%ml_mesh => ml_mesh
   tracers(i)%B => B_interp
@@ -3764,4 +3771,218 @@ CALL pdop%delete(); DEALLOCATE(pdop)
 CALL rhs_tmp%delete(); DEALLOCATE(rhs_tmp)
 DEBUG_STACK_POP
 END SUBROUTINE equil_solve_fixed_p
+!------------------------------------------------------------------------------
+!> Build and project gradient-masked pressure profile \f$ p_{\mathrm{eff}}(s_V(T)) \f$
+!!
+!! Preserves the reference pressure gradient \f$ dp_{\mathrm{ref}}/ds_V \f$ on nested
+!! flux surfaces where the 3D anisotropic tracer maintains an O(1) flux-corrected
+!! gradient \f$ f_{\mathrm{nest}}(s_V) = s_V |dT_{\mathrm{norm}}/ds_V| \f$, while
+!! smoothly masking \f$ w_{\mathrm{nested}}(s_V) \to 0 \f$ across islands and
+!! stochastic edge layers so \f$ dp_{\mathrm{eff}}/dT \propto |dT/ds_V|^3 \to 0 \f$
+!! without quantile derivative amplification (M7.5).
+!------------------------------------------------------------------------------
+SUBROUTINE equil_project_grad_masked_p(mesh, lag_rep, T_vec, T_max, T_wall, spec, state, &
+    p_vec, g_crit_frac, s_core_min, quad_order, gate_traced, hold_p0)
+CLASS(oft_mesh), INTENT(in) :: mesh
+CLASS(oft_afem_type), INTENT(inout) :: lag_rep
+CLASS(oft_vector), TARGET, INTENT(inout) :: T_vec
+REAL(r8), INTENT(in) :: T_max, T_wall
+TYPE(equil_profile_spec), INTENT(in) :: spec
+TYPE(equil_bs_state), TARGET, INTENT(in) :: state
+CLASS(oft_vector), INTENT(inout) :: p_vec
+REAL(r8), OPTIONAL, INTENT(in) :: g_crit_frac, s_core_min
+INTEGER(i4), OPTIONAL, INTENT(in) :: quad_order
+LOGICAL, OPTIONAL, INTENT(in) :: gate_traced, hold_p0
+INTEGER(i4), PARAMETER :: nhist = 4096_i4, nv = 200_i4
+INTEGER(i4) :: i, m, b, j, k, qord, ierr, nref, idx_lo
+REAL(r8) :: det, vol, goptmp(3,4), Tval(1), s_loc, dV_tot, ds_v, sv_k, frac
+REAL(r8) :: f_ref, f_crit, ratio, g_crit, s_cmin, Te, Ti, ne, ni, dTe, dTi, dne, dni, p_val, dp_val, tmp_s
+REAL(r8) :: s_stoch, sT_tr, sv_tr, w_reg, p_scale_gm
+REAL(r8), ALLOCATABLE :: h_loc(:), h_glob(:), h_thr(:), sV_of_sT(:)
+REAL(r8), ALLOCATABLE :: T_of_sV(:), f_nest(:), w_nest(:), p_ref(:), dp_ref(:), p_eff(:), ref_vals(:)
+REAL(r8), ALLOCATABLE, TARGET :: p_of_sT(:)
+TYPE(oft_lag_rinterp) :: T_rloc
+TYPE(s_table_interp) :: interp_obj
+TYPE(oft_quad_type) :: quad
+LOGICAL :: curved, do_gate, do_hold_p0
+DEBUG_STACK_PUSH
+g_crit = 0.22_r8
+IF(PRESENT(g_crit_frac))g_crit = g_crit_frac
+s_cmin = 0.12_r8
+IF(PRESENT(s_core_min))s_cmin = s_core_min
+qord = 6
+IF(PRESENT(quad_order))qord = quad_order
+do_gate = .FALSE.
+IF(PRESENT(gate_traced))do_gate = gate_traced
+do_hold_p0 = .FALSE.
+IF(PRESENT(hold_p0))do_hold_p0 = hold_p0
+ALLOCATE(h_loc(nhist), h_glob(nhist), sV_of_sT(0:nhist), p_of_sT(0:nhist))
+ALLOCATE(T_of_sV(0:nv), f_nest(0:nv), w_nest(0:nv), p_ref(0:nv), dp_ref(0:nv), p_eff(0:nv))
+h_loc = 0.0_r8
+T_rloc%u => T_vec
+CALL T_rloc%setup(lag_rep)
+CALL mesh%quad_rule(qord, quad)
+!$omp parallel default(shared) private(i,m,b,curved,goptmp,vol,det,Tval,s_loc,h_thr)
+ALLOCATE(h_thr(nhist))
+h_thr = 0.0_r8
+!$omp do schedule(guided)
+DO i = 1, mesh%nc
+  curved = cell_is_curved(mesh, i)
+  IF(.NOT.curved)CALL mesh%jacobian(i, quad%pts(:,1), goptmp, vol)
+  DO m = 1, quad%np
+    IF(curved)CALL mesh%jacobian(i, quad%pts(:,m), goptmp, vol)
+    det = vol * quad%wts(m)
+    CALL T_rloc%interp(i, quad%pts(:,m), goptmp, Tval)
+    s_loc = 1.0_r8 - (Tval(1) - T_wall) / MAX(T_max - T_wall, 1.0d-30)
+    s_loc = MIN(MAX(s_loc, 0.0_r8), 1.0_r8)
+    b = MIN(MAX(INT(FLOOR(s_loc * REAL(nhist, r8)), i4) + 1_i4, 1_i4), nhist)
+    h_thr(b) = h_thr(b) + det
+  END DO
+END DO
+!$omp end do
+!$omp critical(grad_mask_hist)
+h_loc = h_loc + h_thr
+!$omp end critical(grad_mask_hist)
+DEALLOCATE(h_thr)
+!$omp end parallel
+CALL quad%delete()
+CALL T_rloc%delete()
+#ifdef HAVE_MPI
+CALL MPI_ALLREDUCE(h_loc, h_glob, nhist, OFT_MPI_R8, MPI_SUM, oft_env%COMM, ierr)
+#else
+h_glob = h_loc
+#endif
+!--- Build exact normalized cumulative volume CDF s_V(s_T) on fine 4096-bin grid
+sV_of_sT(0) = 0.0_r8
+DO b = 1, nhist
+  sV_of_sT(b) = sV_of_sT(b - 1) + h_glob(b)
+END DO
+dV_tot = MAX(sV_of_sT(nhist), 1.0d-30)
+sV_of_sT = sV_of_sT / dV_tot
+sV_of_sT(nhist) = 1.0_r8
+!--- Invert monotonically to T_norm(s_V) on uniform nv=200 volume grid
+ds_v = 1.0_r8 / REAL(nv, r8)
+T_of_sV(0) = 1.0_r8
+T_of_sV(nv) = 0.0_r8
+idx_lo = 0
+DO k = 1, nv - 1
+  sv_k = REAL(k, r8) * ds_v
+  DO WHILE(idx_lo < nhist - 1 .AND. sV_of_sT(idx_lo + 1) < sv_k)
+    idx_lo = idx_lo + 1
+  END DO
+  IF(sV_of_sT(idx_lo + 1) > sV_of_sT(idx_lo) + 1.0d-30)THEN
+    frac = (sv_k - sV_of_sT(idx_lo)) / (sV_of_sT(idx_lo + 1) - sV_of_sT(idx_lo))
+  ELSE
+    frac = 0.0_r8
+  END IF
+  s_loc = (REAL(idx_lo, r8) + MIN(MAX(frac, 0.0_r8), 1.0_r8)) / REAL(nhist, r8)
+  T_of_sV(k) = MAX(1.0_r8 - s_loc, 0.0_r8)
+END DO
+!--- Compute flux-corrected nestedness indicator f_nest(s_V) = s_V * (-dT/ds_V)
+f_nest(0) = 0.0_r8
+DO k = 1, nv - 1
+  sv_k = REAL(k, r8) * ds_v
+  f_nest(k) = sv_k * MAX((T_of_sV(k - 1) - T_of_sV(k + 1)) / (2.0_r8 * ds_v), 0.0_r8)
+END DO
+f_nest(nv) = MAX((T_of_sV(nv - 1) - T_of_sV(nv)) / ds_v, 0.0_r8)
+CALL smooth_1d(nv, f_nest, 3)
+!--- Reference nested core median over s_V in [0.15, 0.35]
+nref = 0
+DO k = 1, nv - 1
+  sv_k = REAL(k, r8) * ds_v
+  IF(sv_k >= 0.15_r8 .AND. sv_k <= 0.35_r8)nref = nref + 1
+END DO
+ALLOCATE(ref_vals(MAX(nref, 1)))
+j = 0
+DO k = 1, nv - 1
+  sv_k = REAL(k, r8) * ds_v
+  IF(sv_k >= 0.15_r8 .AND. sv_k <= 0.35_r8)THEN
+    j = j + 1
+    ref_vals(j) = f_nest(k)
+  END IF
+END DO
+DO i = 1, nref - 1
+  DO j = i + 1, nref
+    IF(ref_vals(j) < ref_vals(i))THEN
+      tmp_s = ref_vals(i); ref_vals(i) = ref_vals(j); ref_vals(j) = tmp_s
+    END IF
+  END DO
+END DO
+f_ref = MAX(ref_vals(MAX((nref + 1)/2, 1)), 1.0d-12)
+DEALLOCATE(ref_vals)
+f_crit = MAX(g_crit * f_ref, 1.0d-12)
+!--- Optional traced-surface regularity gate s_stoch (zeros w_nest identically in stochastic edge)
+s_stoch = 1.0_r8
+IF(do_gate .AND. state%ntr > 4)THEN
+  DO i = 1, state%ntr
+    IF(state%tr_sbar(i) <= 1.0d-12)CYCLE
+    sT_tr = MIN(MAX(state%tr_sbar(i) - 2.0_r8 * state%tr_sstd(i), 0.0_r8), 1.0_r8)
+    sv_tr = eval_1d_uniform(nhist, sV_of_sT, sT_tr)
+    ! Detect outer stochastic band (s_V > 0.35 and either non-closed or wide radial T-wander)
+    IF(sv_tr > 0.35_r8 .AND. ((.NOT.state%tr_good(i)) .OR. (state%tr_sstd(i) > 0.008_r8)))THEN
+      s_stoch = MIN(s_stoch, sv_tr)
+    END IF
+  END DO
+  s_stoch = MIN(MAX(s_stoch, 0.38_r8), 1.0_r8)
+END IF
+!--- Smooth nestedness weight w_nest(s_V) in [0, 1]
+DO k = 0, nv
+  sv_k = REAL(k, r8) * ds_v
+  IF(sv_k <= s_cmin)THEN
+    w_nest(k) = 1.0_r8
+  ELSE
+    ratio = MAX(f_nest(k), 0.0_r8) / f_crit
+    w_nest(k) = (ratio**4) / (1.0_r8 + ratio**4)
+  END IF
+  IF(do_gate .AND. s_stoch < 0.999_r8)THEN
+    w_reg = smoothstep5((s_stoch - sv_k) / 0.08_r8)
+    w_nest(k) = w_nest(k) * w_reg
+  END IF
+END DO
+!--- Evaluate reference pressure p_ref(s_V) and integrate masked gradient inward from p(1)=0
+DO k = 0, nv
+  sv_k = REAL(k, r8) * ds_v
+  IF(spec%use_ext_p)THEN
+    p_ref(k) = MAX(eval_1d_uniform(state%ns, state%p_ext, sv_k), 0.0_r8)
+  ELSE
+    CALL equil_eval_profile(spec, sv_k, Te, Ti, ne, ni, dTe, dTi, dne, dni, p_val, dp_val)
+    p_ref(k) = MAX(p_val, 0.0_r8)
+  END IF
+END DO
+dp_ref(0) = (p_ref(1) - p_ref(0)) / ds_v
+DO k = 1, nv - 1
+  dp_ref(k) = (p_ref(k + 1) - p_ref(k - 1)) / (2.0_r8 * ds_v)
+END DO
+dp_ref(nv) = (p_ref(nv) - p_ref(nv - 1)) / ds_v
+p_eff(nv) = 0.0_r8
+DO k = nv - 1, 0, -1
+  p_eff(k) = p_eff(k + 1) - 0.5_r8 * (w_nest(k)*dp_ref(k) + w_nest(k + 1)*dp_ref(k + 1)) * ds_v
+  IF(p_eff(k) < 0.0_r8)p_eff(k) = 0.0_r8
+END DO
+p_scale_gm = 1.0_r8
+IF(do_hold_p0 .AND. p_eff(0) > 1.0d-12 .AND. p_ref(0) > 1.0d-12)THEN
+  p_scale_gm = p_ref(0) / p_eff(0)
+  p_eff = p_eff * p_scale_gm
+END IF
+!--- Map p_eff(s_V(s_T)) onto fine 4096-bin s_T table and L2-project onto Lagrange FE
+DO b = 0, nhist
+  p_of_sT(b) = MAX(eval_1d_uniform(nv, p_eff, sV_of_sT(b)), 0.0_r8)
+END DO
+interp_obj%u => T_vec
+interp_obj%T_max = T_max
+interp_obj%T_wall = T_wall
+interp_obj%spec = spec
+interp_obj%mode = 3
+interp_obj%ns = nhist
+interp_obj%s_lcfs = 1.0_r8
+interp_obj%p_grid => p_of_sT
+CALL interp_obj%setup(lag_rep)
+CALL equil_l2_project(lag_rep, interp_obj, p_vec)
+CALL interp_obj%delete()
+IF(oft_env%head_proc)WRITE(*,'(4X,A,F7.4,A,F6.3,A,F6.3,A,4F6.3)') &
+  'GradMask: f_ref=', f_ref, '  s_stoch=', s_stoch, '  p0/p_ref=', p_eff(0)/MAX(p_ref(0), 1.0d-30), &
+  '  w(0.25,0.50,0.65,0.80)=', w_nest(50), w_nest(100), w_nest(130), w_nest(160)
+DEALLOCATE(h_loc, h_glob, sV_of_sT, p_of_sT, T_of_sV, f_nest, w_nest, p_ref, dp_ref, p_eff)
+DEBUG_STACK_POP
+END SUBROUTINE equil_project_grad_masked_p
 END MODULE xmhd_equil_diag

@@ -44,6 +44,8 @@ USE oft_io, ONLY: hdf5_create_file, hdf5_read, hdf5_write, oft_file_exist, &
   hdf5_field_exist, oft_bin_file, xdmf_plot_file, hdf5_file, hdf5_open_file, hdf5_close_file
 USE oft_quadrature
 USE oft_mesh_type, ONLY: oft_mesh, cell_is_curved
+USE oft_hexmesh_type, ONLY: hex_grid_forient
+USE oft_lag_poly, ONLY: lag_1d
 USE multigrid, ONLY: multigrid_mesh, multigrid_level, multigrid_base_pushcc
 !---
 USE oft_la_base, ONLY: oft_vector, oft_vector_ptr, map_list, vector_extrapolate, &
@@ -560,6 +562,14 @@ REAL(r8), PUBLIC :: xmhd_sv_tau_r = -1.d0 !< S_V resistive parabolization scale 
 LOGICAL, PUBLIC :: xmhd_sv_full = .FALSE. !< Include equilibrium J0xQ and grad(p0) terms in Block-Schur S_V (SP-2)
 LOGICAL, PUBLIC :: xmhd_pure_newton = .FALSE. !< Pure steady-state Newton (dt -> inf: zero V mass, gauge-only B mass) (SP-3)
 REAL(r8), PUBLIC :: xmhd_pure_newton_mass_b = 1.d-6 !< Tiny B_c gauge mass weight when xmhd_pure_newton=T (SP-3)
+REAL(r8), PUBLIC :: xmhd_v_subgrid = 0.d0 !< Hex subgrid Hartmann stabilization on (I - Pi_{p-1}) V (0 = disabled)
+!---Hex subgrid Hartmann stabilization cache (active when xmhd_v_subgrid > 0 on hex order >= 2)
+LOGICAL :: v_sub_active = .FALSE.
+INTEGER(i4) :: v_sub_nql = 0
+REAL(r8), ALLOCATABLE :: v_sub_Kref(:,:)
+REAL(r8), ALLOCATABLE :: v_sub_gamma(:)
+REAL(r8), ALLOCATABLE :: v_sub_Pperp(:,:,:)
+INTEGER(i4), ALLOCATABLE :: v_sub_map(:,:)
 !---Interpolator cache variables
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:) :: xmhd_lag_rop => NULL()
 REAL(r8), CONTIGUOUS, POINTER, DIMENSION(:,:) :: xmhd_lag_gop => NULL()
@@ -746,7 +756,8 @@ namelist/xmhd_options/xmhd_jcb,xmhd_advec,xmhd_adv_den,xmhd_adv_temp,xmhd_hall,x
   dt_max,xmhd_lin_bdf2,xmhd_lin_euler_start,vel_scale,temp_scale, &
   xmhd_si,xmhd_si_sound,xmhd_si_full,ew_forcing,ew_gamma,ew_alpha,ew_eta0,ew_eta_max, &
   xmhd_qcache,xmhd_hex_sf,xmhd_jac_posmap,xmhd_jac_posmap_maxmb,xmhd_coarse_quad, &
-  xmhd_drag,xmhd_drag_stab,xmhd_nu_stab,xmhd_sv_tau_r,xmhd_sv_full,xmhd_pure_newton,xmhd_pure_newton_mass_b
+  xmhd_drag,xmhd_drag_stab,xmhd_nu_stab,xmhd_sv_tau_r,xmhd_sv_full,xmhd_pure_newton,xmhd_pure_newton_mass_b, &
+  xmhd_v_subgrid
 DEBUG_STACK_PUSH
 !------------------------------------------------------------------------------
 ! Set defaults
@@ -4565,6 +4576,7 @@ do ii=1,mesh%tloc_c(ip)%n
 !------------------------------------------------------------------------------
   end do
   IF(xmhd_hall.AND.xmhd_two_temp)NULLIFY(mtmp(1,7)%m) ! Remove Hall-term alias before scaling and BCs
+  IF(v_sub_active.AND.(.NOT.reg_solid(mesh%reg(i))))CALL xmhd_v_subgrid_jac(i,jac_dt,mtmp(3:5,3:5))
   !------------------------------------------------------------------------------
   ! Apply row/column scaling for scaled fields (V, n, T, N2, J2)
   !------------------------------------------------------------------------------
@@ -5039,6 +5051,7 @@ DO ii=1,mesh%tloc_c(ip)%n
     CALL xmhd_jac_wform(plan,p,m,D,wk)
   END DO
   CALL xmhd_jac_contract(plan,p,wk,jqc,i)
+  IF(v_sub_active.AND.(p==1))CALL xmhd_v_subgrid_jac(i,jac_dt,mloc(3:5,3:5,1))
   !---Scale, apply BCs and add
   DO k=1,plan%nfld
     SELECT CASE(plan%fsp(k))
@@ -5400,6 +5413,7 @@ DO ii=1,mesh%tloc_c(ip)%n
     END IF
   END DO
   CALL xmhd_jac_contract(plan,p,wk,jqc,i)
+  IF(v_sub_active.AND.(p==1))CALL xmhd_v_subgrid_jac(i,jac_dt,mloc(3:5,3:5,1))
   IF(do_sv.AND.(p==1))THEN
     IF(use_sf_lag)THEN
       CALL fem_qcache_accum_mat(jqc%lag,i,wv_sv,wd_sv,n_sv_cols,n_sv_cols,n_sv_cols,0,c_sv_buf)
@@ -6919,6 +6933,7 @@ DO ii=1,mesh%tloc_c(ip)%n
   IF(nla>0)THEN
     rl(:,1:nla)=0.d0
     CALL fem_qcache_accum_cell_both(qc%lag,i,lfv(:,:,1:nla),lfg(:,:,1:nla),nla,rl(:,1:nla),work)
+    IF(v_sub_active.AND.act(1).AND.(dt>0.d0))CALL xmhd_v_subgrid_resid(i,dt,lc(:,1:3),rl(:,1:3))
   END IF
   IF(nha>0)THEN
     rc(:,1:nha)=0.d0
@@ -7723,6 +7738,7 @@ do ii=1,mesh%tloc_c(ip)%n
   END IF
   !---Lagrange rows (V,n,T)
   IF(.NOT.xmhd_cell_solid(i))THEN
+    IF(v_sub_active.AND.act(1).AND.(self%dt>0.d0))CALL xmhd_v_subgrid_resid(i,self%dt,full_interp%lf_loc(j_lag,1:3),lag_loc(:,1:3))
     DO j=1,3
       CALL xmhd_scatter_add(vout(:,j),j_lag,lag_loc(:,j),xmhd_cell_shared(i),vel_scale)
     END DO
@@ -10284,6 +10300,7 @@ ALLOCATE(neg_flag(3, mesh%nc), neg_source(3, mesh%nc))
 neg_flag = 0.d0; neg_source = 0.d0
 NULLIFY(xmhd_si_ref, xmhd_si_b_src)
 IF(ALLOCATED(xmhd_si_b_vlag))DEALLOCATE(xmhd_si_b_vlag)
+CALL xmhd_v_subgrid_setup(eq_u)
 CALL xmhd_set_ops(eq_u)
 eq_mesh_vol = oft_mpi_sum(SUM(mesh%cv))
 !--- Setup linear solver (MFNK or assembled)
@@ -10866,6 +10883,7 @@ NULLIFY(xmhd_pre)
 CALL eq_solver%delete(.TRUE.)
 CALL eq_divout%delete()
 CALL xmhd_clear_b_proj_cache()
+CALL xmhd_v_subgrid_free()
 CALL xmhd_qcache_free()
 NULLIFY(xmhd_si_ref, xmhd_si_b_src, eq_p_field, eq_lam_mu_field, eq_eta_field)
 IF(ALLOCATED(xmhd_si_b_vlag))DEALLOCATE(xmhd_si_b_vlag)
@@ -10880,4 +10898,216 @@ IF(ALLOCATED(neg_source))DEALLOCATE(neg_source)
 eq_initialized = .FALSE.
 DEBUG_STACK_POP
 END SUBROUTINE xmhd_equil_cleanup
+!------------------------------------------------------------------------------
+!> Build hex subgrid Hartmann stabilization cache on \f$ (I - \Pi_{p-1})\mathbf{V} \f$
+!!
+!! On hexahedra with \f$ \mathbf{B} \in H(\mathrm{curl})_p + \nabla H^1_{p+1} \f$ and
+!! \f$ \mathbf{V} \in Q_p^3 \f$, \f$ \nabla\times\mathbf{B} \in H(\mathrm{div})_p \f$ has
+!! transverse polynomial degree \f$ p - 1 \f$. For even \f$ p \f$ (\f$ p = 2, 4 \f$), the
+!! continuous cell-periodic Legendre mode \f$ P_p(\xi) \f$ lies in the kernel of the discrete
+!! Lorentz/induction coupling. Penalizing only the orthogonal complement
+!! \f$ (I - \Pi_{p-1,p-1,p-1})\mathbf{V} \f$ at the physical Hartmann rate
+!! \f$ c_{\mathrm{sub}} B^2 / (\mu_0 \rho_0 \eta) \f$ eliminates this checkerboard kernel
+!! while vanishing identically on \f$ Q_{p-1}^3 \f$ and at \f$ \mathbf{V} = 0 \f$.
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_v_subgrid_setup(uin)
+CLASS(oft_vector), TARGET, INTENT(inout) :: uin !< Reference field for cell-wise |B|^2
+INTEGER(i4) :: p, n1, nql, a, b, m, ax, ay, az, bx, by, bz, ia, ib, i, jr, ind, ijk(3), finds(16)
+REAL(r8) :: sq70, gpts(5), gwts(5), xi, w, t, pkm1, pk, pkp1, lp_val, b2_rms, b2_cell, vol_tot, eta_eff
+REAL(r8) :: fmid(3), gop(3,4), vol, bval(3), vals(40)
+REAL(r8), ALLOCATABLE :: m1d(:,:), mlo(:,:), g1d(:), lval1(:), b2_arr(:)
+TYPE(xmhd_interp) :: fint
+DEBUG_STACK_PUSH
+CALL xmhd_v_subgrid_free()
+IF(xmhd_v_subgrid <= 0.d0)THEN
+  DEBUG_STACK_POP
+  RETURN
+END IF
+IF(mesh%type /= 3 .OR. oft_lagrange%order < 2)THEN
+  DEBUG_STACK_POP
+  RETURN
+END IF
+p = oft_lagrange%order
+n1 = p + 1
+nql = n1**3
+IF(nql /= oft_lagrange%nce)CALL oft_abort('Unexpected hex Lagrange nce', 'xmhd_v_subgrid_setup', __FILE__)
+v_sub_nql = nql
+!---Exact 5-point Gauss-Legendre rule on [0, 1] (exact through polynomial degree 9 >= 2*4)
+sq70 = SQRT(70.d0)
+gpts(1) = -SQRT(5.d0 + 2.d0*SQRT(10.d0/7.d0)) / 3.d0
+gpts(2) = -SQRT(5.d0 - 2.d0*SQRT(10.d0/7.d0)) / 3.d0
+gpts(3) = 0.d0
+gpts(4) = -gpts(2)
+gpts(5) = -gpts(1)
+gwts(1) = (322.d0 - 13.d0*sq70) / 900.d0
+gwts(2) = (322.d0 + 13.d0*sq70) / 900.d0
+gwts(3) = 128.d0 / 225.d0
+gwts(4) = gwts(2)
+gwts(5) = gwts(1)
+ALLOCATE(m1d(n1,n1), mlo(n1,n1), g1d(n1), lval1(n1))
+m1d = 0.d0; g1d = 0.d0
+DO m = 1, 5
+  xi = 0.5d0 * (gpts(m) + 1.d0)
+  w  = 0.5d0 * gwts(m)
+  t  = gpts(m)
+  ! Evaluate normalized Legendre polynomial L_p(xi) = sqrt(2p+1) * P_p(t)
+  pkm1 = 1.d0; pk = t
+  DO a = 2, p
+    pkp1 = (REAL(2*a - 1, r8)*t*pk - REAL(a - 1, r8)*pkm1) / REAL(a, r8)
+    pkm1 = pk; pk = pkp1
+  END DO
+  lp_val = SQRT(REAL(2*p + 1, r8)) * pk
+  DO a = 1, n1
+    lval1(a) = lag_1d(a, xi, oft_lagrange%xnodes, n1)
+  END DO
+  DO b = 1, n1
+    g1d(b) = g1d(b) + w * lval1(b) * lp_val
+    DO a = 1, n1
+      m1d(a, b) = m1d(a, b) + w * lval1(a) * lval1(b)
+    END DO
+  END DO
+END DO
+DO b = 1, n1
+  DO a = 1, n1
+    mlo(a, b) = m1d(a, b) - g1d(a) * g1d(b)
+  END DO
+END DO
+ALLOCATE(v_sub_Kref(nql, nql))
+DO bz = 1, n1
+  DO by = 1, n1
+    DO bx = 1, n1
+      ib = bx + (by - 1)*n1 + (bz - 1)*n1*n1
+      DO az = 1, n1
+        DO ay = 1, n1
+          DO ax = 1, n1
+            ia = ax + (ay - 1)*n1 + (az - 1)*n1*n1
+            v_sub_Kref(ia, ib) = m1d(ax, bx)*m1d(ay, by)*m1d(az, bz) &
+                               - mlo(ax, bx)*mlo(ay, by)*mlo(az, bz)
+          END DO
+        END DO
+      END DO
+    END DO
+  END DO
+END DO
+DEALLOCATE(m1d, mlo, g1d, lval1)
+!---Build per-cell local DOF -> canonical (ix,iy,iz) map, B-perp projector, and Hartmann rate
+ALLOCATE(v_sub_map(nql, mesh%nc), v_sub_gamma(mesh%nc), v_sub_Pperp(3, 3, mesh%nc), b2_arr(mesh%nc))
+fint%u => uin
+CALL fint%setup(mesh)
+fmid = (/ 0.5d0, 0.5d0, 0.5d0 /)
+b2_rms = 0.d0; vol_tot = 0.d0
+DO i = 1, mesh%nc
+  DO jr = 1, nql
+    SELECT CASE(oft_lagrange%cmap(jr)%type)
+      CASE(1)
+        ijk = oft_lagrange%inodesp(:, oft_lagrange%cmap(jr)%el)
+      CASE(2)
+        ind = oft_lagrange%cmap(jr)%ind
+        IF(mesh%lce(oft_lagrange%cmap(jr)%el, i) < 0)ind = p - ind
+        ijk = oft_lagrange%inodese(:, ind, oft_lagrange%cmap(jr)%el)
+      CASE(3)
+        CALL hex_grid_forient(mesh%lcfo(oft_lagrange%cmap(jr)%el, i), p, finds)
+        ijk = oft_lagrange%inodesf(:, finds(oft_lagrange%cmap(jr)%ind), oft_lagrange%cmap(jr)%el)
+      CASE(4)
+        ijk = oft_lagrange%inodesc(:, oft_lagrange%cmap(jr)%ind)
+    END SELECT
+    v_sub_map(jr, i) = ijk(1) + (ijk(2) - 1)*n1 + (ijk(3) - 1)*n1*n1
+  END DO
+  CALL mesh%jacobian(i, fmid, gop, vol)
+  CALL fint%interp(i, fmid, gop, vals)
+  bval = vals(21:23)
+  b2_arr(i) = SUM(bval**2)
+  v_sub_Pperp(:, :, i) = 0.d0
+  v_sub_Pperp(1, 1, i) = 1.d0
+  v_sub_Pperp(2, 2, i) = 1.d0
+  v_sub_Pperp(3, 3, i) = 1.d0
+  IF(b2_arr(i) > 1.d-30)THEN
+    DO b = 1, 3
+      DO a = 1, 3
+        v_sub_Pperp(a, b, i) = v_sub_Pperp(a, b, i) - bval(a)*bval(b)/b2_arr(i)
+      END DO
+    END DO
+  END IF
+  b2_rms = b2_rms + b2_arr(i) * mesh%cv(i)
+  vol_tot = vol_tot + mesh%cv(i)
+END DO
+CALL fint%delete()
+b2_rms = oft_mpi_sum(b2_rms) / MAX(oft_mpi_sum(vol_tot), 1.d-30)
+DO i = 1, mesh%nc
+  b2_cell = MAX(b2_arr(i), 0.1d0 * b2_rms)
+  eta_eff = MAX(eta * eta_reg(mesh%reg(i)), 1.d-12)
+  v_sub_gamma(i) = xmhd_v_subgrid * (b2_cell / (mu0 * MAX(den_scale * m_ion, 1.d-30) * eta_eff)) * mesh%cv(i)
+END DO
+DEALLOCATE(b2_arr)
+v_sub_active = .TRUE.
+IF(oft_env%head_proc)WRITE(*,'(2X,A,ES10.2,A,I1,A,ES10.2)') &
+  'Hex subgrid Hartmann V-stabilization active: c_sub=', xmhd_v_subgrid, &
+  '  p=', p, '  B_rms^2=', b2_rms
+DEBUG_STACK_POP
+END SUBROUTINE xmhd_v_subgrid_setup
+!------------------------------------------------------------------------------
+!> Release hex subgrid Hartmann stabilization storage
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_v_subgrid_free()
+v_sub_active = .FALSE.
+v_sub_nql = 0
+IF(ALLOCATED(v_sub_Kref))DEALLOCATE(v_sub_Kref)
+IF(ALLOCATED(v_sub_gamma))DEALLOCATE(v_sub_gamma)
+IF(ALLOCATED(v_sub_Pperp))DEALLOCATE(v_sub_Pperp)
+IF(ALLOCATED(v_sub_map))DEALLOCATE(v_sub_map)
+END SUBROUTINE xmhd_v_subgrid_free
+!------------------------------------------------------------------------------
+!> Add cell-local hex subgrid perpendicular Hartmann residual on \f$ (I - \Pi_{p-1})\mathbf{V}_\perp \f$
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_v_subgrid_resid(cell, dt_in, v_loc, r_loc)
+INTEGER(i4), INTENT(in) :: cell !< Mesh cell index
+REAL(r8), INTENT(in) :: dt_in !< Time step [s]
+REAL(r8), INTENT(in) :: v_loc(:,:) !< Local scaled velocity DOFs [nql, 3]
+REAL(r8), INTENT(inout) :: r_loc(:,:) !< Local velocity residual [nql, 3]
+INTEGER(i4) :: jr, jc, k
+REAL(r8) :: sc, vp(3), P(3,3), vc(v_sub_nql, 3), rc(v_sub_nql, 3)
+IF((.NOT.v_sub_active).OR.(dt_in <= 0.d0))RETURN
+sc = dt_in * v_sub_gamma(cell) * vel_scale
+P = v_sub_Pperp(:, :, cell)
+DO jr = 1, v_sub_nql
+  vp = MATMUL(P, v_loc(jr, 1:3))
+  vc(v_sub_map(jr, cell), 1:3) = vp
+END DO
+rc = 0.d0
+DO k = 1, 3
+  DO jc = 1, v_sub_nql
+    rc(:, k) = rc(:, k) + v_sub_Kref(:, jc) * vc(jc, k)
+  END DO
+END DO
+DO jr = 1, v_sub_nql
+  r_loc(jr, 1:3) = r_loc(jr, 1:3) + sc * rc(v_sub_map(jr, cell), 1:3)
+END DO
+END SUBROUTINE xmhd_v_subgrid_resid
+!------------------------------------------------------------------------------
+!> Add exact cell-local hex subgrid perpendicular Hartmann Jacobian to local V-V blocks
+!------------------------------------------------------------------------------
+SUBROUTINE xmhd_v_subgrid_jac(cell, dt_in, mvv)
+INTEGER(i4), INTENT(in) :: cell !< Mesh cell index
+REAL(r8), INTENT(in) :: dt_in !< Time step [s]
+TYPE(oft_local_mat), INTENT(inout) :: mvv(3, 3) !< Local V-V matrix blocks
+INTEGER(i4) :: jr, jc, ir, ic, a, b
+REAL(r8) :: sc, val, P(3,3)
+IF((.NOT.v_sub_active).OR.(dt_in <= 0.d0))RETURN
+IF(SIZE(mvv(1,1)%m, DIM=1) /= v_sub_nql)RETURN
+sc = dt_in * v_sub_gamma(cell)
+P = v_sub_Pperp(:, :, cell)
+DO b = 1, 3
+  DO a = 1, 3
+    IF(.NOT.ASSOCIATED(mvv(a, b)%m))CYCLE
+    DO jc = 1, v_sub_nql
+      ic = v_sub_map(jc, cell)
+      DO jr = 1, v_sub_nql
+        ir = v_sub_map(jr, cell)
+        val = sc * P(a, b) * v_sub_Kref(ir, ic)
+        mvv(a, b)%m(jr, jc) = mvv(a, b)%m(jr, jc) + val
+      END DO
+    END DO
+  END DO
+END DO
+END SUBROUTINE xmhd_v_subgrid_jac
 end module xmhd_equil

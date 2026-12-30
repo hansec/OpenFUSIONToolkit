@@ -174,7 +174,7 @@ def test_tet_mpi(order):
 
 #============================================================================
 # Hexahedra (cube)
-@pytest.mark.parametrize("order", (1, 2, 3))
+@pytest.mark.parametrize("order", (1, 2, 3, 4))
 def test_hex(order):
     run_cube(order, hex_mesh=True)
 
@@ -191,7 +191,7 @@ def test_curved_tet(order):
     run_curved(order, 'sphere_tet10_test')
 
 
-@pytest.mark.parametrize("order", (1, 2, 3))
+@pytest.mark.parametrize("order", (1, 2, 3, 4))
 def test_curved_hex(order):
     run_curved(order, 'sphere_hex27_test')
 

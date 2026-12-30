@@ -229,7 +229,7 @@ CLASS IS(oft_h1_fem)
       case(5)
         self%gstruct=(/1,4,16,64/)
       case default
-        call oft_abort('Invalid polynomial degree (npmax=4 for hex grids)','oft_h1_setup_vol',__FILE__)
+        call oft_abort('Invalid polynomial degree (npmax=5 for hex grids)','oft_h1_setup_vol',__FILE__)
     end select
   ELSE
     select case(self%order)
