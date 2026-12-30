@@ -673,15 +673,9 @@ IF(do_pop)THEN
       '  gamma_coil/gamma_harm=', fb%gamma_coil / MAX(ABS(fb%gamma_harm), 1.0d-30)
   END IF
 ELSE
-  ! Restarting from an existing B_vec: initialize Bn_target from current B_vec . n_b
+  ! Restarting from an existing B_vec: keep clean analytic B_coil . n_b as initial Bn_target
+  ! (pointwise H(curl) B_fe . n on curved hex faces is only weakly continuous and has O(1) jumps)
   CALL B_fe%delete()
-  B_fe%u => B_vec; CALL B_fe%setup(ml_hcurl_grad%current_level)
-  !$omp parallel do default(shared) private(q,goptmp,vol,Bv_val) schedule(static)
-  DO q = 1, fb%nqb
-    CALL mesh%jacobian(fb%bq_cell(q), fb%bq_flog(:, q), goptmp, vol)
-    CALL B_fe%interp(fb%bq_cell(q), fb%bq_flog(:, q), goptmp, Bv_val)
-    fb%Bn_target(q) = DOT_PRODUCT(Bv_val, fb%norm_b(:, q))
-  END DO
 END IF
 CALL B_fe%delete()
 fb%initialized = .TRUE.
