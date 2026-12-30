@@ -115,7 +115,8 @@ static void free_op(csr_op_t *op) {
 /* Analyze the matrix for products with vectors of type `vtype` */
 static int csr_analysis(const csr_plan_t *p, csr_op_t *op, rocsparse_datatype vtype,
                         rocsparse_const_dnvec_descr vx, rocsparse_dnvec_descr vy) {
-    const rocsparse_spmv_alg alg = rocsparse_spmv_alg_csr_adaptive; /* Fastest for many products */
+    /* Not "csr_adaptive": with rocSPARSE 5.1 it sometimes gave wrong products (gfx1151, several processes on the GPU) */
+    const rocsparse_spmv_alg alg = rocsparse_spmv_alg_csr_rowsplit;
     const rocsparse_operation trans = rocsparse_operation_none;
     const double done[2] = {1.0, 0.0}, dzero[2] = {0.0, 0.0};
     void *work = NULL;
