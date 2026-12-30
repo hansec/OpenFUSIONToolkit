@@ -160,6 +160,7 @@ USE oft_native_la
 USE oft_stitching, ONLY: oft_seam, destory_seam, oft_stitch_active
 USE test_native_device_checks
 USE oft_lu, ONLY: native_dense_cholesky_inv
+USE oft_gpu_lib, ONLY: gpu_dense_factor
 USE oft_native_solvers, ONLY: oft_native_gmres_solver, oft_diag_scale, oft_identity_inv
 USE test_native_device_kernels, ONLY: k_scale => k_scale_r, k_copy => k_copy_r
 #define VT REAL(r8)
@@ -195,6 +196,7 @@ USE oft_native_la
 USE oft_stitching, ONLY: oft_seam, destory_seam, oft_stitch_active
 USE test_native_device_checks
 USE oft_lu, ONLY: native_dense_lu_solve
+USE oft_gpu_lib, ONLY: gpu_dense_factor
 USE oft_native_solvers, ONLY: oft_native_gmres_csolver, oft_diag_cscale
 USE test_native_device_kernels, ONLY: k_scale => k_scale_c, k_copy => k_copy_c
 #define TEST_COMPLEX

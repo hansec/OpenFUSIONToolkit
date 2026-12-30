@@ -770,7 +770,7 @@ class ThinCurr():
 
         @note With `direct=True`, matrices are factored on a GPU if offload is
           enabled (see `use_gpu` in @ref OpenFUSIONToolkit._core.OFT_env "OFT_env"). One complex matrix of size `(nelems,nelems)`
-          must fit in GPU memory. The iterative solver uses the GPU if HODLR compression is used for the
+          must fit in GPU memory. Builds for AMD GPUs use the CPU for this step. The iterative solver uses the GPU if HODLR compression is used for the
           inductance matrix.
         '''
         if fdriver is not None:
@@ -818,7 +818,8 @@ class ThinCurr():
 
         @note With `direct=True`, matrices are factored and applied on a GPU if offload is
           enabled (see `use_gpu` in @ref OpenFUSIONToolkit._core.OFT_env "OFT_env"). Two real matrices of size `(nelems,nelems)`
-          must fit in GPU memory. The iterative solver uses the GPU if HODLR compression is used for the
+          must fit in GPU memory. Builds for AMD GPUs use the CPU to factor and invert matrices, and the GPU for products
+          with the inverse in each time step. The iterative solver uses the GPU if HODLR compression is used for the
           inductance matrix.
         '''
         vec_ic = numpy.zeros((self.nelems,), dtype=numpy.float64)

@@ -44,6 +44,10 @@ class OFT_env():
         @param abort_callback Use callback for "graceful" abort
         @param quiet If `True`, do not print OFT environment information on initialization
         @param use_gpu Offload supported work to a GPU? (requires a build with `OFT_GPU_BACKEND`)
+
+        @note In builds for AMD GPUs (`OFT_GPU_BACKEND=amd`) importing this package already connects to the GPU driver,
+        and forked processes cannot use that connection. If offload is used in processes created with
+        `multiprocessing`, use its "spawn" start method, or import this package only in the new process.
         '''
         ## OS type
         self.os = platform.uname()[0]

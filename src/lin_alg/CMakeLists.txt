@@ -31,6 +31,11 @@ set( MGMT_OBJS
 # GPU backend (library interface)
 if( OFT_GPU_BACKEND STREQUAL "nvidia" )
   list( APPEND SOLVER_OBJS gpu_nvidia_bridge.c )
+elseif( OFT_GPU_BACKEND STREQUAL "amd" )
+  list( APPEND SOLVER_OBJS gpu_amd_bridge.c )
+  # ROCm headers are only used by this file
+  set_source_files_properties( gpu_amd_bridge.c PROPERTIES
+    INCLUDE_DIRECTORIES "${ROCM_INCLUDE_DIR}" COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__" )
 endif()
 
 add_library( oftla

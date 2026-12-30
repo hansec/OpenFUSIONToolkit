@@ -465,7 +465,8 @@ END SUBROUTINE frequency_response
 !---------------------------------------------------------------------------------
 !> Build the inverse of the forward matrix \f$ L + \Delta t R \f$ for the direct time-dependent solver
 !!
-!! The inverse is computed, and stays, on the GPU if offload is enabled.
+!! If offload is enabled the inverse is computed on the GPU, if the backend supports that (see
+!! @ref oft_lu::native_dense_cholesky_inv "native_dense_cholesky_inv"), and stays there for all products.
 !---------------------------------------------------------------------------------
 SUBROUTINE td_build_inverse(self,dt_op,Minv)
 TYPE(tw_type), INTENT(in) :: self !< ThinCurr object

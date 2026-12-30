@@ -69,6 +69,7 @@ END MODULE oft_device_kernels
 !! The backend is chosen when OFT is built (`OFT_GPU_BACKEND`):
 !! - `none`: Device copies are never created.
 !! - `nvidia`: OpenMP offload with the NVIDIA HPC SDK.
+!! - `amd`: OpenMP offload with the ROCm compilers.
 !! - `shadow`: For debugging without a GPU. The device copy is a second host array.
 !!
 !! With `OFT_GPU_FILL_STALE` (always on for `shadow`) stale copies are filled with NaN (-1 for
