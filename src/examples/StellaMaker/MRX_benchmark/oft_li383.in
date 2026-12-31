@@ -70,7 +70,7 @@
  fix_Ip_target=T
  perp_ratio=1.0e-6
  tracer_core_cut=0.65
- profile_mode='grad_masked'
+ profile_mode='kperp_matched'
  n_outer=8
  nsteps_first=3
  nsteps_inner=3

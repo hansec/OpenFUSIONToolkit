@@ -15,6 +15,7 @@ USE oft_io, ONLY: hdf5_create_file, hdf5_write, hdf5_read, hdf5_field_exist, &
 USE multigrid, ONLY: multigrid_mesh
 USE multigrid_build, ONLY: multigrid_construct
 USE oft_la_base, ONLY: oft_vector, oft_matrix, oft_vector_ptr
+USE fem_base, ONLY: oft_ml_fem_type
 USE oft_lag_basis, ONLY: oft_lag_setup
 USE oft_lag_operators, ONLY: lag_setup_interp, oft_lag_rinterp, oft_lag_vrinterp
 USE oft_h1_basis, ONLY: oft_h1_setup
@@ -33,19 +34,19 @@ USE xmhd_equil, ONLY: xmhd_sub_fields, xmhd_ML_lagrange, xmhd_ML_vlagrange, &
   xmhd_equil_tangent_cleanup
 USE xmhd_equil_diag, ONLY: equil_profile_spec, equil_bs_state, equil_bs_init, &
   equil_bs_delete, equil_solve_tracer_T, equil_calibrate_transport_p, equil_solve_transport_p, &
-  equil_project_profiles, equil_volume_binning, &
+  equil_project_profiles, equil_l2_project, equil_volume_binning, &
   equil_trace_surfaces, equil_detect_lcfs, equil_compute_bootstrap, equil_eval_diagnostics, &
   equil_write_profile_table, equil_write_boozer_bc, equil_dump_poloidal_grid, equil_dump_b3d_grid, &
   equil_load_ext_lam, equil_load_ext_p, &
   equil_aa_state, equil_aa_init, equil_aa_step, equil_aa_delete, &
   equil_dp_tan_state, equil_dp_tan_setup, equil_dp_tan_apply, equil_dp_tan_delete, &
-  equil_eval_pdop_rhs, equil_solve_fixed_p, equil_project_grad_masked_p, &
-  equil_solve_kperp_matched_p
+  equil_eval_pdop_rhs, equil_solve_fixed_p, equil_solve_kperp_matched_p
 USE xmhd_freeb, ONLY: freeb_state, freeb_init_vacuum, freeb_level2_update, &
   freeb_project_eta, freeb_add_tokamak_seed, freeb_add_tok2d, freeb_init_vmec3d, freeb_delete
 IMPLICIT NONE
 !--- Runtime options
 INTEGER(i4) :: order = 2
+INTEGER(i4) :: tracer_order = 0   ! Optional decoupled scalar tracer FE order (0 -> match order; e.g. 4 with order=3)
 INTEGER(i4) :: minlev = -1
 INTEGER(i4) :: restart_order = -1
 INTEGER(i4) :: nfp = 3
@@ -75,6 +76,7 @@ REAL(r8) :: freeb_seed_Ip = 0.0_r8      ! Optional initial Bennett seed Ip [A] f
 REAL(r8) :: freeb_seed_R = 1.50_r8      ! Seed center major radius [m]
 REAL(r8) :: freeb_seed_a = 0.30_r8      ! Seed Bennett core radius [m]
 REAL(r8) :: trace_phi_frac = 0.0_r8     ! Launch toroidal plane fraction of period (0.0=phi=0, 0.5=pi/nfp)
+REAL(r8) :: extra_chord_phi_frac = -1.0_r8 ! Optional 2nd continuous midplane chord plane fraction (e.g. 0.5 for Bullet phi=60deg)
 REAL(r8) :: s_taper_p = 0.95_r8
 REAL(r8) :: n0 = 5.0d19
 REAL(r8) :: n_edge = 1.0d19
@@ -145,17 +147,22 @@ CHARACTER(LEN=256) :: vmec_init_file = ''          ! Optional 3D VMEC (BR, Bphi,
 CHARACTER(LEN=256) :: compare_b_file = ''          ! Optional HDF5 checkpoint to compute exact 3D L2 ||B - B_ref||/||B_ref||
 CHARACTER(LEN=256) :: compare_vmec_file = ''       ! Optional 3D VMEC binary grid to compute exact 3D L2 ||B - B_VMEC||/||B_VMEC||
 REAL(r8) :: exact_launch_r(8) = 0.0_r8             ! Optional exact midplane launch radii R [m] for zero-quantization Poincare
-CHARACTER(LEN=32)  :: profile_mode = 'tracer_lcfs' ! 'tracer_lcfs', 'transport_target', 'fixed_conduction', 'grad_masked', or 'kperp_matched'
+CHARACTER(LEN=32)  :: profile_mode = 'kperp_matched' ! 'kperp_matched' (default), 'direct_transport', 'standard'/'tracer_lcfs', 'transport_target', or 'fixed_conduction'
 CHARACTER(LEN=256) :: transport_src_file = ''      ! Optional pre-calibrated smooth transport source file (SP-5)
-REAL(r8) :: grad_mask_crit = 0.22_r8               ! Flux-corrected gradient threshold fraction f_crit/f_ref (M7.5 grad_masked)
-REAL(r8) :: grad_mask_core = 0.12_r8               ! Inner core volume cutoff s_V <= s_core where w_nested = 1 (M7.5)
-REAL(r8) :: grad_mask_env_q = 3.0_r8               ! Local upper-envelope exponent q in (f_nest/f_env)^q (M8.2)
-REAL(r8) :: grad_mask_env_hw = 0.06_r8             ! Local upper-envelope half-window in s_Phi/s_V (M8.2)
-LOGICAL :: grad_mask_gate_traced = .FALSE.         ! Gate w_nested to 0 in traced stochastic/island layers (M7.5/M8.2)
-LOGICAL :: grad_mask_hold_p0 = .FALSE.             ! Hold core peak p(0) = p_ref(0) when stochastic edge pedestal is zeroed (M7.5)
-INTEGER(i4) :: kperp_n_passes = 2                  ! Number of Phi(T)->kperp(s_Phi) calibration passes (M8.2 Method 1)
-REAL(r8) :: kperp_min_fac = 0.05_r8                ! Lower clamp kperp_min / perp_ratio (M8.2 Method 1)
-REAL(r8) :: kperp_max_fac = 50.0_r8                ! Upper clamp kperp_max / perp_ratio (M8.2 Method 1)
+INTEGER(i4) :: kperp_n_passes = 3                  ! Calibration passes for kperp_matched (ignored if kperp_direct_transport=T)
+REAL(r8) :: kperp_min_fac = 0.1_r8                 ! Lower clamp kperp_min / perp_ratio on nested surfaces
+REAL(r8) :: kperp_max_fac = 10.0_r8                ! Upper clamp kperp_max / perp_ratio on nested surfaces
+REAL(r8) :: kperp_env_hw = 0.06_r8                 ! Local upper-envelope half-window in s_Phi for gradient bridging
+LOGICAL :: kperp_hold_p0 = .TRUE.                  ! Hold core peak pressure near p_ref(0) when edge pedestal is pinned
+LOGICAL :: kperp_uniform_q = .TRUE.                ! Default T: uniform nested heating source Q (zero in islands & SOL)
+LOGICAL :: kperp_lcfs_clamp = .TRUE.               ! Default T: volumetric SPD p=0 clamp past traced T_LCFS (auto F if mask_sol=T)
+LOGICAL :: kperp_mask_islands = .TRUE.             ! Default T (calibrated) / F (direct_transport): elevate kperp in traced islands
+LOGICAL :: kperp_mask_sol = .FALSE.                ! Alternative SOL-masking mode: elevate kperp in SOL instead of LCFS clamp
+LOGICAL :: kperp_direct_transport = .FALSE.        ! Direct single-pass 3D SPD transport solve (no calibration loop)
+REAL(r8) :: kperp_mask_max = 5.0d-5                ! Max kperp in masked island/SOL bands (keeps kpar/kperp >= 2e4)
+REAL(r8) :: kperp_omega = 0.5_r8                   ! Outer-iteration log-space under-relaxation on kperp(s_Phi)
+CHARACTER(LEN=256) :: kperp_prof_file = ''         ! Optional 2-col (s_Phi, kperp/kpar) table for direct transport mode
+CHARACTER(LEN=256) :: q_prof_file = ''             ! Optional 2-col (s_Phi, Q) heating table for kperp_matched / direct transport
 !--- Optional ECCD linear tangent sensitivity scan controls (ET-1..ET-3; all default off)
 LOGICAL :: run_eccd_tangent = .FALSE.
 INTEGER(i4) :: tan_n_basis = 1
@@ -170,52 +177,90 @@ REAL(r8) :: tan_s0(16) = 0.45_r8
 REAL(r8) :: tan_sigma(16) = 0.08_r8
 REAL(r8) :: tan_dI_kA(16) = 5.0_r8
 CHARACTER(LEN=256) :: tan_combo_file = ''
-NAMELIST/ncsx_equil_options/order,minlev,restart_order,nfp,qs_N,ns,ntr,nfp_trace,booz_mmax,booz_nmax, &
+NAMELIST/ncsx_equil_options/order,tracer_order,minlev,restart_order,nfp,qs_N,ns,ntr,nfp_trace,booz_mmax,booz_nmax, &
   prof_type,n_outer,nsteps_inner,nsteps_first,divclean_freq,aa_depth,freeb_mode,freeb_start_iter, &
   flux,vac_R0,vac_Z0,R0_B0_tf,eta_vac_ratio,freeb_omega,freeb_init_lcfs_s,freeb_fix_lcfs_s, &
-  freeb_seed_Ip,freeb_seed_R,freeb_seed_a,trace_phi_frac,s_taper_p, &
+  freeb_seed_Ip,freeb_seed_R,freeb_seed_a,trace_phi_frac,extra_chord_phi_frac,s_taper_p, &
   n0,n_edge,T0,T_edge,Zeff,Zion,alpha_T,target_beta,target_Itor,target_Eth,ext_lam_scale,perp_ratio,dt_relax,dt_max,ser_factor, &
   bs_omega,aa_beta,nl_tol_max,nl_tol_min,si_min,fb_tol,bs_tol,dB_tol, &
   enable_bootstrap,freeze_lam_bs,helical_bs_flatten,helical_bs_cut,cd_I_target,cd_s0,cd_sigma, &
   tracer_use_mg,tracer_core_cut,export_gpu_mats,eval_j_proj,fix_Ip_target,ip_ctrl_omega,use_psi_profile,ext_prof_on_psi,write_boozer,booz_stel_sym,booz_hanning,write_poinc,write_poinc_p,dump_pol_grid,pol_grid_nr,pol_grid_nz,dump_b3d_nphi,b3d_nr,b3d_nz,b3d_bounds, &
   taper_edge,taper_p_edge,reset_V,inexact_nl,si_pre_only,verbose_inner,dump_xdmf,pm, &
-  out_prefix,restart_file,save_file,ext_lam_file,ext_p_file,coils_file,tok2d_init_file,vmec_init_file,compare_b_file,compare_vmec_file,exact_launch_r,profile_mode,transport_src_file,grad_mask_crit,grad_mask_core,grad_mask_env_q,grad_mask_env_hw,grad_mask_gate_traced,grad_mask_hold_p0,kperp_n_passes,kperp_min_fac,kperp_max_fac, &
+  out_prefix,restart_file,save_file,ext_lam_file,ext_p_file,coils_file,tok2d_init_file,vmec_init_file,compare_b_file,compare_vmec_file,exact_launch_r,profile_mode,transport_src_file,kperp_n_passes,kperp_min_fac,kperp_max_fac,kperp_env_hw,kperp_hold_p0,kperp_mask_sol,kperp_lcfs_clamp,kperp_mask_islands,kperp_uniform_q,kperp_direct_transport,kperp_mask_max,kperp_omega,kperp_prof_file,q_prof_file, &
   run_eccd_tangent,tan_n_basis,tan_max_outer,tan_couple_dp,tan_couple_dlam,tan_fixed_source, &
   tan_save_frozen,tan_trace_basis,tan_outer_rtol,tan_s0,tan_sigma,tan_dI_kA,tan_combo_file
 !--- Local objects
 INTEGER(i4) :: ierr, io_unit, hist_unit, k, j, idx_p, nst, lits, nlits, lits_cum, nlits_cum
-INTEGER(i4) :: fe_minlev, h1_minlev, lag_minlev, lev, tr_its, n_ex_launch
+INTEGER(i4) :: fe_minlev, h1_minlev, lag_minlev, lev, tr_its, n_ex_launch, t_order, t_qord
 REAL(r8) :: T_max, rel_res, bs_res, ekin, dB_rel, t_wall, t_iter, beta_ratio, t_tr_one
 REAL(r8) :: ekin_full, ekin_eth, dt_curr, dt_end, nl_tol_stage, outer_err, aa_mix
 REAL(r8) :: s_lcfs_val, dBn_rel, alpha_img, phi_launch_rad, lam_avg_ext, lam_scale_it, p_avg_ext, p_scale_e
 REAL(r8) :: lam_scale_curr, p_scale_curr, eth_orig, s_mid, w_p, p_mid, cd_int, cd_s_loc
 REAL(r8) :: ip_corr, alpha_ol, dI_ip, I_ind_est
 REAL(r8) :: t_tracer_tot, t_relax_tot, t_freeb_tot, t_trace_tot, t_diag_tot
+REAL(r8) :: t_setup_tot, t_topo_tr_tot, t_p_solve_tot, t_boot_bin_tot
+REAL(r8) :: t_loop_diag_tot, t_post_poinc_tot, t_post_chord_tot, t_post_eval_io_tot
+REAL(r8) :: t_prod_tot, t_nonprod_tot
 REAL(r8) :: tr_T_scale, tr_s_edge, tr_q_coef(4), tr_fit_err, tr_p_res
+REAL(r8) :: kperp_persist(0:300), s_stoch_persist
 REAL(r8), ALLOCATABLE :: lam_in(:), lam_prev(:), lam_ext_orig(:), p_ext_orig(:), aa_wts(:)
-LOGICAL :: do_clean, do_force_pre, converged, loaded_rst, do_prolong, used_aa, use_eta_vec, has_cd, use_transport_target, use_fixed_cond, use_grad_masked, use_grad_masked_pde, use_kperp_matched
+LOGICAL :: do_clean, do_force_pre, converged, loaded_rst, do_prolong, used_aa, use_eta_vec, has_cd, use_transport_target, use_fixed_cond, use_kperp_matched, use_decoupled_T, use_kperp_hybrid
+LOGICAL :: user_mask_isl_t, user_mask_isl_f, user_lcfs_t, user_lcfs_f
 TYPE(multigrid_mesh), TARGET :: mg_mesh
+TYPE(oft_ml_fem_type), POINTER :: ML_lag_T
 TYPE(oft_taylor_ifield) :: vac_field
 TYPE(xmhd_sub_fields) :: ic_fields
-CLASS(oft_vector), POINTER :: B_vec, B_coarse, B_next, V_vec, T_vec, p_vec, lam_mu_vec, eta_vec, p_rhs_fixed
+CLASS(oft_vector), POINTER :: B_vec, B_coarse, B_next, V_vec, T_vec, p_vec, p_T_vec, T_mhd_vec, lam_mu_vec, eta_vec, p_rhs_fixed
 TYPE(oft_hcurl_grad_rinterp), TARGET :: B_fe
 TYPE(oft_hcurl_grad_cinterp), TARGET :: J_fe
-TYPE(oft_lag_rinterp), TARGET :: T_fe, p_fe
+TYPE(oft_lag_rinterp), TARGET :: T_fe, p_fe, p_T_fe
 TYPE(equil_profile_spec) :: spec
 TYPE(equil_bs_state) :: state, state_ex
 TYPE(equil_aa_state) :: aa_state
 TYPE(freeb_state) :: fb_state
-TYPE(oft_timer) :: tot_timer, iter_timer, sub_timer
+TYPE(oft_timer) :: tot_timer, iter_timer, sub_timer, stage_timer
 TYPE(xdmf_plot_file) :: plot_file
 REAL(r8) :: hcpc(3,1), hcpv(3,1)
 !---
 CALL oft_init
 OPEN(NEWUNIT=io_unit, FILE=oft_env%ifile)
+kperp_mask_islands = .FALSE.
+kperp_lcfs_clamp = .FALSE.
+READ(io_unit, ncsx_equil_options, IOSTAT=ierr)
+IF(ierr /= 0)CALL oft_abort('Error reading ncsx_equil_options', 'MUG_ncsx_equil', __FILE__)
+user_mask_isl_t = kperp_mask_islands
+user_lcfs_t = kperp_lcfs_clamp
+REWIND(io_unit)
+kperp_mask_islands = .TRUE.
+kperp_lcfs_clamp = .TRUE.
 READ(io_unit, ncsx_equil_options, IOSTAT=ierr)
 CLOSE(io_unit)
 IF(ierr /= 0)CALL oft_abort('Error reading ncsx_equil_options', 'MUG_ncsx_equil', __FILE__)
+user_mask_isl_f = (.NOT. kperp_mask_islands)
+user_lcfs_f = (.NOT. kperp_lcfs_clamp)
+IF(LEN_TRIM(kperp_prof_file) > 0)kperp_direct_transport = .TRUE.
+IF(TRIM(profile_mode) == 'direct_transport')THEN
+  kperp_direct_transport = .TRUE.
+  profile_mode = 'kperp_matched'
+END IF
+IF(TRIM(profile_mode) == 'standard')profile_mode = 'tracer_lcfs'
+IF(.NOT. user_mask_isl_t .AND. .NOT. user_mask_isl_f)THEN
+  kperp_mask_islands = (.NOT. kperp_direct_transport)
+ELSE
+  kperp_mask_islands = user_mask_isl_t
+END IF
+IF(.NOT. user_lcfs_t .AND. .NOT. user_lcfs_f)THEN
+  kperp_lcfs_clamp = (.NOT. kperp_mask_sol)
+ELSE
+  kperp_lcfs_clamp = user_lcfs_t
+END IF
 oft_env%pm = pm
 CALL tot_timer%tick()
+CALL stage_timer%tick()
+t_setup_tot = 0.0_r8; t_tracer_tot = 0.0_r8; t_topo_tr_tot = 0.0_r8
+t_p_solve_tot = 0.0_r8; t_boot_bin_tot = 0.0_r8; t_relax_tot = 0.0_r8; t_freeb_tot = 0.0_r8
+t_loop_diag_tot = 0.0_r8; t_post_poinc_tot = 0.0_r8; t_post_chord_tot = 0.0_r8; t_post_eval_io_tot = 0.0_r8
+t_trace_tot = 0.0_r8; t_diag_tot = 0.0_r8
 !--- Setup mesh and FE spaces
 CALL multigrid_construct(mg_mesh)
 IF(.NOT.mg_mesh%mesh%periodic%revolved)CALL oft_abort('Mesh is not rotationally periodic', &
@@ -243,11 +288,32 @@ CALL hcurl_setup_interp(xmhd_ML_hcurl)
 ALLOCATE(xmhd_ML_hcurl_grad, xmhd_ML_H1grad)
 CALL oft_hcurl_grad_setup(xmhd_ML_hcurl, xmhd_ML_H1, xmhd_ML_hcurl_grad, xmhd_ML_H1grad, minlev=fe_minlev)
 CALL hcurl_grad_setup_interp(xmhd_ML_hcurl_grad, xmhd_ML_H1, create_full=do_prolong)
+!--- Optional decoupled scalar Lagrange FE space for high-order tracer (e.g. p_T=4 with p=3 MHD)
+t_order = order
+IF(tracer_order > 0)t_order = tracer_order
+use_decoupled_T = (t_order /= order)
+t_qord = MIN(MAX(2_i4 * order + 2_i4, 2_i4 * t_order + 2_i4), 10_i4)
+NULLIFY(ML_lag_T, p_T_vec, T_mhd_vec)
+IF(use_decoupled_T)THEN
+  ALLOCATE(ML_lag_T)
+  CALL oft_lag_setup(mg_mesh, t_order, ML_lag_T, minlev=-1)
+  CALL lag_setup_interp(ML_lag_T)
+  IF(oft_env%head_proc)WRITE(*,'(A,I1,A,I1,A,I8,A,I2)') &
+    'Decoupled scalar tracer space active: order_MHD=', order, '  tracer_order=', t_order, &
+    '  nDOFs_T=', ML_lag_T%current_level%global%ne, '  qord=', t_qord
+ELSE
+  ML_lag_T => xmhd_ML_lagrange
+END IF
 !--- Allocate working vectors
 CALL xmhd_ML_hcurl_grad%vec_create(B_vec)
 CALL xmhd_ML_vlagrange%vec_create(V_vec)
-CALL xmhd_ML_lagrange%vec_create(T_vec)
+CALL ML_lag_T%vec_create(T_vec)
 CALL xmhd_ML_lagrange%vec_create(p_vec)
+IF(use_decoupled_T)THEN
+  CALL ML_lag_T%vec_create(p_T_vec)
+ELSE
+  p_T_vec => p_vec
+END IF
 CALL xmhd_ML_lagrange%vec_create(lam_mu_vec)
 CALL xmhd_ML_lagrange%vec_create(eta_vec)
 CALL lam_mu_vec%set(0.0_r8)
@@ -385,23 +451,22 @@ IF(oft_env%head_proc)THEN
   OPEN(NEWUNIT=hist_unit, FILE=TRIM(out_prefix)//'_hist.dat', STATUS='REPLACE')
   WRITE(hist_unit, '(A)') '# iter  t_wall[s]  beta[%]  I_tor[kA]  I_bs_pred[kA]  R_fb_all  R_fb_perp  R_fb_par  R_fb_core  R_fb_edge  R_bs  jdotB_match  Ekin_Eth  dB_rel  iota0  iota_mid  iota_edge  F_qs_rel  F_qs_sax  lits  nlits'
 END IF
+t_setup_tot = stage_timer%tock()
 !--- Initial frozen-B tracer T solve, volume binning (for s_psi), and optional target_beta calibration
 B_fe%u => B_vec; CALL B_fe%setup(xmhd_ML_hcurl_grad%current_level)
 J_fe%u => B_vec; CALL J_fe%setup(xmhd_ML_hcurl_grad%current_level)
 CALL sub_timer%tick()
-CALL equil_solve_tracer_T(xmhd_ML_lagrange, B_fe, T_vec, perp_ratio, T_max, rel_res, &
-  use_mg=tracer_use_mg, cg_its_out=tr_its, core_cut=tracer_core_cut)
+CALL equil_solve_tracer_T(ML_lag_T, B_fe, T_vec, perp_ratio, T_max, rel_res, &
+  use_mg=(tracer_use_mg .AND. (.NOT.use_decoupled_T)), cg_its_out=tr_its, core_cut=tracer_core_cut)
 t_tr_one = sub_timer%tock()
-IF(oft_env%head_proc)WRITE(*,'(A,L1,A,I5,A,ES10.2,A,F7.3,A)') &
-  'Initial tracer solve (mg=', tracer_use_mg, '): its=', tr_its, &
+t_tracer_tot = t_tracer_tot + t_tr_one
+IF(oft_env%head_proc)WRITE(*,'(A,I1,A,L1,A,I5,A,ES10.2,A,F7.3,A)') &
+  'Initial tracer solve (p_T=', t_order, ', mg=', (tracer_use_mg .AND. (.NOT.use_decoupled_T)), '): its=', tr_its, &
   '  rel_res=', rel_res, '  time=', t_tr_one, 's'
-T_fe%u => T_vec; CALL T_fe%setup(xmhd_ML_lagrange%current_level)
+T_fe%u => T_vec; CALL T_fe%setup(ML_lag_T%current_level)
 use_transport_target = (TRIM(profile_mode) == 'transport_target')
 use_fixed_cond = (TRIM(profile_mode) == 'fixed_conduction')
-use_grad_masked = (TRIM(profile_mode) == 'grad_masked')
-use_grad_masked_pde = (TRIM(profile_mode) == 'grad_masked_pde')
 use_kperp_matched = (TRIM(profile_mode) == 'kperp_matched')
-IF(use_grad_masked_pde)use_transport_target = .TRUE.
 NULLIFY(p_rhs_fixed)
 tr_T_scale = T_max; tr_s_edge = 1.0_r8; tr_q_coef = 0.0_r8; tr_fit_err = 0.0_r8
 IF(use_fixed_cond)THEN
@@ -454,40 +519,62 @@ ELSE
     IF(freeb_fix_lcfs_s > 0.0_r8)THEN
       state%s_lcfs = freeb_fix_lcfs_s
     ELSE
+      CALL stage_timer%tick()
       CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=nfp_trace, &
         phi_launch=phi_launch_rad)
+      t_topo_tr_tot = t_topo_tr_tot + stage_timer%tock()
+      CALL stage_timer%tick()
       CALL equil_detect_lcfs(state, s_lcfs_val, omega_lcfs=1.0_r8, s_lcfs_fallback=freeb_init_lcfs_s)
+      t_boot_bin_tot = t_boot_bin_tot + stage_timer%tock()
     END IF
     IF(oft_env%head_proc)WRITE(*,'(A,F7.4,A,I3,A,I3)') &
       'Free-boundary initial LCFS: s_lcfs=', state%s_lcfs, '  good=', COUNT(state%tr_good), '/', state%ntr
   END IF
-  CALL equil_volume_binning(mg_mesh%mesh, B_fe, J_fe, T_fe, T_max, 0.0_r8, state, 2*order+2)
+  CALL stage_timer%tick()
+  CALL equil_volume_binning(mg_mesh%mesh, B_fe, J_fe, T_fe, T_max, 0.0_r8, state, t_qord)
+  t_boot_bin_tot = t_boot_bin_tot + stage_timer%tock()
+  kperp_persist = -1.0_r8
+  s_stoch_persist = -1.0_r8
+  use_kperp_hybrid = kperp_mask_sol .OR. kperp_lcfs_clamp .OR. kperp_mask_islands .OR. kperp_uniform_q
   IF(use_kperp_matched)THEN
-    CALL equil_solve_kperp_matched_p(xmhd_ML_lagrange, B_fe, T_vec, T_max, 0.0_r8, &
-      spec, state, p_vec, perp_ratio, core_cut=tracer_core_cut, quad_order=2*order+2, &
-      hold_p0=grad_mask_hold_p0, n_passes=kperp_n_passes, &
-      k_min_fac=kperp_min_fac, k_max_fac=kperp_max_fac, &
-      env_halfwin=grad_mask_env_hw, diag_file=TRIM(out_prefix)//'_kperp_diag.dat')
-  ELSE IF(use_grad_masked .OR. use_grad_masked_pde)THEN
-    IF(grad_mask_gate_traced)THEN
+    IF(use_kperp_hybrid)THEN
+      CALL stage_timer%tick()
       CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=MIN(nfp_trace, 360_i4), &
         phi_launch=phi_launch_rad)
+      t_topo_tr_tot = t_topo_tr_tot + stage_timer%tock()
     END IF
-    CALL equil_project_grad_masked_p(mg_mesh%mesh, xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
-      spec, state, p_vec, grad_mask_crit, grad_mask_core, 2*order+2, &
-      gate_traced=grad_mask_gate_traced, hold_p0=grad_mask_hold_p0, &
-      env_power=grad_mask_env_q, env_halfwin=grad_mask_env_hw, &
-      diag_file=TRIM(out_prefix)//'_grad_mask.dat', B_interp=B_fe)
+    CALL stage_timer%tick()
+    CALL equil_solve_kperp_matched_p(ML_lag_T, B_fe, T_vec, T_max, 0.0_r8, &
+      spec, state, p_T_vec, perp_ratio, core_cut=tracer_core_cut, quad_order=t_qord, &
+      hold_p0=kperp_hold_p0, n_passes=kperp_n_passes, &
+      k_min_fac=kperp_min_fac, k_max_fac=kperp_max_fac, &
+      env_halfwin=kperp_env_hw, diag_file=TRIM(out_prefix)//'_kperp_diag.dat', &
+      mask_sol=kperp_mask_sol, lcfs_clamp=kperp_lcfs_clamp, mask_islands=kperp_mask_islands, &
+      k_mask_max=kperp_mask_max, kperp_persist=kperp_persist, kperp_omega=kperp_omega, &
+      uniform_q=kperp_uniform_q, direct_transport=kperp_direct_transport, &
+      kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file, &
+      s_stoch_persist=s_stoch_persist, freeze_topo=.FALSE.)
+    IF(use_decoupled_T)THEN
+      p_T_fe%u => p_T_vec; CALL p_T_fe%setup(ML_lag_T%current_level)
+      CALL equil_l2_project(xmhd_ML_lagrange%current_level, p_T_fe, p_vec)
+      CALL p_T_fe%delete()
+    END IF
+    t_p_solve_tot = t_p_solve_tot + stage_timer%tock()
   ELSE
-    CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, spec, p_vec=p_vec, state=state)
+    CALL stage_timer%tick()
+    CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, spec, p_vec=p_vec, &
+      state=state, T_lag_rep=ML_lag_T%current_level)
+    t_p_solve_tot = t_p_solve_tot + stage_timer%tock()
   END IF
   IF(use_transport_target)THEN
+    CALL stage_timer%tick()
     tr_T_scale = T_max
     tr_s_edge = state%s_lcfs
     CALL equil_calibrate_transport_p(xmhd_ML_lagrange, B_fe, T_vec, p_vec, perp_ratio, &
       tr_T_scale, tr_q_coef, tr_fit_err)
     CALL equil_solve_transport_p(xmhd_ML_lagrange, B_fe, T_vec, p_vec, perp_ratio, &
       tr_T_scale, tr_q_coef, tr_p_res)
+    t_p_solve_tot = t_p_solve_tot + stage_timer%tock()
     IF(oft_env%head_proc)THEN
       WRITE(*,'(A,ES11.4,A,F7.4,A,ES10.2,A,4ES11.3)') &
         'Calibrated SP-5 transport_target: T_scale=', tr_T_scale, '  s_edge=', tr_s_edge, &
@@ -501,15 +588,26 @@ ELSE
     END IF
   END IF
 END IF
+CALL stage_timer%tick()
 CALL equil_eval_diagnostics(mg_mesh%mesh, xmhd_ML_lagrange%current_level, B_fe, J_fe, &
-  p_vec, T_vec, T_max, 0.0_r8, state, 2*order+2)
+  p_vec, T_vec, T_max, 0.0_r8, state, t_qord, T_lag_rep=ML_lag_T%current_level)
+t_loop_diag_tot = t_loop_diag_tot + stage_timer%tock()
 IF(target_beta > 0.0_r8 .AND. state%beta_avg > 1.0d-12)THEN
   ! Calibrate spec%T0 to match target <beta> accurately
   beta_ratio = target_beta / state%beta_avg
   spec%T0 = spec%T_edge + (spec%T0 - spec%T_edge) * beta_ratio
-  CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, spec, p_vec=p_vec, state=state)
+  CALL stage_timer%tick()
+  IF(use_kperp_matched)THEN
+    CALL p_vec%scale(beta_ratio)
+  ELSE
+    CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, spec, p_vec=p_vec, &
+      state=state, T_lag_rep=ML_lag_T%current_level)
+  END IF
+  t_p_solve_tot = t_p_solve_tot + stage_timer%tock()
+  CALL stage_timer%tick()
   CALL equil_eval_diagnostics(mg_mesh%mesh, xmhd_ML_lagrange%current_level, B_fe, J_fe, &
-    p_vec, T_vec, T_max, 0.0_r8, state, 2*order+2)
+    p_vec, T_vec, T_max, 0.0_r8, state, t_qord, T_lag_rep=ML_lag_T%current_level)
+  t_loop_diag_tot = t_loop_diag_tot + stage_timer%tock()
   IF(oft_env%head_proc)WRITE(*,'(A,F9.2,A,F7.4,A)') &
     'Calibrated T0 = ', spec%T0, ' eV -> initial <beta> = ', state%beta_avg*100.0_r8, '%'
 END IF
@@ -520,7 +618,7 @@ IF(has_cd)CALL update_lam_cd_profile(state, cd_I_target, cd_s0, cd_sigma)
 IF((enable_bootstrap .AND. loaded_rst) .OR. freeze_lam_bs .OR. (LEN_TRIM(ext_lam_file) > 0) .OR. has_cd)THEN
   CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
     spec, state=state, lam_mu_vec=lam_mu_vec, &
-    helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut)
+    helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut, T_lag_rep=ML_lag_T%current_level)
 END IF
 !--- Initialize optional Anderson Acceleration for outer bootstrap fixed point
 aa_mix = bs_omega
@@ -537,8 +635,7 @@ dBn_rel = 0.0_r8
 alpha_img = 0.0_r8
 ekin_eth = 0.0_r8
 t_wall = 0.0_r8
-t_tracer_tot = 0.0_r8; t_relax_tot = 0.0_r8; t_freeb_tot = 0.0_r8
-t_trace_tot = 0.0_r8; t_diag_tot = 0.0_r8
+! Stage timers were initialized at tot_timer%tick() so initial setup/T/topo/p solves are included
 dt_curr = dt_relax
 lam_scale_curr = 1.0_r8
 p_scale_curr = 1.0_r8
@@ -549,12 +646,23 @@ DO k = 1, n_outer
   !--- Update pressure, optional SOL resistivity, and (if enabled) bootstrap drive on current tracer T
   B_fe%u => B_vec; CALL B_fe%setup(xmhd_ML_hcurl_grad%current_level)
   J_fe%u => B_vec; CALL J_fe%setup(xmhd_ML_hcurl_grad%current_level)
-  T_fe%u => T_vec; CALL T_fe%setup(xmhd_ML_lagrange%current_level)
+  T_fe%u => T_vec; CALL T_fe%setup(ML_lag_T%current_level)
   IF((.NOT.use_transport_target) .AND. (.NOT.use_fixed_cond) .AND. ((enable_bootstrap .AND. (.NOT.freeze_lam_bs)) .OR. (freeb_mode > 0 .AND. k > 1)))THEN
     CALL sub_timer%tick()
     CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=nfp_trace, &
       phi_launch=phi_launch_rad)
-    t_trace_tot = t_trace_tot + sub_timer%tock()
+    t_tr_one = sub_timer%tock()
+    t_trace_tot = t_trace_tot + t_tr_one
+    t_topo_tr_tot = t_topo_tr_tot + t_tr_one
+IF(oft_env%head_proc .AND. state%ntr > 0)THEN
+  OPEN(NEWUNIT=io_unit, FILE=TRIM(out_prefix)//'_traced_topo.dat', STATUS='REPLACE')
+  WRITE(io_unit, '(A)') '# line  good  s_bar  s_std  iota'
+  DO j = 1, state%ntr
+    WRITE(io_unit, '(I5,I3,3ES16.7)') j, MERGE(1_i4, 0_i4, state%tr_good(j)), &
+      state%tr_sbar(j), state%tr_sstd(j), state%tr_iota(j)
+  END DO
+  CLOSE(io_unit)
+END IF
 n_ex_launch = COUNT(exact_launch_r > 0.0_r8)
 IF(n_ex_launch > 0)THEN
   CALL equil_bs_init(state_ex, ns=ns, ntr=n_ex_launch, nfp=nfp, taxis=1, helicity_N=qs_N)
@@ -564,14 +672,17 @@ IF(n_ex_launch > 0)THEN
   CALL equil_bs_delete(state_ex)
 END IF
     IF(freeb_mode > 0)THEN
+      CALL stage_timer%tick()
       IF(freeb_fix_lcfs_s > 0.0_r8)THEN
         state%s_lcfs = freeb_fix_lcfs_s
       ELSE
         CALL equil_detect_lcfs(state, s_lcfs_val, omega_lcfs=0.40_r8, s_lcfs_fallback=freeb_init_lcfs_s)
       END IF
       CALL equil_volume_binning(mg_mesh%mesh, B_fe, J_fe, T_fe, T_max, 0.0_r8, state, 2*order+2)
+      t_boot_bin_tot = t_boot_bin_tot + stage_timer%tock()
     END IF
   END IF
+  CALL stage_timer%tick()
   IF(has_cd)CALL update_lam_cd_profile(state, cd_I_target, cd_s0, cd_sigma)
   IF(use_transport_target .OR. use_fixed_cond)THEN
     ! Smooth PDE pressure mode (SP-5 transport_target or exact fixed_conduction bQ): zero discrete s_lcfs!
@@ -662,14 +773,26 @@ END IF
           state%lam_bs(j) = state%lam_bs(j) + lam_scale_it * p_mid
         END IF
       END DO
-      CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
-        spec, p_vec=p_vec, state=state, lam_mu_vec=lam_mu_vec, &
-        helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut)
+      IF(use_kperp_matched)THEN
+        CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
+          spec, state=state, lam_mu_vec=lam_mu_vec, &
+          helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut, T_lag_rep=ML_lag_T%current_level)
+      ELSE
+        CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
+          spec, p_vec=p_vec, state=state, lam_mu_vec=lam_mu_vec, &
+          helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut, T_lag_rep=ML_lag_T%current_level)
+      END IF
       state%lam_bs = lam_prev
     ELSE
-      CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
-        spec, p_vec=p_vec, state=state, lam_mu_vec=lam_mu_vec, &
-        helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut)
+      IF(use_kperp_matched)THEN
+        CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
+          spec, state=state, lam_mu_vec=lam_mu_vec, &
+          helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut, T_lag_rep=ML_lag_T%current_level)
+      ELSE
+        CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
+          spec, p_vec=p_vec, state=state, lam_mu_vec=lam_mu_vec, &
+          helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut, T_lag_rep=ML_lag_T%current_level)
+      END IF
     END IF
   ELSE IF(freeze_lam_bs .OR. (LEN_TRIM(ext_lam_file) > 0))THEN
     IF(ABS(target_Itor) > 1.0_r8 .AND. LEN_TRIM(ext_lam_file) > 0 .AND. ABS(lam_avg_ext * state%Phi_lcfs) > 1.0_r8)THEN
@@ -705,75 +828,85 @@ END IF
       END IF
     END IF
     IF(use_kperp_matched)THEN
-      CALL equil_solve_kperp_matched_p(xmhd_ML_lagrange, B_fe, T_vec, T_max, 0.0_r8, &
-        spec, state, p_vec, perp_ratio, core_cut=tracer_core_cut, quad_order=2*order+2, &
-        hold_p0=grad_mask_hold_p0, n_passes=kperp_n_passes, &
-        k_min_fac=kperp_min_fac, k_max_fac=kperp_max_fac, &
-        env_halfwin=grad_mask_env_hw, diag_file=TRIM(out_prefix)//'_kperp_diag.dat')
-      CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
-        spec, state=state, lam_mu_vec=lam_mu_vec, &
-        helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut)
-    ELSE IF(use_grad_masked)THEN
-      IF(grad_mask_gate_traced .AND. k == 2)THEN
-        CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=MIN(nfp_trace, 360_i4), &
-          phi_launch=phi_launch_rad)
+      ! p_vec is already up to date from initial setup (k=1) or end of outer iter k-1,
+      ! unless target_Eth rescaled state%p_ext above.
+      IF(target_Eth > 1.0_r8)THEN
+        CALL equil_solve_kperp_matched_p(ML_lag_T, B_fe, T_vec, T_max, 0.0_r8, &
+          spec, state, p_T_vec, perp_ratio, core_cut=tracer_core_cut, quad_order=t_qord, &
+          hold_p0=kperp_hold_p0, n_passes=kperp_n_passes, &
+          k_min_fac=kperp_min_fac, k_max_fac=kperp_max_fac, &
+          env_halfwin=kperp_env_hw, diag_file=TRIM(out_prefix)//'_kperp_diag.dat', &
+          mask_sol=kperp_mask_sol, lcfs_clamp=kperp_lcfs_clamp, mask_islands=kperp_mask_islands, &
+          k_mask_max=kperp_mask_max, kperp_persist=kperp_persist, kperp_omega=kperp_omega, &
+          uniform_q=kperp_uniform_q, direct_transport=kperp_direct_transport, &
+          kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file)
+        IF(use_decoupled_T)THEN
+          p_T_fe%u => p_T_vec; CALL p_T_fe%setup(ML_lag_T%current_level)
+          CALL equil_l2_project(xmhd_ML_lagrange%current_level, p_T_fe, p_vec)
+          CALL p_T_fe%delete()
+        END IF
       END IF
-      CALL equil_project_grad_masked_p(mg_mesh%mesh, xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
-        spec, state, p_vec, grad_mask_crit, grad_mask_core, 2*order+2, &
-        gate_traced=grad_mask_gate_traced, hold_p0=grad_mask_hold_p0, &
-        env_power=grad_mask_env_q, env_halfwin=grad_mask_env_hw, &
-        diag_file=TRIM(out_prefix)//'_grad_mask.dat', B_interp=B_fe)
       CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
         spec, state=state, lam_mu_vec=lam_mu_vec, &
-        helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut)
+        helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut, T_lag_rep=ML_lag_T%current_level)
     ELSE
       CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
         spec, p_vec=p_vec, state=state, lam_mu_vec=lam_mu_vec, &
-        helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut)
+        helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut, T_lag_rep=ML_lag_T%current_level)
     END IF
     bs_res = 0.0_r8
     used_aa = .FALSE.
   ELSE IF(has_cd)THEN
     IF(use_kperp_matched)THEN
-      CALL equil_solve_kperp_matched_p(xmhd_ML_lagrange, B_fe, T_vec, T_max, 0.0_r8, &
-        spec, state, p_vec, perp_ratio, core_cut=tracer_core_cut, quad_order=2*order+2, &
-        hold_p0=grad_mask_hold_p0, n_passes=kperp_n_passes, &
-        k_min_fac=kperp_min_fac, k_max_fac=kperp_max_fac, &
-        env_halfwin=grad_mask_env_hw, diag_file=TRIM(out_prefix)//'_kperp_diag.dat')
+      ! p_vec is already up to date from initial setup (k=1) or end of outer iter k-1,
+      ! unless target_Eth rescaled state%p_ext above.
+      IF(target_Eth > 1.0_r8)THEN
+        CALL equil_solve_kperp_matched_p(ML_lag_T, B_fe, T_vec, T_max, 0.0_r8, &
+          spec, state, p_T_vec, perp_ratio, core_cut=tracer_core_cut, quad_order=t_qord, &
+          hold_p0=kperp_hold_p0, n_passes=kperp_n_passes, &
+          k_min_fac=kperp_min_fac, k_max_fac=kperp_max_fac, &
+          env_halfwin=kperp_env_hw, diag_file=TRIM(out_prefix)//'_kperp_diag.dat', &
+          mask_sol=kperp_mask_sol, lcfs_clamp=kperp_lcfs_clamp, mask_islands=kperp_mask_islands, &
+          k_mask_max=kperp_mask_max, kperp_persist=kperp_persist, kperp_omega=kperp_omega, &
+          uniform_q=kperp_uniform_q, direct_transport=kperp_direct_transport, &
+          kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file)
+        IF(use_decoupled_T)THEN
+          p_T_fe%u => p_T_vec; CALL p_T_fe%setup(ML_lag_T%current_level)
+          CALL equil_l2_project(xmhd_ML_lagrange%current_level, p_T_fe, p_vec)
+          CALL p_T_fe%delete()
+        END IF
+      END IF
       CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
         spec, state=state, lam_mu_vec=lam_mu_vec, &
-        helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut)
-    ELSE IF(use_grad_masked)THEN
-      CALL equil_project_grad_masked_p(mg_mesh%mesh, xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
-        spec, state, p_vec, grad_mask_crit, grad_mask_core, 2*order+2, &
-        gate_traced=grad_mask_gate_traced, hold_p0=grad_mask_hold_p0, &
-        env_power=grad_mask_env_q, env_halfwin=grad_mask_env_hw, &
-        diag_file=TRIM(out_prefix)//'_grad_mask.dat', B_interp=B_fe)
-      CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
-        spec, state=state, lam_mu_vec=lam_mu_vec, &
-        helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut)
+        helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut, T_lag_rep=ML_lag_T%current_level)
     ELSE
       CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
         spec, p_vec=p_vec, state=state, lam_mu_vec=lam_mu_vec, &
-        helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut)
+        helical_flatten=helical_bs_flatten, helical_cut=helical_bs_cut, T_lag_rep=ML_lag_T%current_level)
     END IF
     bs_res = 0.0_r8
     used_aa = .FALSE.
   ELSE
     IF(use_kperp_matched)THEN
-      CALL equil_solve_kperp_matched_p(xmhd_ML_lagrange, B_fe, T_vec, T_max, 0.0_r8, &
-        spec, state, p_vec, perp_ratio, core_cut=tracer_core_cut, quad_order=2*order+2, &
-        hold_p0=grad_mask_hold_p0, n_passes=kperp_n_passes, &
-        k_min_fac=kperp_min_fac, k_max_fac=kperp_max_fac, &
-        env_halfwin=grad_mask_env_hw, diag_file=TRIM(out_prefix)//'_kperp_diag.dat')
-    ELSE IF(use_grad_masked)THEN
-      CALL equil_project_grad_masked_p(mg_mesh%mesh, xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
-        spec, state, p_vec, grad_mask_crit, grad_mask_core, 2*order+2, &
-        gate_traced=grad_mask_gate_traced, hold_p0=grad_mask_hold_p0, &
-        env_power=grad_mask_env_q, env_halfwin=grad_mask_env_hw, &
-        diag_file=TRIM(out_prefix)//'_grad_mask.dat', B_interp=B_fe)
+      IF(target_Eth > 1.0_r8)THEN
+        CALL equil_solve_kperp_matched_p(ML_lag_T, B_fe, T_vec, T_max, 0.0_r8, &
+          spec, state, p_T_vec, perp_ratio, core_cut=tracer_core_cut, quad_order=t_qord, &
+          hold_p0=kperp_hold_p0, n_passes=kperp_n_passes, &
+          k_min_fac=kperp_min_fac, k_max_fac=kperp_max_fac, &
+          env_halfwin=kperp_env_hw, diag_file=TRIM(out_prefix)//'_kperp_diag.dat', &
+          mask_sol=kperp_mask_sol, lcfs_clamp=kperp_lcfs_clamp, mask_islands=kperp_mask_islands, &
+          k_mask_max=kperp_mask_max, kperp_persist=kperp_persist, kperp_omega=kperp_omega, &
+          uniform_q=kperp_uniform_q, direct_transport=kperp_direct_transport, &
+          kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file)
+        IF(use_decoupled_T)THEN
+          p_T_fe%u => p_T_vec; CALL p_T_fe%setup(ML_lag_T%current_level)
+          CALL equil_l2_project(xmhd_ML_lagrange%current_level, p_T_fe, p_vec)
+          CALL p_T_fe%delete()
+        END IF
+      END IF
     ELSE
-      CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, spec, p_vec=p_vec, state=state)
+      CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, spec, p_vec=p_vec, &
+        state=state, T_lag_rep=ML_lag_T%current_level)
     END IF
     CALL lam_mu_vec%set(0.0_r8)
     bs_res = 0.0_r8
@@ -783,6 +916,7 @@ END IF
     CALL freeb_project_eta(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
       state%s_lcfs, xmhd_equil_get_eta(), eta_vac_ratio, eta_vec)
   END IF
+  t_p_solve_tot = t_p_solve_tot + stage_timer%tock()
   CALL B_fe%delete(); CALL J_fe%delete(); CALL T_fe%delete(); CALL p_fe%delete()
   !--- Adaptive inexact inner Newton tolerance (slaved to outer residual)
   IF(inexact_nl)THEN
@@ -852,12 +986,13 @@ END IF
   B_fe%u => B_vec; CALL B_fe%setup(xmhd_ML_hcurl_grad%current_level)
   J_fe%u => B_vec; CALL J_fe%setup(xmhd_ML_hcurl_grad%current_level)
   CALL sub_timer%tick()
-  CALL equil_solve_tracer_T(xmhd_ML_lagrange, B_fe, T_vec, perp_ratio, T_max, rel_res, &
-    use_mg=tracer_use_mg, cg_its_out=tr_its, core_cut=tracer_core_cut)
+  CALL equil_solve_tracer_T(ML_lag_T, B_fe, T_vec, perp_ratio, T_max, rel_res, &
+    use_mg=(tracer_use_mg .AND. (.NOT.use_decoupled_T)), cg_its_out=tr_its, core_cut=tracer_core_cut)
   t_tracer_tot = t_tracer_tot + sub_timer%tock()
-  T_fe%u => T_vec; CALL T_fe%setup(xmhd_ML_lagrange%current_level)
+  T_fe%u => T_vec; CALL T_fe%setup(ML_lag_T%current_level)
   CALL sub_timer%tick()
   IF(use_transport_target .OR. use_fixed_cond)THEN
+    CALL stage_timer%tick()
     IF(use_fixed_cond)THEN
       CALL equil_solve_fixed_p(xmhd_ML_lagrange, B_fe, p_rhs_fixed, p_vec, perp_ratio, tr_p_res)
     ELSE
@@ -869,33 +1004,59 @@ END IF
           tr_T_scale, tr_q_coef, tr_p_res)
       END IF
     END IF
+    t_p_solve_tot = t_p_solve_tot + stage_timer%tock()
     IF(fix_Ip_target .AND. ABS(target_Itor) > 1.0_r8 .AND. LEN_TRIM(ext_lam_file) > 0)THEN
-      CALL equil_volume_binning(mg_mesh%mesh, B_fe, J_fe, T_fe, T_max, 0.0_r8, state, 2*order+2)
+      CALL stage_timer%tick()
+      CALL equil_volume_binning(mg_mesh%mesh, B_fe, J_fe, T_fe, T_max, 0.0_r8, state, t_qord)
+      t_boot_bin_tot = t_boot_bin_tot + stage_timer%tock()
+      CALL stage_timer%tick()
       CALL equil_eval_diagnostics(mg_mesh%mesh, xmhd_ML_lagrange%current_level, B_fe, J_fe, &
-        p_vec, T_vec, T_max, 0.0_r8, state, 2*order+2)
+        p_vec, T_vec, T_max, 0.0_r8, state, t_qord, T_lag_rep=ML_lag_T%current_level)
+      t_loop_diag_tot = t_loop_diag_tot + stage_timer%tock()
     ELSE
+      CALL stage_timer%tick()
       CALL equil_eval_diagnostics(mg_mesh%mesh, xmhd_ML_lagrange%current_level, B_fe, J_fe, &
-        p_vec, T_vec, tr_T_scale, 0.0_r8, state, 2*order+2)
+        p_vec, T_vec, tr_T_scale, 0.0_r8, state, t_qord, T_lag_rep=ML_lag_T%current_level)
+      t_loop_diag_tot = t_loop_diag_tot + stage_timer%tock()
     END IF
   ELSE
-    CALL equil_volume_binning(mg_mesh%mesh, B_fe, J_fe, T_fe, T_max, 0.0_r8, state, 2*order+2)
+    CALL stage_timer%tick()
+    CALL equil_volume_binning(mg_mesh%mesh, B_fe, J_fe, T_fe, T_max, 0.0_r8, state, t_qord)
+    t_boot_bin_tot = t_boot_bin_tot + stage_timer%tock()
     IF(use_kperp_matched)THEN
-      CALL equil_solve_kperp_matched_p(xmhd_ML_lagrange, B_fe, T_vec, T_max, 0.0_r8, &
-        spec, state, p_vec, perp_ratio, core_cut=tracer_core_cut, quad_order=2*order+2, &
-        hold_p0=grad_mask_hold_p0, n_passes=kperp_n_passes, &
+      IF(use_kperp_hybrid .AND. MOD(k, 2_i4) == 0_i4 .AND. k <= n_outer - 2_i4)THEN
+        CALL stage_timer%tick()
+        CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=MIN(nfp_trace, 360_i4), &
+          phi_launch=phi_launch_rad)
+        t_topo_tr_tot = t_topo_tr_tot + stage_timer%tock()
+      END IF
+      CALL stage_timer%tick()
+      CALL equil_solve_kperp_matched_p(ML_lag_T, B_fe, T_vec, T_max, 0.0_r8, &
+        spec, state, p_T_vec, perp_ratio, core_cut=tracer_core_cut, quad_order=t_qord, &
+        hold_p0=kperp_hold_p0, n_passes=MERGE(1_i4, MERGE(MIN(kperp_n_passes, 2_i4), kperp_n_passes, kperp_omega < 0.999_r8), k > n_outer - 2_i4), &
         k_min_fac=kperp_min_fac, k_max_fac=kperp_max_fac, &
-        env_halfwin=grad_mask_env_hw, diag_file=TRIM(out_prefix)//'_kperp_diag.dat')
-    ELSE IF(use_grad_masked)THEN
-      CALL equil_project_grad_masked_p(mg_mesh%mesh, xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
-        spec, state, p_vec, grad_mask_crit, grad_mask_core, 2*order+2, &
-        gate_traced=grad_mask_gate_traced, hold_p0=grad_mask_hold_p0, &
-        env_power=grad_mask_env_q, env_halfwin=grad_mask_env_hw, &
-        diag_file=TRIM(out_prefix)//'_grad_mask.dat', B_interp=B_fe)
+        env_halfwin=kperp_env_hw, diag_file=TRIM(out_prefix)//'_kperp_diag.dat', &
+        mask_sol=kperp_mask_sol, lcfs_clamp=kperp_lcfs_clamp, mask_islands=kperp_mask_islands, &
+        k_mask_max=kperp_mask_max, kperp_persist=kperp_persist, kperp_omega=kperp_omega, &
+        uniform_q=kperp_uniform_q, direct_transport=kperp_direct_transport, &
+        kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file, &
+        s_stoch_persist=s_stoch_persist, freeze_topo=(k > n_outer - 2_i4))
+      IF(use_decoupled_T)THEN
+        p_T_fe%u => p_T_vec; CALL p_T_fe%setup(ML_lag_T%current_level)
+        CALL equil_l2_project(xmhd_ML_lagrange%current_level, p_T_fe, p_vec)
+        CALL p_T_fe%delete()
+      END IF
+      t_p_solve_tot = t_p_solve_tot + stage_timer%tock()
     ELSE
-      CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, spec, p_vec=p_vec, state=state)
+      CALL stage_timer%tick()
+      CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, spec, p_vec=p_vec, &
+        state=state, T_lag_rep=ML_lag_T%current_level)
+      t_p_solve_tot = t_p_solve_tot + stage_timer%tock()
     END IF
+    CALL stage_timer%tick()
     CALL equil_eval_diagnostics(mg_mesh%mesh, xmhd_ML_lagrange%current_level, B_fe, J_fe, &
-      p_vec, T_vec, T_max, 0.0_r8, state, 2*order+2)
+      p_vec, T_vec, T_max, 0.0_r8, state, t_qord, T_lag_rep=ML_lag_T%current_level)
+    t_loop_diag_tot = t_loop_diag_tot + stage_timer%tock()
   END IF
   t_diag_tot = t_diag_tot + sub_timer%tock()
   CALL B_fe%delete(); CALL J_fe%delete(); CALL T_fe%delete(); CALL p_fe%delete()
@@ -936,12 +1097,15 @@ END IF
   END IF
 END DO
 !--- Final full trace + Poincare + optional Boozer extraction + QS + profile table output
+CALL stage_timer%tick()
 B_fe%u => B_vec; CALL B_fe%setup(xmhd_ML_hcurl_grad%current_level)
 J_fe%u => B_vec; CALL J_fe%setup(xmhd_ML_hcurl_grad%current_level)
-T_fe%u => T_vec; CALL T_fe%setup(xmhd_ML_lagrange%current_level)
+T_fe%u => T_vec; CALL T_fe%setup(ML_lag_T%current_level)
 p_fe%u => p_vec; CALL p_fe%setup(xmhd_ML_lagrange%current_level)
-CALL equil_volume_binning(mg_mesh%mesh, B_fe, J_fe, T_fe, T_max, 0.0_r8, state, 2*order+2)
+CALL equil_volume_binning(mg_mesh%mesh, B_fe, J_fe, T_fe, T_max, 0.0_r8, state, t_qord)
+t_post_eval_io_tot = t_post_eval_io_tot + stage_timer%tock()
 CALL sub_timer%tick()
+CALL stage_timer%tick()
 IF(write_poinc .AND. write_poinc_p)THEN
   CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=nfp_trace, &
     poinc_file=TRIM(out_prefix)//'_poinc.dat', extract_boozer=write_boozer, &
@@ -959,6 +1123,15 @@ ELSE
     phi_launch=phi_launch_rad, booz_hanning=booz_hanning)
 END IF
 t_trace_tot = t_trace_tot + sub_timer%tock()
+IF(oft_env%head_proc .AND. state%ntr > 0)THEN
+  OPEN(NEWUNIT=io_unit, FILE=TRIM(out_prefix)//'_traced_topo.dat', STATUS='REPLACE')
+  WRITE(io_unit, '(A)') '# line  good  s_bar  s_std  iota'
+  DO j = 1, state%ntr
+    WRITE(io_unit, '(I5,I3,3ES16.7)') j, MERGE(1_i4, 0_i4, state%tr_good(j)), &
+      state%tr_sbar(j), state%tr_sstd(j), state%tr_iota(j)
+  END DO
+  CLOSE(io_unit)
+END IF
 n_ex_launch = COUNT(exact_launch_r > 0.0_r8)
 IF(n_ex_launch > 0)THEN
   CALL equil_bs_init(state_ex, ns=ns, ntr=n_ex_launch, nfp=nfp, taxis=1, helicity_N=qs_N)
@@ -967,9 +1140,16 @@ IF(n_ex_launch > 0)THEN
     r_launch_custom=exact_launch_r(1:n_ex_launch))
   CALL equil_bs_delete(state_ex)
 END IF
+t_post_poinc_tot = t_post_poinc_tot + stage_timer%tock()
+CALL stage_timer%tick()
 IF(write_poinc_p)THEN
   CALL equil_dump_poloidal_grid(mg_mesh, B_fe, p_fe, T_fe, state%taxis, phi_launch_rad, &
     500_i4, 1_i4, TRIM(out_prefix)//'_midplane_p.dat', z_chord=state%Z_ax0)
+END IF
+IF(extra_chord_phi_frac >= 0.0_r8)THEN
+  CALL equil_dump_poloidal_grid(mg_mesh, B_fe, p_fe, T_fe, state%taxis, &
+    extra_chord_phi_frac * (2.0_r8 * pi / REAL(nfp, r8)), &
+    500_i4, 1_i4, TRIM(out_prefix)//'_bullet_midplane_p.dat', z_chord=0.0_r8)
 END IF
 IF(dump_pol_grid)THEN
   CALL equil_dump_poloidal_grid(mg_mesh, B_fe, p_fe, T_fe, state%taxis, phi_launch_rad, &
@@ -979,13 +1159,16 @@ IF(dump_b3d_nphi > 0)THEN
   CALL equil_dump_b3d_grid(mg_mesh, B_fe, p_fe, state%taxis, nfp, &
     b3d_nr, b3d_nz, dump_b3d_nphi, b3d_bounds, TRIM(out_prefix)//'_b3d.bin')
 END IF
+t_post_chord_tot = t_post_chord_tot + stage_timer%tock()
+CALL stage_timer%tick()
 CALL equil_compute_bootstrap(spec, state, omega=0.0_r8, bs_residual=bs_res, taper_edge=taper_edge)
 IF(eval_j_proj)THEN
   CALL equil_eval_diagnostics(mg_mesh%mesh, xmhd_ML_lagrange%current_level, B_fe, J_fe, &
-    p_vec, T_vec, T_max, 0.0_r8, state, 2*order+2, vlag_rep=xmhd_ML_vlagrange%current_level)
+    p_vec, T_vec, T_max, 0.0_r8, state, t_qord, vlag_rep=xmhd_ML_vlagrange%current_level, &
+    T_lag_rep=ML_lag_T%current_level)
 ELSE
   CALL equil_eval_diagnostics(mg_mesh%mesh, xmhd_ML_lagrange%current_level, B_fe, J_fe, &
-    p_vec, T_vec, T_max, 0.0_r8, state, 2*order+2)
+    p_vec, T_vec, T_max, 0.0_r8, state, t_qord, T_lag_rep=ML_lag_T%current_level)
 END IF
 CALL equil_write_profile_table(state, spec, TRIM(out_prefix)//'_prof.dat')
 IF(write_boozer)THEN
@@ -1000,7 +1183,7 @@ CALL B_fe%delete(); CALL J_fe%delete(); CALL T_fe%delete(); CALL p_fe%delete()
 IF(LEN_TRIM(save_file) > 0)THEN
   CALL xmhd_ML_hcurl_grad%current_level%vec_save(B_vec, TRIM(save_file), 'B', append=.FALSE.)
   CALL xmhd_ML_vlagrange%current_level%vec_save(V_vec, TRIM(save_file), 'V', append=.TRUE.)
-  CALL xmhd_ML_lagrange%current_level%vec_save(T_vec, TRIM(save_file), 'T', append=.TRUE.)
+  CALL ML_lag_T%current_level%vec_save(T_vec, TRIM(save_file), 'T', append=.TRUE.)
   CALL xmhd_ML_lagrange%current_level%vec_save(p_vec, TRIM(save_file), 'p', append=.TRUE.)
   CALL oft_mpi_barrier(ierr)
   IF(oft_env%head_proc)THEN
@@ -1014,7 +1197,16 @@ END IF
 IF(dump_xdmf)THEN
   CALL plot_file%setup(TRIM(out_prefix)//'_plot')
   CALL mg_mesh%mesh%setup_io(plot_file, order)
-  CALL dump_plot_fields(plot_file, mg_mesh%mesh, B_vec, V_vec, p_vec, T_vec, lam_mu_vec)
+  IF(use_decoupled_T)THEN
+    CALL xmhd_ML_lagrange%vec_create(T_mhd_vec)
+    T_fe%u => T_vec; CALL T_fe%setup(ML_lag_T%current_level)
+    CALL equil_l2_project(xmhd_ML_lagrange%current_level, T_fe, T_mhd_vec)
+    CALL T_fe%delete()
+    CALL dump_plot_fields(plot_file, mg_mesh%mesh, B_vec, V_vec, p_vec, T_mhd_vec, lam_mu_vec)
+    CALL T_mhd_vec%delete(); DEALLOCATE(T_mhd_vec)
+  ELSE
+    CALL dump_plot_fields(plot_file, mg_mesh%mesh, B_vec, V_vec, p_vec, T_vec, lam_mu_vec)
+  END IF
 END IF
 IF(LEN_TRIM(compare_b_file) > 0)THEN
   IF(oft_file_exist(TRIM(compare_b_file)))THEN
@@ -1030,7 +1222,10 @@ IF(LEN_TRIM(compare_vmec_file) > 0)THEN
     WRITE(*,'(2A)')'WARNING: compare_vmec_file not found: ', TRIM(compare_vmec_file)
   END IF
 END IF
+t_post_eval_io_tot = t_post_eval_io_tot + stage_timer%tock()
 t_wall = tot_timer%tock()
+t_prod_tot = t_setup_tot + t_relax_tot + t_freeb_tot + t_tracer_tot + t_topo_tr_tot + t_p_solve_tot + t_boot_bin_tot
+t_nonprod_tot = t_loop_diag_tot + t_post_poinc_tot + t_post_chord_tot + t_post_eval_io_tot
 IF(oft_env%head_proc)THEN
   CLOSE(hist_unit)
   WRITE(*,*)
@@ -1048,6 +1243,12 @@ IF(oft_env%head_proc)THEN
   WRITE(*,'(A,4ES11.3)')'  4-Zone R_FB (c,e,isl,vac) = ', state%R_fb_core, state%R_fb_edge, state%R_fb_isl, state%R_fb_vac
   WRITE(*,'(A,4ES11.3)')'  4-Zone J/Jp (c,e,isl,vac) = ', state%J_core_frac, state%J_edge_frac, state%J_isl_ratio, state%J_vac_ratio
   WRITE(*,'(A,5F8.2)')'  Stage times (relax,fb,T,tr,dg)= ', t_relax_tot, t_freeb_tot, t_tracer_tot, t_trace_tot, t_diag_tot
+  WRITE(*,'(A,8(A,F7.2))')'  TIMING_PROD    [s]: ', &
+    'tot=', t_prod_tot, '  setup=', t_setup_tot, '  mhd=', t_relax_tot, '  freeb=', t_freeb_tot, &
+    '  tracer_T=', t_tracer_tot, '  topo_tr=', t_topo_tr_tot, '  p_solve=', t_p_solve_tot, '  boot_bin=', t_boot_bin_tot
+  WRITE(*,'(A,5(A,F7.2))')'  TIMING_NONPROD [s]: ', &
+    'tot=', t_nonprod_tot, '  loop_diag=', t_loop_diag_tot, '  post_poinc=', t_post_poinc_tot, &
+    '  post_chord=', t_post_chord_tot, '  post_eval_io=', t_post_eval_io_tot
   WRITE(*,'(A,2ES11.3)')'  R_bs, J.B match  = ', bs_res, state%jdotB_match
   WRITE(*,'(A,ES11.3,A,ES11.3)')'  E_kin/E_th       = ', ekin_eth, '   dB_rel = ', dB_rel
   WRITE(*,'(A,3F9.5)')'  iota (0,0.5,1)   = ', state%iota(0), state%iota(ns/2), state%iota(ns)
@@ -1071,6 +1272,10 @@ CALL B_vec%delete(); DEALLOCATE(B_vec)
 CALL V_vec%delete(); DEALLOCATE(V_vec)
 CALL T_vec%delete(); DEALLOCATE(T_vec)
 CALL p_vec%delete(); DEALLOCATE(p_vec)
+IF(use_decoupled_T)THEN
+  CALL p_T_vec%delete(); DEALLOCATE(p_T_vec)
+  CALL ML_lag_T%delete(); DEALLOCATE(ML_lag_T)
+END IF
 CALL lam_mu_vec%delete(); DEALLOCATE(lam_mu_vec)
 CALL eta_vec%delete(); DEALLOCATE(eta_vec)
 IF(ASSOCIATED(p_rhs_fixed))THEN

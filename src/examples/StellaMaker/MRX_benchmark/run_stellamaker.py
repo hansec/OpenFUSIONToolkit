@@ -438,8 +438,9 @@ def build_recipe_stages(args, base_text, group):
 
     elif args.recipe == "flatten":
         # Staged flattening recipe:
-        #   Default closure is profile_mode='grad_masked' (chord-free gradient masking that
-        #   preserves VMEC's broad core shape while driving p -> 0 in stochastic layers).
+        #   Default closure is profile_mode='kperp_matched' (calibrated 3D SPD anisotropic
+        #   conduction with uniform nested heating, volumetric LCFS pinning, and traced
+        #   island masking; also supports 'direct_transport' and 'transport_target').
         #   Stage 0 (if starting from vacuum): robust tracer_lcfs warm-start so B, I_tor,
         #           and T_max reach finite-beta equilibrium before activating flattening.
         #   Stages 1..N: perp_ratio continuation (e.g. 1e-5 -> 1e-6 -> 1e-7).
@@ -447,7 +448,7 @@ def build_recipe_stages(args, base_text, group):
         ratios = [float(x) for x in args.perp_schedule.split(",")]
         use_mono_flatten = (
             args.flatten_solver == "monolithic"
-            or (args.flatten_solver == "auto" and args.profile_mode == "grad_masked")
+            or (args.flatten_solver == "auto" and args.profile_mode in ("kperp_matched", "direct_transport"))
         )
         prev_ckpt = args.restart_file or ""
         if not prev_ckpt:
@@ -683,15 +684,15 @@ def main():
     )
     ap.add_argument(
         "--profile-mode",
-        default="grad_masked",
-        choices=["grad_masked", "transport_target", "tracer_lcfs"],
-        help="Profile closure for --recipe flatten (default: grad_masked; use transport_target for smooth-PDE coil FD)",
+        default="kperp_matched",
+        choices=["kperp_matched", "direct_transport", "transport_target", "standard", "tracer_lcfs"],
+        help="Profile closure for --recipe flatten (default: kperp_matched; use direct_transport for prescribed kperp or transport_target for smooth-PDE coil FD)",
     )
     ap.add_argument(
         "--flatten-solver",
         default="auto",
         choices=["auto", "monolithic", "block_schur"],
-        help="Preconditioner for flatten stages (default: auto -> monolithic for grad_masked, block_schur for transport_target)",
+        help="Preconditioner for flatten stages (default: auto -> monolithic for kperp_matched/direct_transport, block_schur for transport_target)",
     )
     ap.add_argument("--core-cut", type=float, default=0.65, help="Core-localized tracer cut (default: 0.65)")
     ap.add_argument("--restart-file", default=None, help="Optional converged checkpoint to skip Stage 0 in --recipe flatten")

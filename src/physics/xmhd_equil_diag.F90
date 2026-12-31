@@ -39,7 +39,7 @@ USE oft_solver_utils, ONLY: create_diag_pre, create_cg_solver, create_bjacobi_pr
 USE fem_base, ONLY: oft_afem_type, oft_ml_fem_type, oft_ml_fe_vecspace
 USE fem_composite, ONLY: oft_fem_comp_type
 USE fem_utils, ONLY: fem_interp
-USE oft_lag_basis, ONLY: oft_scalar_fem, oft_3D_lagrange_cast, oft_lag_geval_all
+USE oft_lag_basis, ONLY: oft_scalar_fem, oft_3D_lagrange_cast, oft_lag_eval_all, oft_lag_geval_all
 USE oft_lag_operators, ONLY: oft_lag_rinterp, oft_lag_ginterp, oft_lag_vrinterp, &
   oft_lag_getmop, oft_lag_vgetmop, oft_lag_getpdop, oft_lag_project, oft_lag_vproject, &
   oft_lag_zerob, lag_base_pop, lag_base_push
@@ -247,8 +247,7 @@ PUBLIC :: equil_bs_init, equil_bs_delete, equil_eval_profile, equil_solve_tracer
   equil_write_boozer_bc, equil_dump_poloidal_grid, equil_dump_b3d_grid, equil_load_ext_lam, equil_load_ext_p, &
   equil_cyl_coords, equil_grad_phi, equil_aa_init, equil_aa_step, equil_aa_delete, &
   equil_dp_tan_setup, equil_dp_tan_apply, equil_dp_tan_delete, &
-  equil_eval_pdop_rhs, equil_solve_fixed_p, equil_project_grad_masked_p, &
-  equil_solve_kperp_matched_p
+  equil_eval_pdop_rhs, equil_solve_fixed_p, equil_solve_kperp_matched_p
 !------------------------------------------------------------------------------
 !> Persistent linear anisotropic conduction tangent state (ET-1)
 !!
@@ -1078,8 +1077,8 @@ END SUBROUTINE equil_l2_project
 !! onto scalar Lagrange FE vectors from flux-surface tracer T_vec
 !------------------------------------------------------------------------------
 SUBROUTINE equil_project_profiles(lag_rep, T_vec, T_max, T_wall, spec, p_vec, state, lam_mu_vec, &
-    helical_flatten, helical_cut)
-CLASS(oft_afem_type), INTENT(inout) :: lag_rep
+    helical_flatten, helical_cut, T_lag_rep)
+CLASS(oft_afem_type), TARGET, INTENT(inout) :: lag_rep
 CLASS(oft_vector), TARGET, INTENT(inout) :: T_vec
 REAL(r8), INTENT(in) :: T_max, T_wall
 TYPE(equil_profile_spec), INTENT(in) :: spec
@@ -1088,10 +1087,12 @@ TYPE(equil_bs_state), OPTIONAL, TARGET, INTENT(in) :: state
 CLASS(oft_vector), OPTIONAL, INTENT(inout) :: lam_mu_vec
 LOGICAL, OPTIONAL, INTENT(in) :: helical_flatten
 REAL(r8), OPTIONAL, INTENT(in) :: helical_cut
+CLASS(oft_afem_type), OPTIONAL, TARGET, INTENT(inout) :: T_lag_rep
 TYPE(s_table_interp) :: interp_obj
 TYPE(oft_lag_rinterp) :: T_rloc
 TYPE(oft_lag_ginterp), TARGET :: gT_loc
 TYPE(oft_quad_type) :: quad
+CLASS(oft_afem_type), POINTER :: T_lag_eff
 CLASS(oft_scalar_fem), POINTER :: lag_s
 INTEGER(i4) :: i, m, b, ns_loc, ierr
 REAL(r8) :: det, vol, goptmp(3,4), Tval(1), gTval(3), s_loc, gT_mag
@@ -1099,6 +1100,8 @@ REAL(r8), ALLOCATABLE :: b_loc(:,:), b_glob(:,:), b_thr(:,:)
 REAL(r8), ALLOCATABLE, TARGET :: gT_avg_arr(:)
 LOGICAL :: do_hel, curved
 DEBUG_STACK_PUSH
+T_lag_eff => lag_rep
+IF(PRESENT(T_lag_rep))T_lag_eff => T_lag_rep
 do_hel = .FALSE.
 IF(PRESENT(helical_flatten))do_hel = helical_flatten
 interp_obj%u => T_vec
@@ -1124,20 +1127,20 @@ IF(PRESENT(state))THEN
     interp_obj%use_psi_lam = .TRUE.
   END IF
 END IF
-CALL interp_obj%setup(lag_rep)
+CALL interp_obj%setup(T_lag_eff)
 IF(PRESENT(p_vec))THEN
   interp_obj%mode = 1
   CALL equil_l2_project(lag_rep, interp_obj, p_vec)
 END IF
 IF(PRESENT(lam_mu_vec).AND.PRESENT(state))THEN
   IF(do_hel)THEN
-    IF(.NOT.oft_3D_lagrange_cast(lag_s, lag_rep)) &
+    IF(.NOT.oft_3D_lagrange_cast(lag_s, T_lag_eff)) &
       CALL oft_abort('Invalid scalar Lagrange FE for helical_flatten', 'equil_project_profiles', __FILE__)
     ns_loc = state%ns
     ALLOCATE(b_loc(2, ns_loc), b_glob(2, ns_loc), gT_avg_arr(0:ns_loc))
     b_loc = 0.0_r8
-    T_rloc%u => T_vec; CALL T_rloc%setup(lag_rep)
-    gT_loc%u => T_vec; CALL gT_loc%setup(lag_rep)
+    T_rloc%u => T_vec; CALL T_rloc%setup(T_lag_eff)
+    gT_loc%u => T_vec; CALL gT_loc%setup(T_lag_eff)
     CALL lag_s%mesh%quad_rule(4, quad)
     !$omp parallel default(shared) private(i,m,b,curved,goptmp,vol,det,Tval,gTval,s_loc,gT_mag,b_thr)
     ALLOCATE(b_thr(2, ns_loc))
@@ -2684,9 +2687,9 @@ END SUBROUTINE equil_compute_bootstrap
 !! - Saxena (2025) two-term quasi-symmetry error F_QS
 !------------------------------------------------------------------------------
 SUBROUTINE equil_eval_diagnostics(mesh, lag_rep, B_interp, J_interp, p_vec, T_vec, &
-    T_max, T_wall, state, quad_order, vlag_rep)
+    T_max, T_wall, state, quad_order, vlag_rep, T_lag_rep)
 CLASS(oft_mesh), TARGET, INTENT(in) :: mesh
-CLASS(oft_afem_type), INTENT(inout) :: lag_rep
+CLASS(oft_afem_type), TARGET, INTENT(inout) :: lag_rep
 CLASS(fem_interp), TARGET, INTENT(inout) :: B_interp
 CLASS(fem_interp), TARGET, INTENT(inout) :: J_interp
 CLASS(oft_vector), TARGET, INTENT(inout) :: p_vec
@@ -2695,6 +2698,8 @@ REAL(r8), INTENT(in) :: T_max, T_wall
 TYPE(equil_bs_state), INTENT(inout) :: state
 INTEGER(i4), OPTIONAL, INTENT(in) :: quad_order
 CLASS(oft_fem_comp_type), OPTIONAL, TARGET, INTENT(inout) :: vlag_rep
+CLASS(oft_afem_type), OPTIONAL, TARGET, INTENT(inout) :: T_lag_rep
+CLASS(oft_afem_type), POINTER :: T_lag_eff
 INTEGER(i4) :: i, m, j, qord, ierr, ib
 REAL(r8) :: det, vol, goptmp(3,4), Bval(3), Jval(3), Jpval(3), Fhval(3), pval(1), gpval(3), Tval(1), gTval(3)
 REAL(r8) :: gBval(3), gB2(3), jxb(3), f_err(3), f_perp(3), f_proj(3), bhat(3), gp_par, s, nfp_r, dV_full, bmag, b2
@@ -2715,7 +2720,9 @@ CLASS(oft_matrix), POINTER :: vmop, vmop_bc
 CLASS(oft_solver), POINTER :: vminv, vminv_bc
 CLASS(oft_scalar_fem), POINTER :: lag_s
 DEBUG_STACK_PUSH
-qord = MAX(6_i4, 2_i4 * lag_rep%order + 1_i4)
+T_lag_eff => lag_rep
+IF(PRESENT(T_lag_rep))T_lag_eff => T_lag_rep
+qord = MAX(6_i4, 2_i4 * MAX(lag_rep%order, T_lag_eff%order) + 1_i4)
 IF(PRESENT(quad_order))qord = quad_order
 CALL mesh%quad_rule(qord, quad)
 nfp_r = REAL(state%nfp, r8)
@@ -2727,8 +2734,8 @@ do_jproj = PRESENT(vlag_rep)
 !--- Setup interpolators for p, grad(p), T, grad(T)
 p_interp%u => p_vec;  CALL p_interp%setup(lag_rep)
 gp_interp%u => p_vec; CALL gp_interp%setup(lag_rep)
-T_rinterp%u => T_vec; CALL T_rinterp%setup(lag_rep)
-gT_interp%u => T_vec; CALL gT_interp%setup(lag_rep)
+T_rinterp%u => T_vec; CALL T_rinterp%setup(T_lag_eff)
+gT_interp%u => T_vec; CALL gT_interp%setup(T_lag_eff)
 !--- Project |B| onto Lagrange space to evaluate smooth grad(|B|) for two-term QS error & grad(B^2/2mu0)
 CALL lag_rep%vec_create(bmag_vec)
 bm_proj_interp%B_interp => B_interp
@@ -3519,7 +3526,7 @@ CLASS(oft_mesh), POINTER :: mesh
 INTEGER(i4) :: i, j, k, cell, io_unit, ierr
 REAL(r8) :: r_min, r_max, z_min, z_max, R_pt, Z_pt, phi_pt, dphi, pt(3)
 REAL(r8) :: f(4), fmin, fmax, gop_tmp(3,4), vol_tmp, Bv(3), pv(1)
-REAL(r8) :: cp, sp, B_R, B_phi, B_Z
+REAL(r8) :: phi_use, cp, sp, B_R, B_phi, B_Z
 REAL(r8), ALLOCATABLE :: out_loc(:,:,:,:), out_glob(:,:,:,:)
 DEBUG_STACK_PUSH
 mesh => ml_mesh%mesh
@@ -3528,16 +3535,16 @@ z_min = r_bounds(3); z_max = r_bounds(4)
 dphi = 2.0_r8 * pi / REAL(MAX(nfp, 1_i4), r8)
 ALLOCATE(out_loc(5, nr, nz, nphi), out_glob(5, nr, nz, nphi))
 out_loc = 0.0_r8
-!$omp parallel do default(shared) private(i,j,k,R_pt,Z_pt,phi_pt,cp,sp,pt,cell,f,fmin,fmax,gop_tmp,vol_tmp,Bv,pv,B_R,B_phi,B_Z) schedule(dynamic,1)
+!$omp parallel do default(shared) private(i,j,k,R_pt,Z_pt,phi_pt,phi_use,cp,sp,pt,cell,f,fmin,fmax,gop_tmp,vol_tmp,Bv,pv,B_R,B_phi,B_Z) schedule(dynamic,1)
 DO k = 1, nphi
   phi_pt = REAL(k - 1, r8) * dphi / REAL(MAX(nphi, 1_i4), r8)
-  cp = COS(phi_pt); sp = SIN(phi_pt)
   DO j = 1, nz
     Z_pt = z_min + (z_max - z_min) * REAL(j - 1, r8) / REAL(MAX(nz - 1, 1_i4), r8)
     cell = 0
     DO i = 1, nr
       R_pt = r_min + (r_max - r_min) * REAL(i - 1, r8) / REAL(MAX(nr - 1, 1_i4), r8)
-      pt = equil_mesh_pt(R_pt, phi_pt, Z_pt, taxis)
+      phi_use = phi_pt
+      pt = equil_mesh_pt(R_pt, phi_use, Z_pt, taxis)
       CALL mesh_findcell(mesh, cell, pt, f)
       fmin = MINVAL(f); fmax = MAXVAL(f)
       IF(cell == 0 .OR. fmin < -1.0d-2 .OR. fmax > 1.0_r8 + 1.0d-2)THEN
@@ -3545,7 +3552,15 @@ DO k = 1, nphi
         CALL mesh_findcell2(mesh, cell, pt, 24, f)
         fmin = MINVAL(f); fmax = MAXVAL(f)
       END IF
+      IF(cell == 0 .OR. fmin < -1.0d-2 .OR. fmax > 1.0_r8 + 1.0d-2)THEN
+        phi_use = phi_pt - dphi
+        pt = equil_mesh_pt(R_pt, phi_use, Z_pt, taxis)
+        cell = 0
+        CALL mesh_findcell2(mesh, cell, pt, 24, f)
+        fmin = MINVAL(f); fmax = MAXVAL(f)
+      END IF
       IF(cell > 0 .AND. fmin >= -1.0d-2 .AND. fmax <= 1.0_r8 + 1.0d-2)THEN
+        cp = COS(phi_use); sp = SIN(phi_use)
         CALL mesh%jacobian(cell, f, gop_tmp, vol_tmp)
         CALL B_interp%interp(cell, f, gop_tmp, Bv)
         CALL p_interp%interp(cell, f, gop_tmp, pv)
@@ -3971,7 +3986,7 @@ END SUBROUTINE build_phi_cdf_of_T
 !! perpendicular diffusivity \f$ \kappa_\perp(s_\Phi(T_0(\mathbf{x}))) \f$
 !------------------------------------------------------------------------------
 SUBROUTINE assemble_kperp_pdop(fe_rep, mat, B_interp, T_interp, T_max, T_wall, &
-    nhist, sPhi_of_sT, nv, kperp_of_sPhi, be_flag)
+    nhist, sPhi_of_sT, nv, kperp_of_sPhi, be_flag, gamma_of_sPhi)
 CLASS(oft_afem_type), TARGET, INTENT(inout) :: fe_rep
 CLASS(oft_matrix), POINTER, INTENT(inout) :: mat
 CLASS(fem_interp), INTENT(inout) :: B_interp
@@ -3980,13 +3995,16 @@ REAL(r8), INTENT(in) :: T_max, T_wall
 INTEGER(i4), INTENT(in) :: nhist, nv
 REAL(r8), INTENT(in) :: sPhi_of_sT(0:nhist), kperp_of_sPhi(0:nv)
 LOGICAL, INTENT(in) :: be_flag(:)
-INTEGER(i4) :: i, m, jr, jc
+REAL(r8), OPTIONAL, INTENT(in) :: gamma_of_sPhi(0:nv)
+INTEGER(i4) :: i, m, jr, jc, nce, np, ngam
 INTEGER(i4), ALLOCATABLE :: j(:)
-REAL(r8) :: vol, det, goptmp(3,4), B_nodal(3), bnorm, Tval(1), sT, s_phi, k_perp_q, par_q
-REAL(r8), ALLOCATABLE :: gop(:,:), pdop(:,:)
-LOGICAL :: curved
+REAL(r8) :: vol, det, goptmp(3,4), B_nodal(3), bnorm, Tval(1), sT, s_phi, k_perp_q, par_q, gam_q
+REAL(r8) :: w_par, w_perp, w_gam
+REAL(r8), ALLOCATABLE :: gop(:,:), rop(:), pdop(:,:), A_par(:,:), A_perp(:,:), A_gam(:,:)
+LOGICAL :: curved, has_gamma
 CLASS(oft_vector), POINTER :: oft_lag_vec
 CLASS(oft_scalar_fem), POINTER :: lag_rep
+EXTERNAL :: DSYRK
 DEBUG_STACK_PUSH
 IF(.NOT.oft_3D_lagrange_cast(lag_rep, fe_rep))CALL oft_abort("Incorrect FE type", &
   "assemble_kperp_pdop", __FILE__)
@@ -3995,16 +4013,19 @@ IF(.NOT.ASSOCIATED(mat))THEN
 ELSE
   CALL mat%zero
 END IF
-!$omp parallel private(j,gop,det,pdop,B_nodal,bnorm,Tval,sT,s_phi,k_perp_q,par_q,curved,goptmp,m,vol,jc,jr)
-ALLOCATE(j(lag_rep%nce))
-ALLOCATE(gop(3, lag_rep%nce))
-ALLOCATE(pdop(lag_rep%nce, lag_rep%nce))
+has_gamma = PRESENT(gamma_of_sPhi)
+nce = lag_rep%nce
+np = lag_rep%quad%np
+!$omp parallel private(j,gop,rop,det,pdop,A_par,A_perp,A_gam,B_nodal,bnorm,Tval,sT,s_phi,k_perp_q,par_q,gam_q,w_par,w_perp,w_gam,curved,goptmp,m,vol,jc,jr,ngam)
+ALLOCATE(j(nce), gop(3, nce), rop(nce), pdop(nce, nce))
+ALLOCATE(A_par(nce, np), A_perp(nce, 3*np))
+IF(has_gamma)ALLOCATE(A_gam(nce, np))
 !$omp do schedule(guided)
 DO i = 1, lag_rep%mesh%nc
   CALL lag_rep%ncdofs(i, j)
   curved = cell_is_curved(lag_rep%mesh, i)
-  pdop = 0.0_r8
-  DO m = 1, lag_rep%quad%np
+  ngam = 0_i4
+  DO m = 1, np
     IF(curved .OR. m == 1)CALL lag_rep%mesh%jacobian(i, lag_rep%quad%pts(:,m), goptmp, vol)
     det = vol * lag_rep%quad%wts(m)
     CALL oft_lag_geval_all(lag_rep, i, lag_rep%quad%pts(:,m), gop, goptmp)
@@ -4016,24 +4037,47 @@ DO i = 1, lag_rep%mesh%nc
     s_phi = eval_1d_uniform(nhist, sPhi_of_sT, sT)
     k_perp_q = eval_1d_uniform(nv, kperp_of_sPhi, s_phi)
     par_q = 1.0_r8 - k_perp_q
-    DO jr = 1, lag_rep%nce
-      DO jc = 1, lag_rep%nce
-        pdop(jr, jc) = pdop(jr, jc) + &
-          par_q * DOT_PRODUCT(gop(:, jr), B_nodal) * DOT_PRODUCT(gop(:, jc), B_nodal) * det + &
-          k_perp_q * DOT_PRODUCT(gop(:, jr), gop(:, jc)) * det
-      END DO
+    w_par = SQRT(MAX(par_q * det, 0.0_r8))
+    w_perp = SQRT(MAX(k_perp_q * det, 0.0_r8))
+    DO jr = 1, nce
+      A_par(jr, m) = w_par * (gop(1, jr)*B_nodal(1) + gop(2, jr)*B_nodal(2) + gop(3, jr)*B_nodal(3))
+      A_perp(jr, 3*m - 2) = w_perp * gop(1, jr)
+      A_perp(jr, 3*m - 1) = w_perp * gop(2, jr)
+      A_perp(jr, 3*m)     = w_perp * gop(3, jr)
+    END DO
+    IF(has_gamma)THEN
+      gam_q = eval_1d_uniform(nv, gamma_of_sPhi, s_phi)
+      IF(gam_q > 1.0d-14)THEN
+        CALL oft_lag_eval_all(lag_rep, i, lag_rep%quad%pts(:,m), rop)
+        ngam = ngam + 1_i4
+        w_gam = SQRT(MAX(gam_q * det, 0.0_r8))
+        DO jr = 1, nce
+          A_gam(jr, ngam) = w_gam * rop(jr)
+        END DO
+      END IF
+    END IF
+  END DO
+  CALL DSYRK('L', 'N', nce, np, 1.0_r8, A_par, nce, 0.0_r8, pdop, nce)
+  CALL DSYRK('L', 'N', nce, 3*np, 1.0_r8, A_perp, nce, 1.0_r8, pdop, nce)
+  IF(has_gamma .AND. ngam > 0_i4)THEN
+    CALL DSYRK('L', 'N', nce, ngam, 1.0_r8, A_gam, nce, 1.0_r8, pdop, nce)
+  END IF
+  DO jc = 2, nce
+    DO jr = 1, jc - 1
+      pdop(jr, jc) = pdop(jc, jr)
     END DO
   END DO
   !--- Symmetric Dirichlet BC elimination (homogeneous p=0 on wall)
-  DO jr = 1, lag_rep%nce
+  DO jr = 1, nce
     IF(be_flag(j(jr)))THEN
       pdop(jr, :) = 0.0_r8
       pdop(:, jr) = 0.0_r8
     END IF
   END DO
-  CALL mat%atomic_add_values(j, j, pdop, lag_rep%nce, lag_rep%nce)
+  CALL mat%atomic_add_values(j, j, pdop, nce, nce)
 END DO
-DEALLOCATE(j, gop, pdop)
+DEALLOCATE(j, gop, rop, pdop, A_par, A_perp)
+IF(has_gamma)DEALLOCATE(A_gam)
 !$omp end parallel
 ALLOCATE(pdop(1, 1), j(1))
 pdop(1, 1) = 1.0_r8
@@ -4057,17 +4101,117 @@ DEALLOCATE(oft_lag_vec)
 DEBUG_STACK_POP
 END SUBROUTINE assemble_kperp_pdop
 !------------------------------------------------------------------------------
-!> Method 1: Trace-free \f$ \Phi(T) \f$-calibrated \f$ \kappa_\perp(s_\Phi) \f$
-!! direct 3D SPD anisotropic conduction pressure solver (`kperp_matched`)
+!------------------------------------------------------------------------------
+!> Load a 2-column ASCII profile table `(s_Phi, val)` and linearly interpolate
+!! onto a uniform `[0, 1]` grid `arr_out(0:nv)`, clamped to `[val_min, val_max]`.
+!! Skips blank lines and `#` / `!` comment lines; MPI-broadcasts from head rank.
+!------------------------------------------------------------------------------
+SUBROUTINE load_1d_sphi_table(filename, nv, arr_out, val_min, val_max)
+CHARACTER(LEN=*), INTENT(in) :: filename
+INTEGER(i4), INTENT(in) :: nv
+REAL(r8), INTENT(out) :: arr_out(0:nv)
+REAL(r8), INTENT(in) :: val_min, val_max
+INTEGER(i4), PARAMETER :: max_pts = 4096_i4
+INTEGER(i4) :: io_u, ierr, npts, i, k, idx
+REAL(r8) :: s_val, v_val, sp_k, frac, tmp
+REAL(r8), ALLOCATABLE :: s_in(:), v_in(:)
+CHARACTER(LEN=256) :: line, s_trim
+DEBUG_STACK_PUSH
+arr_out = val_min
+IF(oft_env%head_proc)THEN
+  ALLOCATE(s_in(max_pts), v_in(max_pts))
+  npts = 0_i4
+  OPEN(NEWUNIT=io_u, FILE=TRIM(filename), STATUS='OLD', ACTION='READ', IOSTAT=ierr)
+  IF(ierr /= 0)CALL oft_abort("Cannot open 1D s_Phi profile file: "//TRIM(filename), &
+    "load_1d_sphi_table", __FILE__)
+  DO
+    READ(io_u, '(A)', IOSTAT=ierr) line
+    IF(ierr /= 0)EXIT
+    s_trim = ADJUSTL(line)
+    IF(LEN_TRIM(s_trim) == 0)CYCLE
+    IF(s_trim(1:1) == '#' .OR. s_trim(1:1) == '!')CYCLE
+    READ(s_trim, *, IOSTAT=ierr) s_val, v_val
+    IF(ierr /= 0)CYCLE
+    IF(npts < max_pts)THEN
+      npts = npts + 1_i4
+      s_in(npts) = s_val
+      v_in(npts) = v_val
+    END IF
+  END DO
+  CLOSE(io_u)
+  IF(npts < 2)CALL oft_abort("1D s_Phi profile file needs >= 2 rows: "//TRIM(filename), &
+    "load_1d_sphi_table", __FILE__)
+  ! Insertion sort by s_in ascending
+  DO i = 2, npts
+    k = i
+    DO WHILE(k > 1)
+      IF(s_in(k) >= s_in(k - 1))EXIT
+      tmp = s_in(k); s_in(k) = s_in(k - 1); s_in(k - 1) = tmp
+      tmp = v_in(k); v_in(k) = v_in(k - 1); v_in(k - 1) = tmp
+      k = k - 1
+    END DO
+  END DO
+  idx = 1_i4
+  DO k = 0, nv
+    sp_k = REAL(k, r8) / REAL(nv, r8)
+    IF(sp_k <= s_in(1))THEN
+      v_val = v_in(1)
+    ELSE IF(sp_k >= s_in(npts))THEN
+      v_val = v_in(npts)
+    ELSE
+      DO WHILE(idx < npts - 1 .AND. s_in(idx + 1) < sp_k)
+        idx = idx + 1_i4
+      END DO
+      IF(s_in(idx + 1) > s_in(idx) + 1.0d-30)THEN
+        frac = (sp_k - s_in(idx)) / (s_in(idx + 1) - s_in(idx))
+      ELSE
+        frac = 0.0_r8
+      END IF
+      v_val = (1.0_r8 - frac) * v_in(idx) + frac * v_in(idx + 1)
+    END IF
+    arr_out(k) = MIN(MAX(v_val, val_min), val_max)
+  END DO
+  DEALLOCATE(s_in, v_in)
+END IF
+#ifdef HAVE_MPI
+CALL MPI_BCAST(arr_out, nv + 1_i4, OFT_MPI_R8, 0, oft_env%COMM, ierr)
+#endif
+DEBUG_STACK_POP
+END SUBROUTINE load_1d_sphi_table
+!------------------------------------------------------------------------------
+!> Direct 3D SPD anisotropic conduction pressure solver (`kperp_matched`)
 !!
-!! Solves \f$ -\nabla\cdot(\kappa_\parallel \hat{\mathbf{b}}\hat{\mathbf{b}}\cdot\nabla p
-!! + \kappa_\perp(s_\Phi)\nabla_\perp p) = Q(\mathbf{x}) \f$ with strictly positive
-!! core heating \f$ Q \ge 0 \f$ and clamped strictly positive \f$ \kappa_\perp(s_\Phi) \f$
-!! calibrated directly in physical toroidal flux \f$ s_\Phi \f$ without quantile remapping.
+!! Solves the strictly symmetric positive-definite (SPD) 3D anisotropic
+!! conduction PDE:
+!! \f[
+!!   -\nabla\cdot\big((1-\kappa_\perp)\hat{\mathbf{b}}\hat{\mathbf{b}}\cdot\nabla p
+!!   + \kappa_\perp(s_\Phi)\nabla_\perp p\big)
+!!   + \gamma_{\mathrm{SOL}}(s_\Phi)\,p = Q(s_\Phi)
+!! \f]
+!! with homogeneous wall BC \f$ p = 0 \f$, using BLAS `DSYRK` element assembly
+!! (\ref assemble_kperp_pdop) and exact toroidal-flux coordinate \f$ s_\Phi(T_0) \f$.
+!!
+!! Supports three clean operating modes:
+!! 1. **LCFS-pinned calibrated conduction (default):** Uniform nested heating
+!!    \f$ Q \f$ (`uniform_q=.TRUE.`), mild \f$ \kappa_\perp(s_\Phi) \f$ calibration
+!!    across nested surfaces, elevated \f$ \kappa_\perp \to k_{\mathrm{mask,max}} \f$
+!!    inside traced interior islands (`mask_islands=.TRUE.`), and smooth sub-cell
+!!    volumetric sink \f$ \gamma_{\mathrm{SOL}} \f$ past traced \f$ T_{\mathrm{LCFS}} \f$
+!!    (`lcfs_clamp=.TRUE.`). On island-free nested equilibria (\f$ s_{\mathrm{stoch}} \ge 0.97 \f$),
+!!    both \f$ \gamma_{\mathrm{SOL}} \f$ and island masking remain identically inactive.
+!! 2. **SOL-as-island calibrated conduction (`mask_sol=.TRUE., lcfs_clamp=.FALSE.`):**
+!!    Keeps \f$ p = 0 \f$ on the outer wall only and elevates \f$ \kappa_\perp \f$
+!!    smoothly across both traced interior islands and the outer chaotic/SOL band.
+!! 3. **Direct prescribed-diffusivity transport (`direct_transport=.TRUE.`):**
+!!    Single-pass (`n_passes=0`) SPD solve using a user-supplied \f$ \kappa_\perp(s_\Phi) \f$
+!!    table (`kperp_prof_file`, or uniform `perp_ratio`) and optional heating table
+!!    (`q_prof_file`, defaulting to uniform nested \f$ Q \f$), respecting the prescribed
+!!    \f$ \kappa_\perp \f$ verbatim unless `mask_islands=.TRUE.` is explicitly requested.
 !------------------------------------------------------------------------------
 SUBROUTINE equil_solve_kperp_matched_p(ml_lag, B_interp, T_vec, T_max, T_wall, spec, state, &
     p_vec, perp_ratio, core_cut, quad_order, hold_p0, n_passes, k_min_fac, k_max_fac, &
-    env_halfwin, diag_file)
+    env_halfwin, diag_file, mask_sol, lcfs_clamp, mask_islands, k_mask_max, kperp_persist, kperp_omega, &
+    uniform_q, direct_transport, kperp_prof_file, q_prof_file, s_stoch_persist, freeze_topo)
 TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ml_lag
 CLASS(fem_interp), INTENT(inout) :: B_interp
 CLASS(oft_vector), TARGET, INTENT(inout) :: T_vec
@@ -4076,22 +4220,26 @@ TYPE(equil_profile_spec), INTENT(in) :: spec
 TYPE(equil_bs_state), TARGET, INTENT(in) :: state
 CLASS(oft_vector), TARGET, INTENT(inout) :: p_vec
 REAL(r8), INTENT(in) :: perp_ratio
-REAL(r8), OPTIONAL, INTENT(in) :: core_cut, k_min_fac, k_max_fac, env_halfwin
+REAL(r8), OPTIONAL, INTENT(in) :: core_cut, k_min_fac, k_max_fac, env_halfwin, k_mask_max, kperp_omega
 INTEGER(i4), OPTIONAL, INTENT(in) :: quad_order, n_passes
-LOGICAL, OPTIONAL, INTENT(in) :: hold_p0
-CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: diag_file
+LOGICAL, OPTIONAL, INTENT(in) :: hold_p0, mask_sol, lcfs_clamp, mask_islands, uniform_q
+LOGICAL, OPTIONAL, INTENT(in) :: direct_transport, freeze_topo
+CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: diag_file, kperp_prof_file, q_prof_file
+REAL(r8), OPTIONAL, INTENT(inout) :: kperp_persist(0:300), s_stoch_persist
 INTEGER(i4), PARAMETER :: nhist = 4096_i4, nv = 300_i4
 INTEGER(i4) :: i, k, ipass, npass_eff, qord, ierr, idx_lo, hw, k_lo, k_hi, io_u, cg_its_tot
-REAL(r8) :: cut_src, kmin_f, kmax_f, hw_sp, k_min, k_max, ds_p, sp_k, frac, s_loc
-REAL(r8) :: Te, Ti, ne, ni, dTe, dTi, dne, dni, p_val, dp_val
+INTEGER(i4) :: n_anch, isl_cnt, n_sol_tr, k_anch_lo, k_anch_hi, k_sl_hi
+REAL(r8) :: cut_src, cut_src_eff, kmin_f, kmax_f, hw_sp, k_min, k_max, k_mask_hi, omega_kp, ds_p, sp_k, frac, s_loc
+REAL(r8) :: Te, Ti, ne, ni, dTe, dTi, dne, dni, p_val, dp_val, q_max_tab
 REAL(r8) :: a3, b3, c3, rhs_norm, res_norm, pmax_loc, pmax_curr, p_scale_fin
 REAL(r8) :: slope_num, slope_den, g_ref, k_ratio_min, k_ratio_max, aniso_min, aniso_max
 REAL(r8) :: c_anch, k_num_est, d_eff_k, fac_k
-INTEGER(i4) :: n_anch
+REAL(r8) :: s_stoch, s_open, sT_lcfs, sT_lo, sT_hi, sp_bar, sp_lo, sp_hi, dsp_i, rel_std_i
+REAL(r8) :: sp_isl_lo, sp_isl_hi, isl_dsp_max, w_isl, w_reg, p_sol_max
 REAL(r8), POINTER :: vals(:), tvals(:)
 REAL(r8), ALLOCATABLE :: sPhi_T0(:), sPhi_curr(:), p0_of_sPhi(:), p_of_sPhi(:)
 REAL(r8), ALLOCATABLE :: g_raw(:), g_med3(:), g_env(:), p_ref(:), dp_ref_abs(:)
-REAL(r8), ALLOCATABLE :: kperp_of_sPhi(:), log_kp(:)
+REAL(r8), ALLOCATABLE :: kperp_of_sPhi(:), log_kp(:), w_nested(:), gamma_sol(:), q_tab(:)
 REAL(r8), ALLOCATABLE, TARGET :: Q_of_sT(:)
 CLASS(oft_afem_type), POINTER :: lag_rep
 CLASS(oft_scalar_fem), POINTER :: slag_rep
@@ -4101,7 +4249,8 @@ CLASS(oft_matrix), POINTER :: mop, pdop
 CLASS(oft_solver), POINTER :: cg_sol, bj_pre
 TYPE(oft_lag_rinterp) :: T0_rloc
 TYPE(s_table_interp) :: Q_interp
-LOGICAL :: do_hold_p0
+LOGICAL :: do_hold_p0, do_mask_sol, do_lcfs_clamp, do_mask_islands, do_uniform_q
+LOGICAL :: do_direct, has_kperp_file, has_q_file, has_persist, do_freeze_topo, in_isl
 DEBUG_STACK_PUSH
 lag_rep => ml_lag%current_level
 IF(.NOT.oft_3D_lagrange_cast(slag_rep, lag_rep))CALL oft_abort("Incorrect FE type", &
@@ -4111,35 +4260,217 @@ cut_src = 0.22_r8
 IF(PRESENT(core_cut))THEN
   IF(core_cut > 0.05_r8 .AND. core_cut < 0.50_r8)cut_src = core_cut
 END IF
+cut_src_eff = cut_src
 qord = 6
 IF(PRESENT(quad_order))qord = quad_order
 do_hold_p0 = .TRUE.
 IF(PRESENT(hold_p0))do_hold_p0 = hold_p0
+has_kperp_file = .FALSE.
+IF(PRESENT(kperp_prof_file))THEN
+  IF(LEN_TRIM(kperp_prof_file) > 0)has_kperp_file = .TRUE.
+END IF
+has_q_file = .FALSE.
+IF(PRESENT(q_prof_file))THEN
+  IF(LEN_TRIM(q_prof_file) > 0)has_q_file = .TRUE.
+END IF
+do_direct = has_kperp_file
+IF(PRESENT(direct_transport))do_direct = do_direct .OR. direct_transport
+do_mask_sol = .FALSE.
+IF(PRESENT(mask_sol))do_mask_sol = mask_sol
+do_lcfs_clamp = (.NOT. do_mask_sol)
+IF(PRESENT(lcfs_clamp))do_lcfs_clamp = lcfs_clamp
+do_uniform_q = .TRUE.
+IF(PRESENT(uniform_q))do_uniform_q = uniform_q
+! Interior island diffusivity masking: default T in calibrated mode, F in direct_transport
+do_mask_islands = (.NOT. do_direct)
+IF(PRESENT(mask_islands))do_mask_islands = mask_islands
+IF(do_mask_sol)do_mask_islands = .TRUE.
 npass_eff = 3
-IF(PRESENT(n_passes))npass_eff = MAX(n_passes, 1_i4)
-kmin_f = 0.05_r8
+IF(PRESENT(n_passes))npass_eff = MAX(n_passes, 0_i4)
+IF(do_direct)npass_eff = 0_i4
+kmin_f = 0.1_r8
 IF(PRESENT(k_min_fac))kmin_f = k_min_fac
-kmax_f = 5000.0_r8
+kmax_f = 10.0_r8
 IF(PRESENT(k_max_fac))kmax_f = k_max_fac
+k_mask_hi = 5.0d-5
+IF(PRESENT(k_mask_max))k_mask_hi = MIN(MAX(k_mask_max, perp_ratio), 5.0d-3)
+omega_kp = 0.5_r8
+IF(PRESENT(kperp_omega))omega_kp = MIN(MAX(kperp_omega, 0.1_r8), 1.0_r8)
+has_persist = .FALSE.
+IF(PRESENT(kperp_persist) .AND. (.NOT. do_direct))THEN
+  IF(kperp_persist(0) > 0.0_r8)has_persist = .TRUE.
+END IF
+do_freeze_topo = .FALSE.
+IF(PRESENT(freeze_topo))do_freeze_topo = freeze_topo
 hw_sp = 0.06_r8
 IF(PRESENT(env_halfwin))hw_sp = env_halfwin
 k_min = MAX(kmin_f * perp_ratio, 1.0d-10)
-k_max = MIN(kmax_f * perp_ratio, 1.0d-3)
+k_max = MIN(MAX(kmax_f * perp_ratio, k_mask_hi), 5.0d-3)
+IF(.NOT.(do_mask_sol .OR. do_mask_islands))k_max = MIN(kmax_f * perp_ratio, 1.0d-3)
 ALLOCATE(sPhi_T0(0:nhist), sPhi_curr(0:nhist), p0_of_sPhi(0:nv), p_of_sPhi(0:nv), Q_of_sT(0:nhist))
 ALLOCATE(g_raw(0:nv), g_med3(0:nv), g_env(0:nv), p_ref(0:nv), dp_ref_abs(0:nv))
-ALLOCATE(kperp_of_sPhi(0:nv), log_kp(0:nv))
+ALLOCATE(kperp_of_sPhi(0:nv), log_kp(0:nv), w_nested(0:nv), gamma_sol(0:nv), q_tab(0:nv))
+w_nested = 1.0_r8
+gamma_sol = 0.0_r8
+s_stoch = 1.0_r8
+s_open = 1.0_r8
+sT_lcfs = 1.0_r8
 !--- 1. Build trace-free s_Phi(s_T) coordinate map from baseline tracer T_vec (< 5 ms)
 CALL build_phi_cdf_of_T(mesh, lag_rep, B_interp, T_vec, T_max, T_wall, &
   state%taxis, state%nfp, qord, nhist, sPhi_T0)
+!--- 1b. Traced-topology masks (LCFS pinning / SOL masking / interior islands)
+IF((do_mask_sol .OR. do_lcfs_clamp .OR. do_mask_islands .OR. do_uniform_q) .AND. state%ntr > 4)THEN
+  ! Detect contiguous outer chaotic/SOL boundary s_stoch (in s_Phi) by scanning INWARD
+  ! from the outer wall so interior rational islands surrounded by nested outer surfaces
+  ! are NEVER mistaken for an outer SOL! Require >= 2 contiguous outer open/chaotic lines
+  ! with s_stoch < 0.90 so a single wall-grazing outermost line on a nested equilibrium
+  ! (e.g. W7-X) never triggers SOL clamping.
+  ! First pass: find innermost open wall-hitting line s_open (for sp_bar > 0.35)
+  DO i = 1, state%ntr
+    IF(state%tr_sbar(i) <= 1.0d-12)CYCLE
+    sp_bar = eval_1d_uniform(nhist, sPhi_T0, MIN(MAX(state%tr_sbar(i), 0.0_r8), 1.0_r8))
+    IF((.NOT.state%tr_good(i)) .AND. sp_bar > 0.35_r8)s_open = MIN(s_open, sp_bar)
+  END DO
+  ! Scan inward from wall: require an actual open SOL (s_open < 0.90) to apply the sensitive
+  ! rel_std_i > 0.30 chaos criterion; if s_open >= 0.90 (no open SOL, e.g. coarse p=2 nested W7-X),
+  ! only flag a genuinely wide closed chaotic layer (dsp_i > 0.22).
+  n_sol_tr = 0_i4
+  k_anch_lo = 0_i4  ! consecutive nested lines encountered scanning inward
+  DO i = state%ntr, 1, -1
+    IF(state%tr_sbar(i) <= 1.0d-12)CYCLE
+    sp_bar = eval_1d_uniform(nhist, sPhi_T0, MIN(MAX(state%tr_sbar(i), 0.0_r8), 1.0_r8))
+    sT_lo = MIN(MAX(state%tr_sbar(i) - 2.0_r8 * state%tr_sstd(i), 0.0_r8), 1.0_r8)
+    sT_hi = MIN(MAX(state%tr_sbar(i) + 2.0_r8 * state%tr_sstd(i), 0.0_r8), 1.0_r8)
+    sp_lo = eval_1d_uniform(nhist, sPhi_T0, sT_lo)
+    sp_hi = eval_1d_uniform(nhist, sPhi_T0, sT_hi)
+    dsp_i = sp_hi - sp_lo
+    rel_std_i = state%tr_sstd(i) / MAX(1.0_r8 - state%tr_sbar(i), 1.0d-4)
+    IF(sp_bar > 0.38_r8 .AND. ((.NOT.state%tr_good(i)) .OR. (dsp_i > 0.22_r8) .OR. &
+       (s_open < 0.90_r8 .AND. ((dsp_i > 0.14_r8) .OR. (rel_std_i > 0.30_r8)))))THEN
+      n_sol_tr = n_sol_tr + 1_i4
+      k_anch_lo = 0_i4
+      s_stoch = MIN(s_stoch, sp_bar)
+    ELSE
+      k_anch_lo = k_anch_lo + 1_i4
+      IF(k_anch_lo >= 2_i4)EXIT
+    END IF
+  END DO
+  IF(n_sol_tr < 2_i4 .OR. s_stoch >= 0.90_r8)THEN
+    s_stoch = 1.0_r8
+  ELSE
+    s_stoch = MIN(MAX(s_stoch, 0.42_r8), 0.90_r8)
+  END IF
+  ! Under-relax or freeze s_stoch across outer iterations to prevent discrete line-step sawtooth
+  IF(PRESENT(s_stoch_persist))THEN
+    IF(s_stoch_persist > 0.0_r8)THEN
+      IF(do_freeze_topo)THEN
+        s_stoch = s_stoch_persist
+      ELSE IF(s_stoch < 0.97_r8 .AND. s_stoch_persist < 0.97_r8)THEN
+        s_stoch = 0.5_r8 * s_stoch_persist + 0.5_r8 * s_stoch
+      END IF
+    END IF
+    s_stoch_persist = s_stoch
+  END IF
+  ! Invert sPhi_T0 to find corresponding sT_lcfs (T_LCFS/T_max = 1 - sT_lcfs)
+  idx_lo = 0
+  DO WHILE(idx_lo < nhist - 1 .AND. sPhi_T0(idx_lo + 1) < s_stoch)
+    idx_lo = idx_lo + 1
+  END DO
+  sT_lcfs = REAL(idx_lo, r8) / REAL(nhist, r8)
+  ! Apply outer SOL mask (Variant A) or volumetric SPD zero-clamp sink (Variants B1/B2)
+  DO k = 0, nv
+    sp_k = REAL(k, r8) * (1.0_r8 / REAL(nv, r8))
+    IF(do_mask_sol .AND. s_stoch < 0.97_r8)THEN
+      w_reg = smoothstep5((s_stoch + 0.015_r8 - sp_k) / 0.045_r8)
+      w_nested(k) = w_nested(k) * w_reg
+    END IF
+    IF(do_lcfs_clamp .AND. s_stoch < 0.97_r8)THEN
+      ! Smooth sub-cell volumetric SPD sink gamma_SOL(s_Phi) >= 0 for s_Phi >= s_stoch
+      ! Decay length sqrt(kperp/gamma) ~ 0.2 mm drives p -> 0 past T_LCFS with zero Gibbs ringing!
+      gamma_sol(k) = 2.0_r8 * smoothstep5((sp_k - s_stoch) / 0.025_r8)
+      IF(sp_k >= s_stoch)w_nested(k) = 0.0_r8
+    END IF
+  END DO
+  ! Detect traced interior rational-island bands (contiguous locked-iota plateaus inside s_stoch)
+  IF(do_mask_islands .AND. state%ntr > 6)THEN
+    in_isl = .FALSE.; isl_cnt = 0; isl_dsp_max = 0.0_r8
+    sp_isl_lo = 1.0_r8; sp_isl_hi = 0.0_r8
+    DO i = 2, state%ntr
+      sp_bar = eval_1d_uniform(nhist, sPhi_T0, MIN(MAX(state%tr_sbar(i), 0.0_r8), 1.0_r8))
+      sT_lo = MIN(MAX(state%tr_sbar(i) - 2.0_r8 * state%tr_sstd(i), 0.0_r8), 1.0_r8)
+      sT_hi = MIN(MAX(state%tr_sbar(i) + 2.0_r8 * state%tr_sstd(i), 0.0_r8), 1.0_r8)
+      dsp_i = eval_1d_uniform(nhist, sPhi_T0, sT_hi) - eval_1d_uniform(nhist, sPhi_T0, sT_lo)
+      IF(state%tr_good(i) .AND. state%tr_good(i - 1) .AND. &
+         ABS(state%tr_iota(i) - state%tr_iota(i - 1)) < 5.0d-4 .AND. &
+         sp_bar > 0.18_r8 .AND. sp_bar < s_stoch - 0.01_r8)THEN
+        sT_lo = MIN(MAX(MIN(state%tr_sbar(i - 1) - 2.0_r8 * state%tr_sstd(i - 1), &
+                            state%tr_sbar(i)     - 2.0_r8 * state%tr_sstd(i)), 0.0_r8), 1.0_r8)
+        sp_isl_lo = MIN(sp_isl_lo, eval_1d_uniform(nhist, sPhi_T0, sT_lo))
+        sT_hi = MIN(MAX(MAX(state%tr_sbar(i - 1) + 2.0_r8 * state%tr_sstd(i - 1), &
+                            state%tr_sbar(i)     + 2.0_r8 * state%tr_sstd(i)), 0.0_r8), 1.0_r8)
+        sp_isl_hi = MAX(sp_isl_hi, eval_1d_uniform(nhist, sPhi_T0, sT_hi))
+        isl_dsp_max = MAX(isl_dsp_max, dsp_i)
+        isl_cnt = isl_cnt + 1
+        in_isl = .TRUE.
+      ELSE IF(in_isl)THEN
+        IF(isl_cnt >= 2 .AND. isl_dsp_max > 0.025_r8 .AND. &
+           sp_isl_hi > sp_isl_lo + 0.010_r8 .AND. sp_isl_lo > 0.16_r8)THEN
+          DO k = 0, nv
+            sp_k = REAL(k, r8) * (1.0_r8 / REAL(nv, r8))
+            IF(sp_k >= sp_isl_lo - 0.018_r8 .AND. sp_k <= sp_isl_hi + 0.018_r8)THEN
+              IF(sp_k >= sp_isl_lo .AND. sp_k <= sp_isl_hi)THEN
+                w_isl = 0.0_r8
+              ELSE IF(sp_k < sp_isl_lo)THEN
+                w_isl = smoothstep5((sp_isl_lo - sp_k) / 0.018_r8)
+              ELSE
+                w_isl = smoothstep5((sp_k - sp_isl_hi) / 0.018_r8)
+              END IF
+              w_nested(k) = w_nested(k) * w_isl
+            END IF
+          END DO
+          IF(oft_env%head_proc)WRITE(*,'(4X,A,F6.3,A,F6.3,A,F7.4,A,I3,A,F6.4)') &
+            'KperpHybrid IslandMask: s_Phi=[', sp_isl_lo, ',', sp_isl_hi, &
+            ']  iota=', state%tr_iota(i - 1), '  cnt=', isl_cnt, '  dsp_max=', isl_dsp_max
+        END IF
+        in_isl = .FALSE.; isl_cnt = 0; isl_dsp_max = 0.0_r8
+        sp_isl_lo = 1.0_r8; sp_isl_hi = 0.0_r8
+      END IF
+    END DO
+  END IF
+  IF(oft_env%head_proc)WRITE(*,'(4X,A,F6.3,A,F6.3,A,F7.5,A,ES9.2,A,L1,A,L1,A,L1)') &
+    'KperpHybrid Topo: s_stoch=', s_stoch, '  s_open=', s_open, &
+    '  sT_lcfs=', sT_lcfs, '  T_lcfs/T0=', 1.0_r8 - sT_lcfs, &
+    '  mask_sol=', do_mask_sol, '  lcfs_clamp=', do_lcfs_clamp, '  mask_islands=', do_mask_islands
+END IF
 !--- 2. Build fixed, strictly positive smooth core-only source rhs_Q = int Q(s_Phi) N_i dV
-!--- Q(s_Phi) = 1 in inner core, C^2 smoothstep to 0 by s_Phi = 0.22 (strictly zero heat inside
-!--- the 1/2 island at s_Phi~0.33 and 3/5 stochastic edge at s_Phi>=0.55; F_Q ~ s avoids 1/r spike!)
+!--- Q(s_Phi) = 1 in inner core, C^2 smoothstep to 0 strictly before cut_src_eff
 NULLIFY(src_vec, rhs_Q, rhs_work, mop, pdop, cg_sol, bj_pre, vals, tvals)
 CALL ml_lag%vec_create(rhs_Q)
 CALL ml_lag%vec_create(rhs_work)
-DO k = 0, nhist
-  Q_of_sT(k) = smoothstep5((cut_src - sPhi_T0(k)) / (0.65_r8 * cut_src))
-END DO
+IF(has_q_file)THEN
+  CALL load_1d_sphi_table(q_prof_file, nv, q_tab, 0.0_r8, 1.0d30)
+  q_max_tab = MAX(MAXVAL(q_tab), 1.0d-30)
+  q_tab = q_tab / q_max_tab
+  DO k = 0, nhist
+    Q_of_sT(k) = eval_1d_uniform(nv, q_tab, sPhi_T0(k))
+    IF(do_lcfs_clamp .AND. s_stoch < 0.97_r8)THEN
+      Q_of_sT(k) = Q_of_sT(k) * smoothstep5((s_stoch - sPhi_T0(k)) / 0.025_r8)
+    END IF
+  END DO
+ELSE IF(do_uniform_q)THEN
+  DO k = 0, nhist
+    IF(s_stoch < 0.97_r8)THEN
+      Q_of_sT(k) = eval_1d_uniform(nv, w_nested, sPhi_T0(k)) * &
+        smoothstep5((s_stoch - sPhi_T0(k)) / 0.025_r8)
+    ELSE
+      Q_of_sT(k) = eval_1d_uniform(nv, w_nested, sPhi_T0(k))
+    END IF
+  END DO
+ELSE
+  DO k = 0, nhist
+    Q_of_sT(k) = smoothstep5((cut_src_eff - sPhi_T0(k)) / (0.65_r8 * cut_src_eff))
+  END DO
+END IF
 Q_interp%u => T_vec
 Q_interp%T_max = T_max
 Q_interp%T_wall = T_wall
@@ -4174,11 +4505,46 @@ DO k = 1, nv - 1
   dp_ref_abs(k) = ABS(p_ref(k + 1) - p_ref(k - 1)) / (2.0_r8 * ds_p * MAX(p_ref(0), 1.0d-30))
 END DO
 dp_ref_abs(nv) = ABS(p_ref(nv) - p_ref(nv - 1)) / (ds_p * MAX(p_ref(0), 1.0d-30))
-!--- 4. Pass 0: Uniform-kperp solve with exact fixed source rhs_Q
-kperp_of_sPhi = perp_ratio
+!--- 4. Pass 0: Initial solve (prescribed profile, warm-started kperp_persist, or uniform perp_ratio)
+IF(has_kperp_file)THEN
+  CALL load_1d_sphi_table(kperp_prof_file, nv, kperp_of_sPhi, 1.0d-10, 0.5_r8)
+  IF(do_mask_islands)THEN
+    DO k = 0, nv
+      sp_k = REAL(k, r8) * ds_p
+      IF(w_nested(k) < 0.999_r8 .AND. ((.NOT.do_lcfs_clamp) .OR. sp_k < s_stoch))THEN
+        kperp_of_sPhi(k) = EXP(w_nested(k) * LOG(kperp_of_sPhi(k)) + (1.0_r8 - w_nested(k)) * LOG(k_mask_hi))
+      END IF
+    END DO
+  END IF
+  IF(oft_env%head_proc)WRITE(*,'(4X,A,A,A,2ES9.2,A)') &
+    'KperpDirect: loaded ', TRIM(kperp_prof_file), '  kperp/kpar=[', &
+    MINVAL(kperp_of_sPhi), MAXVAL(kperp_of_sPhi), ']'
+ELSE IF(has_persist)THEN
+  kperp_of_sPhi = kperp_persist
+ELSE
+  kperp_of_sPhi = perp_ratio
+  IF(do_direct .AND. do_mask_islands)THEN
+    DO k = 0, nv
+      sp_k = REAL(k, r8) * ds_p
+      IF(w_nested(k) < 0.999_r8 .AND. ((.NOT.do_lcfs_clamp) .OR. sp_k < s_stoch))THEN
+        kperp_of_sPhi(k) = EXP(w_nested(k) * LOG(kperp_of_sPhi(k)) + (1.0_r8 - w_nested(k)) * LOG(k_mask_hi))
+      END IF
+    END DO
+  END IF
+END IF
 T0_rloc%u => T_vec
 CALL T0_rloc%setup(lag_rep)
-CALL oft_lag_getpdop(lag_rep, pdop, B_interp, 'list', perp=perp_ratio, be_flag=lag_rep%global%gbe)
+IF(do_lcfs_clamp .OR. has_persist .OR. has_kperp_file .OR. (do_direct .AND. do_mask_islands))THEN
+  IF(do_lcfs_clamp .AND. s_stoch < 0.97_r8)THEN
+    CALL assemble_kperp_pdop(lag_rep, pdop, B_interp, T0_rloc, T_max, T_wall, &
+      nhist, sPhi_T0, nv, kperp_of_sPhi, lag_rep%global%gbe, gamma_of_sPhi=gamma_sol)
+  ELSE
+    CALL assemble_kperp_pdop(lag_rep, pdop, B_interp, T0_rloc, T_max, T_wall, &
+      nhist, sPhi_T0, nv, kperp_of_sPhi, lag_rep%global%gbe)
+  END IF
+ELSE
+  CALL oft_lag_getpdop(lag_rep, pdop, B_interp, 'list', perp=perp_ratio, be_flag=lag_rep%global%gbe)
+END IF
 CALL create_cg_solver(cg_sol)
 CALL create_bjacobi_pre(bj_pre, 1)
 cg_sol%A => pdop
@@ -4248,18 +4614,40 @@ DO ipass = 1, npass_eff
   END DO
   g_env(nv) = g_med3(nv)
   CALL smooth_1d(nv, g_env, 4)
-  ! Scale-invariant, kperp_num-aware multiplicative kperp update anchored at outer nested shoulder
-  ! Keeps kperp <= perp_ratio across 1/2 island & 3/5 edge while matching broad VMEC core inside!
+  ! Scale-invariant, kperp_num-aware multiplicative kperp update anchored on nested outer barrier
   g_ref = MAX(g_env(NINT(0.25_r8 * REAL(nv, r8), i4)), 1.0d-6)
   c_anch = 0.0_r8; n_anch = 0_i4
-  DO k = NINT(0.32_r8 * REAL(nv, r8), i4), NINT(0.45_r8 * REAL(nv, r8), i4)
+  IF(do_uniform_q)THEN
+    k_anch_lo = NINT(0.10_r8 * REAL(nv, r8), i4)
+    k_anch_hi = NINT(MIN(0.45_r8, MAX(s_stoch - 0.02_r8, 0.25_r8)) * REAL(nv, r8), i4)
+  ELSE IF(do_mask_sol .OR. do_lcfs_clamp .OR. do_mask_islands)THEN
+    k_anch_lo = NINT(0.30_r8 * REAL(nv, r8), i4)
+    k_anch_hi = NINT(MIN(0.50_r8, MAX(s_stoch - 0.01_r8, 0.34_r8)) * REAL(nv, r8), i4)
+  ELSE
+    k_anch_lo = NINT(0.32_r8 * REAL(nv, r8), i4)
+    k_anch_hi = NINT(0.45_r8 * REAL(nv, r8), i4)
+  END IF
+  DO k = k_anch_lo, k_anch_hi
+    IF(w_nested(k) < 0.75_r8)CYCLE
     a3 = MAX(dp_ref_abs(k), 0.15_r8)
     c_anch = c_anch + g_env(k) / a3
     n_anch = n_anch + 1_i4
   END DO
+  IF(n_anch == 0_i4)THEN
+    DO k = NINT(0.20_r8 * REAL(nv, r8), i4), NINT(0.42_r8 * REAL(nv, r8), i4)
+      IF(w_nested(k) < 0.50_r8)CYCLE
+      a3 = MAX(dp_ref_abs(k), 0.15_r8)
+      c_anch = c_anch + g_env(k) / a3
+      n_anch = n_anch + 1_i4
+    END DO
+  END IF
   c_anch = MAX(c_anch / REAL(MAX(n_anch, 1_i4), r8), 1.0d-6)
   ! Effective numerical perpendicular floor estimate so updates step cleanly out of k_num
-  k_num_est = MAX(10.0_r8 * perp_ratio, 1.0d-6)
+  IF(do_uniform_q)THEN
+    k_num_est = perp_ratio
+  ELSE
+    k_num_est = MAX(10.0_r8 * perp_ratio, 1.0d-6)
+  END IF
   DO k = 0, nv
     sp_k = REAL(k, r8) * ds_p
     IF(sp_k < 0.06_r8)THEN
@@ -4268,12 +4656,35 @@ DO ipass = 1, npass_eff
       a3 = MAX(dp_ref_abs(k), 0.12_r8)
     END IF
     fac_k = g_env(k) / (c_anch * a3)
-    fac_k = MIN(MAX(fac_k, 0.20_r8), 5.0_r8)
-    IF(sp_k > 0.45_r8)fac_k = MIN(fac_k, 1.0_r8)
-    d_eff_k = (kperp_of_sPhi(k) + k_num_est) * (fac_k**0.8_r8) - k_num_est
-    ! Preserve full target anisotropy (kperp <= perp_ratio) outside nested core (s_Phi >= 0.28)
-    b3 = k_max * smoothstep5((0.28_r8 - sp_k) / 0.10_r8) + perp_ratio * (1.0_r8 - smoothstep5((0.28_r8 - sp_k) / 0.10_r8))
+    IF(do_uniform_q)THEN
+      fac_k = MIN(MAX(fac_k, 0.20_r8), 4.0_r8)
+    ELSE IF(do_mask_sol .OR. do_lcfs_clamp .OR. do_mask_islands)THEN
+      fac_k = MIN(MAX(fac_k, 0.12_r8), 8.0_r8)
+    ELSE
+      fac_k = MIN(MAX(fac_k, 0.20_r8), 5.0_r8)
+    END IF
+    IF(sp_k > 0.45_r8 .AND. (.NOT.do_uniform_q))fac_k = MIN(fac_k, 1.0_r8)
+    d_eff_k = (kperp_of_sPhi(k) + k_num_est) * (fac_k**MERGE(0.75_r8, 0.8_r8, do_uniform_q)) - k_num_est
+    ! Preserve full target anisotropy outside nested core:
+    ! With uniform_q, allow mild smooth calibration (<= kmax_f*perp_ratio) across the entire nested
+    ! plasma up to s_stoch (masked island/SOL bands below override to k_mask_hi).
+    IF(do_uniform_q)THEN
+      IF(s_stoch >= 0.97_r8)THEN
+        b3 = MIN(kmax_f * perp_ratio, 1.0d-3)
+      ELSE
+        b3 = MIN(kmax_f * perp_ratio, 1.0d-3) * smoothstep5((s_stoch - sp_k) / 0.04_r8) + &
+             perp_ratio * (1.0_r8 - smoothstep5((s_stoch - sp_k) / 0.04_r8))
+      END IF
+    ELSE
+      b3 = k_max * smoothstep5((0.28_r8 - sp_k) / 0.10_r8) + perp_ratio * (1.0_r8 - smoothstep5((0.28_r8 - sp_k) / 0.10_r8))
+    END IF
     kperp_of_sPhi(k) = MIN(MAX(d_eff_k, k_min), b3)
+    ! In masked island / SOL bands, raise kperp smoothly toward k_mask_hi inside the 3D SPD PDE
+    IF((do_mask_sol .OR. do_mask_islands) .AND. w_nested(k) < 0.999_r8)THEN
+      IF((.NOT.do_lcfs_clamp) .OR. sp_k < s_stoch)THEN
+        kperp_of_sPhi(k) = EXP(w_nested(k) * LOG(kperp_of_sPhi(k)) + (1.0_r8 - w_nested(k)) * LOG(k_mask_hi))
+      END IF
+    END IF
   END DO
   ! Gentle log-space smoothing so kappa_perp(s_Phi) is C^1 smooth across islands
   log_kp = LOG(kperp_of_sPhi)
@@ -4281,9 +4692,22 @@ DO ipass = 1, npass_eff
   DO k = 0, nv
     kperp_of_sPhi(k) = MIN(MAX(EXP(log_kp(k)), k_min), k_max)
   END DO
+  ! Optional outer-iteration under-relaxation on the final pass
+  IF(ipass == npass_eff .AND. has_persist .AND. omega_kp < 0.999_r8)THEN
+    DO k = 0, nv
+      kperp_of_sPhi(k) = EXP((1.0_r8 - omega_kp) * LOG(MAX(kperp_persist(k), k_min)) + &
+                             omega_kp * LOG(kperp_of_sPhi(k)))
+      kperp_of_sPhi(k) = MIN(MAX(kperp_of_sPhi(k), k_min), k_max)
+    END DO
+  END IF
   ! Assemble SPD anisotropic conduction operator with kperp_new(s_Phi(T_0(x))) and solve for p_vec
-  CALL assemble_kperp_pdop(lag_rep, pdop, B_interp, T0_rloc, T_max, T_wall, &
-    nhist, sPhi_T0, nv, kperp_of_sPhi, lag_rep%global%gbe)
+  IF(do_lcfs_clamp .AND. s_stoch < 0.97_r8)THEN
+    CALL assemble_kperp_pdop(lag_rep, pdop, B_interp, T0_rloc, T_max, T_wall, &
+      nhist, sPhi_T0, nv, kperp_of_sPhi, lag_rep%global%gbe, gamma_of_sPhi=gamma_sol)
+  ELSE
+    CALL assemble_kperp_pdop(lag_rep, pdop, B_interp, T0_rloc, T_max, T_wall, &
+      nhist, sPhi_T0, nv, kperp_of_sPhi, lag_rep%global%gbe)
+  END IF
   CALL create_cg_solver(cg_sol)
   CALL create_bjacobi_pre(bj_pre, 1)
   cg_sol%A => pdop
@@ -4302,6 +4726,7 @@ DO ipass = 1, npass_eff
   CALL bj_pre%delete(); DEALLOCATE(bj_pre)
   CALL pdop%delete(); DEALLOCATE(pdop); NULLIFY(pdop)
 END DO
+IF(PRESENT(kperp_persist))kperp_persist = kperp_of_sPhi
 CALL T0_rloc%delete()
 CALL rhs_work%delete(); DEALLOCATE(rhs_work)
 CALL rhs_Q%delete(); DEALLOCATE(rhs_Q)
@@ -4337,365 +4762,59 @@ DO k = 1, nv - 1
   s_loc = (REAL(idx_lo, r8) + MIN(MAX(frac, 0.0_r8), 1.0_r8)) / REAL(nhist, r8)
   p_of_sPhi(k) = MAX(1.0_r8 - s_loc, 0.0_r8)
 END DO
-! Match nested core gradient on s_Phi in [0.15, 0.45] for natural pedestal-loss scale;
-! when hold_p0=.TRUE., cap at 1.45x gradient-matched scale to avoid core ballooning blowup
-slope_num = 0.0_r8; slope_den = 0.0_r8
-DO k = NINT(0.15_r8 * REAL(nv, r8), i4), NINT(0.45_r8 * REAL(nv, r8), i4)
-  a3 = MAX((p_of_sPhi(k - 1) - p_of_sPhi(k + 1)) / (2.0_r8 * ds_p), 0.0_r8) * pmax_curr
-  b3 = dp_ref_abs(k) * p_ref(0)
-  slope_num = slope_num + a3 * b3
-  slope_den = slope_den + a3 * a3
-END DO
-IF(slope_den > 1.0d-30)THEN
-  p_scale_fin = MIN(slope_num / slope_den, p_ref(0) / MAX(pmax_curr, 1.0d-30))
-ELSE
+IF(npass_eff == 0)p0_of_sPhi = p_of_sPhi
+IF(do_direct)THEN
   p_scale_fin = p_ref(0) / MAX(pmax_curr, 1.0d-30)
-END IF
-IF(do_hold_p0)THEN
-  p_scale_fin = MIN(p_ref(0) / MAX(pmax_curr, 1.0d-30), 1.45_r8 * p_scale_fin)
+ELSE
+  ! Match nested core gradient weighted by w_nested on s_Phi in [0.12, min(0.45, s_stoch)]
+  slope_num = 0.0_r8; slope_den = 0.0_r8
+  k_sl_hi = NINT(MIN(0.45_r8, MAX(s_stoch - 0.01_r8, 0.25_r8)) * REAL(nv, r8), i4)
+  DO k = NINT(0.12_r8 * REAL(nv, r8), i4), k_sl_hi
+    c3 = w_nested(k)
+    a3 = c3 * MAX((p_of_sPhi(k - 1) - p_of_sPhi(k + 1)) / (2.0_r8 * ds_p), 0.0_r8) * pmax_curr
+    b3 = c3 * dp_ref_abs(k) * p_ref(0)
+    slope_num = slope_num + a3 * b3
+    slope_den = slope_den + a3 * a3
+  END DO
+  IF(slope_den > 1.0d-30)THEN
+    p_scale_fin = MIN(slope_num / slope_den, p_ref(0) / MAX(pmax_curr, 1.0d-30))
+  ELSE
+    p_scale_fin = p_ref(0) / MAX(pmax_curr, 1.0d-30)
+  END IF
+  IF(do_hold_p0)THEN
+    p_scale_fin = MIN(p_ref(0) / MAX(pmax_curr, 1.0d-30), 1.45_r8 * p_scale_fin)
+  END IF
 END IF
 CALL p_vec%scale(p_scale_fin)
 k_ratio_min = MINVAL(kperp_of_sPhi) / MAX(perp_ratio, 1.0d-30)
 k_ratio_max = MAXVAL(kperp_of_sPhi) / MAX(perp_ratio, 1.0d-30)
 aniso_min = (1.0_r8 - MAXVAL(kperp_of_sPhi)) / MAX(MAXVAL(kperp_of_sPhi), 1.0d-30)
 aniso_max = (1.0_r8 - MINVAL(kperp_of_sPhi)) / MAX(MINVAL(kperp_of_sPhi), 1.0d-30)
-IF(oft_env%head_proc)WRITE(*,'(4X,A,I3,A,2ES9.2,A,2ES9.2,A,F6.3,A,F6.3)') &
+p_sol_max = 0.0_r8
+IF(s_stoch < 0.95_r8)THEN
+  p_sol_max = MAXVAL(p_of_sPhi(MIN(NINT((s_stoch + 0.04_r8) * REAL(nv, r8), i4), nv):nv))
+END IF
+IF(oft_env%head_proc)WRITE(*,'(4X,A,I3,A,2ES9.2,A,2ES9.2,A,F6.3,A,F6.3,A,ES9.2)') &
   'KperpMatched: cg_its=', cg_its_tot, '  kp/kp0=[', k_ratio_min, k_ratio_max, &
   ']  kpar/kp=[', aniso_min, aniso_max, ']  p0/pref=', (pmax_curr*p_scale_fin)/MAX(p_ref(0), 1.0d-30), &
-  '  p(0.35)/p0=', p_of_sPhi(NINT(0.35_r8 * REAL(nv, r8), i4))
+  '  p(0.35)/p0=', p_of_sPhi(NINT(0.35_r8 * REAL(nv, r8), i4)), '  p_sol/p0=', p_sol_max
 IF(PRESENT(diag_file))THEN
   IF(LEN_TRIM(diag_file) > 0 .AND. oft_env%head_proc)THEN
     OPEN(NEWUNIT=io_u, FILE=TRIM(diag_file), STATUS='REPLACE')
-    WRITE(io_u, '(A,ES11.3,A,2ES10.2,A,2ES10.2)') '# KperpMatched M8.2 diag: perp0=', perp_ratio, &
-      ' kp/kp0=[', k_ratio_min, k_ratio_max, '] kpar/kp=[', aniso_min, aniso_max
-    WRITE(io_u, '(A)') '# s_Phi  p0_norm  p_norm  kperp_over_kperp0  kpar_over_kperp  p_ref[Pa]  p_final[Pa]'
+    WRITE(io_u, '(A,ES11.3,A,2ES10.2,A,2ES10.2,A,F6.3)') '# KperpMatched diag: perp0=', perp_ratio, &
+      ' kp/kp0=[', k_ratio_min, k_ratio_max, '] kpar/kp=[', aniso_min, aniso_max, '] s_stoch=', s_stoch
+    WRITE(io_u, '(A)') '# s_Phi  p0_norm  p_norm  kperp_over_kperp0  kpar_over_kperp  p_ref[Pa]  p_final[Pa]  w_nested  gamma_sol'
     DO k = 0, nv
       sp_k = REAL(k, r8) * ds_p
-      WRITE(io_u, '(7ES16.7)') sp_k, p0_of_sPhi(k), p_of_sPhi(k), &
+      WRITE(io_u, '(9ES16.7)') sp_k, p0_of_sPhi(k), p_of_sPhi(k), &
         kperp_of_sPhi(k) / MAX(perp_ratio, 1.0d-30), &
         (1.0_r8 - kperp_of_sPhi(k)) / MAX(kperp_of_sPhi(k), 1.0d-30), &
-        p_ref(k), p_of_sPhi(k) * pmax_curr * p_scale_fin
+        p_ref(k), p_of_sPhi(k) * pmax_curr * p_scale_fin, w_nested(k), gamma_sol(k)
     END DO
     CLOSE(io_u)
   END IF
 END IF
-DEALLOCATE(sPhi_T0, sPhi_curr, p0_of_sPhi, p_of_sPhi, Q_of_sT, g_raw, g_med3, g_env, p_ref, dp_ref_abs, kperp_of_sPhi, log_kp)
+DEALLOCATE(sPhi_T0, sPhi_curr, p0_of_sPhi, p_of_sPhi, Q_of_sT, g_raw, g_med3, g_env, p_ref, dp_ref_abs, kperp_of_sPhi, log_kp, w_nested, gamma_sol, q_tab)
 DEBUG_STACK_POP
 END SUBROUTINE equil_solve_kperp_matched_p
-!------------------------------------------------------------------------------
-!> Gradient-masked pressure projection (Methods 2 & 3 on trace-free s_Phi or s_V)
-!------------------------------------------------------------------------------
-SUBROUTINE equil_project_grad_masked_p(mesh, lag_rep, T_vec, T_max, T_wall, spec, state, &
-    p_vec, g_crit_frac, s_core_min, quad_order, gate_traced, hold_p0, &
-    env_power, env_halfwin, diag_file, B_interp)
-CLASS(oft_mesh), INTENT(in) :: mesh
-CLASS(oft_afem_type), INTENT(inout) :: lag_rep
-CLASS(oft_vector), TARGET, INTENT(inout) :: T_vec
-REAL(r8), INTENT(in) :: T_max, T_wall
-TYPE(equil_profile_spec), INTENT(in) :: spec
-TYPE(equil_bs_state), TARGET, INTENT(in) :: state
-CLASS(oft_vector), INTENT(inout) :: p_vec
-REAL(r8), OPTIONAL, INTENT(in) :: g_crit_frac, s_core_min, env_power, env_halfwin
-INTEGER(i4), OPTIONAL, INTENT(in) :: quad_order
-LOGICAL, OPTIONAL, INTENT(in) :: gate_traced, hold_p0
-CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: diag_file
-CLASS(fem_interp), OPTIONAL, INTENT(inout) :: B_interp
-INTEGER(i4), PARAMETER :: nhist = 4096_i4, nv = 400_i4
-INTEGER(i4) :: i, m, b, j, k, qord, ierr, nref, idx_lo, hw, k_lo, k_hi, nw, qidx, io_u, isl_cnt
-REAL(r8) :: det, vol, goptmp(3,4), Tval(1), s_loc, dV_tot, ds_v, sv_k, frac
-REAL(r8) :: f_ref, f_crit, ratio, r_env, g_crit, s_cmin, q_env, hw_sv
-REAL(r8) :: Te, Ti, ne, ni, dTe, dTi, dne, dni, p_val, dp_val, tmp_s
-REAL(r8) :: s_stoch, sT_tr, sv_tr, w_reg, p_scale_gm, a3, b3, c3, sv_isl_lo, sv_isl_hi, w_isl, isl_sstd_max
-REAL(r8), ALLOCATABLE :: h_loc(:), h_glob(:), h_thr(:), sV_of_sT(:)
-REAL(r8), ALLOCATABLE :: T_of_sV(:), f_nest(:), f_med3(:), f_env(:), w_nest(:), p_ref(:), dp_ref(:), p_eff(:), ref_vals(:), win_vals(:)
-REAL(r8), ALLOCATABLE, TARGET :: p_of_sT(:)
-TYPE(oft_lag_rinterp) :: T_rloc
-TYPE(s_table_interp) :: interp_obj
-TYPE(oft_quad_type) :: quad
-LOGICAL :: curved, do_gate, do_hold_p0, in_isl, use_phi_map
-DEBUG_STACK_PUSH
-g_crit = 0.22_r8
-IF(PRESENT(g_crit_frac))g_crit = g_crit_frac
-s_cmin = 0.12_r8
-IF(PRESENT(s_core_min))s_cmin = s_core_min
-q_env = 3.0_r8
-IF(PRESENT(env_power))q_env = env_power
-hw_sv = 0.06_r8
-IF(PRESENT(env_halfwin))hw_sv = env_halfwin
-qord = 6
-IF(PRESENT(quad_order))qord = quad_order
-do_gate = .FALSE.
-IF(PRESENT(gate_traced))do_gate = gate_traced
-do_hold_p0 = .FALSE.
-IF(PRESENT(hold_p0))do_hold_p0 = hold_p0
-use_phi_map = PRESENT(B_interp)
-ALLOCATE(h_loc(nhist), h_glob(nhist), sV_of_sT(0:nhist), p_of_sT(0:nhist))
-ALLOCATE(T_of_sV(0:nv), f_nest(0:nv), f_med3(0:nv), f_env(0:nv), w_nest(0:nv), p_ref(0:nv), dp_ref(0:nv), p_eff(0:nv))
-IF(use_phi_map)THEN
-  !--- Exact trace-free 4096-bin toroidal flux coordinate s_Phi(s_T)
-  CALL build_phi_cdf_of_T(mesh, lag_rep, B_interp, T_vec, T_max, T_wall, &
-    state%taxis, state%nfp, qord, nhist, sV_of_sT)
-ELSE
-  h_loc = 0.0_r8
-  T_rloc%u => T_vec
-  CALL T_rloc%setup(lag_rep)
-  CALL mesh%quad_rule(qord, quad)
-  !$omp parallel default(shared) private(i,m,b,curved,goptmp,vol,det,Tval,s_loc,h_thr)
-  ALLOCATE(h_thr(nhist))
-  h_thr = 0.0_r8
-  !$omp do schedule(guided)
-  DO i = 1, mesh%nc
-    curved = cell_is_curved(mesh, i)
-    IF(.NOT.curved)CALL mesh%jacobian(i, quad%pts(:,1), goptmp, vol)
-    DO m = 1, quad%np
-      IF(curved)CALL mesh%jacobian(i, quad%pts(:,m), goptmp, vol)
-      det = vol * quad%wts(m)
-      CALL T_rloc%interp(i, quad%pts(:,m), goptmp, Tval)
-      s_loc = 1.0_r8 - (Tval(1) - T_wall) / MAX(T_max - T_wall, 1.0d-30)
-      s_loc = MIN(MAX(s_loc, 0.0_r8), 1.0_r8)
-      b = MIN(MAX(INT(FLOOR(s_loc * REAL(nhist, r8)), i4) + 1_i4, 1_i4), nhist)
-      h_thr(b) = h_thr(b) + det
-    END DO
-  END DO
-  !$omp end do
-  !$omp critical(grad_mask_hist)
-  h_loc = h_loc + h_thr
-  !$omp end critical(grad_mask_hist)
-  DEALLOCATE(h_thr)
-  !$omp end parallel
-  CALL quad%delete()
-  CALL T_rloc%delete()
-#ifdef HAVE_MPI
-  CALL MPI_ALLREDUCE(h_loc, h_glob, nhist, OFT_MPI_R8, MPI_SUM, oft_env%COMM, ierr)
-#else
-  h_glob = h_loc
-#endif
-  sV_of_sT(0) = 0.0_r8
-  DO b = 1, nhist
-    sV_of_sT(b) = sV_of_sT(b - 1) + h_glob(b)
-  END DO
-  dV_tot = MAX(sV_of_sT(nhist), 1.0d-30)
-  sV_of_sT = sV_of_sT / dV_tot
-  sV_of_sT(nhist) = 1.0_r8
-END IF
-!--- Invert monotonically to T_norm(s_Phi) (or s_V) on uniform nv=400 grid
-ds_v = 1.0_r8 / REAL(nv, r8)
-T_of_sV(0) = 1.0_r8
-T_of_sV(nv) = 0.0_r8
-idx_lo = 0
-DO k = 1, nv - 1
-  sv_k = REAL(k, r8) * ds_v
-  DO WHILE(idx_lo < nhist - 1 .AND. sV_of_sT(idx_lo + 1) < sv_k)
-    idx_lo = idx_lo + 1
-  END DO
-  IF(sV_of_sT(idx_lo + 1) > sV_of_sT(idx_lo) + 1.0d-30)THEN
-    frac = (sv_k - sV_of_sT(idx_lo)) / (sV_of_sT(idx_lo + 1) - sV_of_sT(idx_lo))
-  ELSE
-    frac = 0.0_r8
-  END IF
-  s_loc = (REAL(idx_lo, r8) + MIN(MAX(frac, 0.0_r8), 1.0_r8)) / REAL(nhist, r8)
-  T_of_sV(k) = MAX(1.0_r8 - s_loc, 0.0_r8)
-END DO
-!--- Compute unsmoothed flux-corrected nestedness indicator f_nest(s) = s * (-dT/ds)
-!--- Cancels cylindrical 1/s_Phi divergence on nested surfaces while preserving exact local island dips!
-f_nest(0) = 0.0_r8
-DO k = 1, nv - 1
-  sv_k = REAL(k, r8) * ds_v
-  f_nest(k) = sv_k * MAX((T_of_sV(k - 1) - T_of_sV(k + 1)) / (2.0_r8 * ds_v), 0.0_r8)
-END DO
-f_nest(nv) = MAX((T_of_sV(nv - 1) - T_of_sV(nv)) / ds_v, 0.0_r8)
-!--- Reference nested core median over s_V in [0.15, 0.35]
-nref = 0
-DO k = 1, nv - 1
-  sv_k = REAL(k, r8) * ds_v
-  IF(sv_k >= 0.15_r8 .AND. sv_k <= 0.35_r8)nref = nref + 1
-END DO
-ALLOCATE(ref_vals(MAX(nref, 1)))
-j = 0
-DO k = 1, nv - 1
-  sv_k = REAL(k, r8) * ds_v
-  IF(sv_k >= 0.15_r8 .AND. sv_k <= 0.35_r8)THEN
-    j = j + 1
-    ref_vals(j) = f_nest(k)
-  END IF
-END DO
-DO i = 1, nref - 1
-  DO j = i + 1, nref
-    IF(ref_vals(j) < ref_vals(i))THEN
-      tmp_s = ref_vals(i); ref_vals(i) = ref_vals(j); ref_vals(j) = tmp_s
-    END IF
-  END DO
-END DO
-f_ref = MAX(ref_vals(MAX((nref + 1)/2, 1)), 1.0d-12)
-DEALLOCATE(ref_vals)
-f_crit = MAX(g_crit * f_ref, 1.0d-12)
-!--- Build slope-invariant local upper bridge envelope f_env(s_V) bridging over narrow interior dips
-f_med3(0) = f_nest(0)
-f_med3(nv) = f_nest(nv)
-DO k = 1, nv - 1
-  a3 = f_nest(k - 1); b3 = f_nest(k); c3 = f_nest(k + 1)
-  f_med3(k) = MAX(MIN(a3, b3), MIN(MAX(a3, b3), c3))
-END DO
-hw = MAX(4_i4, NINT(hw_sv * REAL(nv, r8), i4))
-f_env(0) = f_ref
-DO k = 1, nv - 1
-  k_lo = MAX(1_i4, k - hw)
-  k_hi = MIN(nv - 1_i4, k + hw)
-  ! Exact linear bridge between left and right nested shoulders (exact on any sloped nested background!)
-  a3 = REAL(k - k_lo, r8) / REAL(MAX(k_hi - k_lo, 1_i4), r8)
-  b3 = (1.0_r8 - a3) * f_med3(k_lo) + a3 * f_med3(k_hi)
-  f_env(k) = MAX(b3, f_med3(k))
-END DO
-f_env(nv) = f_med3(nv)
-CALL smooth_1d(nv, f_env, 4)
-DO k = 0, nv
-  sv_k = REAL(k, r8) * ds_v
-  IF(sv_k >= s_cmin)f_env(k) = MAX(f_env(k), 0.35_r8 * f_ref)
-  f_env(k) = MAX(f_env(k), 1.0d-12)
-END DO
-!--- Optional traced-surface regularity gate s_stoch (outer stochastic band)
-s_stoch = 1.0_r8
-IF(do_gate .AND. state%ntr > 4)THEN
-  DO i = 1, state%ntr
-    IF(state%tr_sbar(i) <= 1.0d-12)CYCLE
-    sT_tr = MIN(MAX(state%tr_sbar(i) - 2.0_r8 * state%tr_sstd(i), 0.0_r8), 1.0_r8)
-    sv_tr = eval_1d_uniform(nhist, sV_of_sT, sT_tr)
-    IF((.NOT.state%tr_good(i)) .OR. (sv_tr > 0.48_r8 .AND. state%tr_sstd(i) > 0.008_r8))THEN
-      IF(sv_tr > 0.42_r8)s_stoch = MIN(s_stoch, sv_tr)
-    END IF
-  END DO
-  s_stoch = MIN(MAX(s_stoch, 0.46_r8), 1.0_r8)
-END IF
-!--- Smooth local no-amplification nestedness weight w_nest(s_V) in [0, 1]
-DO k = 0, nv
-  sv_k = REAL(k, r8) * ds_v
-  IF(sv_k <= s_cmin)THEN
-    w_nest(k) = 1.0_r8
-  ELSE
-    ratio = MAX(f_nest(k), 0.0_r8) / f_crit
-    w_nest(k) = (ratio**4) / (1.0_r8 + ratio**4)
-    IF(q_env > 0.0_r8)THEN
-      r_env = MIN(MAX(f_nest(k), 0.0_r8) / f_env(k), 1.0_r8)
-      w_nest(k) = w_nest(k) * (r_env**q_env)
-    END IF
-  END IF
-  IF(do_gate .AND. s_stoch < 0.999_r8)THEN
-    w_reg = smoothstep5((s_stoch - sv_k) / 0.08_r8)
-    w_nest(k) = w_nest(k) * w_reg
-  END IF
-END DO
-!--- Optional traced interior rational-island reinforcement (locked iota plateau)
-IF(do_gate .AND. state%ntr > 6)THEN
-  in_isl = .FALSE.; isl_cnt = 0; isl_sstd_max = 0.0_r8
-  sv_isl_lo = 1.0_r8; sv_isl_hi = 0.0_r8
-  DO i = 2, state%ntr
-    IF(state%tr_good(i) .AND. state%tr_good(i - 1) .AND. &
-       ABS(state%tr_iota(i) - state%tr_iota(i - 1)) < 1.2d-3 .AND. &
-       state%tr_sbar(i) > 0.05_r8 .AND. state%tr_sbar(i) < 0.995_r8)THEN
-      sT_tr = MIN(MAX(MIN(state%tr_sbar(i - 1) - 2.3_r8 * state%tr_sstd(i - 1), &
-                          state%tr_sbar(i)     - 2.3_r8 * state%tr_sstd(i)), 0.0_r8), 1.0_r8)
-      sv_isl_lo = MIN(sv_isl_lo, eval_1d_uniform(nhist, sV_of_sT, sT_tr))
-      sT_tr = MIN(MAX(MAX(state%tr_sbar(i - 1) + 2.3_r8 * state%tr_sstd(i - 1), &
-                          state%tr_sbar(i)     + 2.3_r8 * state%tr_sstd(i)), 0.0_r8), 1.0_r8)
-      sv_isl_hi = MAX(sv_isl_hi, eval_1d_uniform(nhist, sV_of_sT, sT_tr))
-      isl_sstd_max = MAX(isl_sstd_max, state%tr_sstd(i - 1), state%tr_sstd(i))
-      isl_cnt = isl_cnt + 1
-      in_isl = .TRUE.
-    ELSE IF(in_isl)THEN
-      IF(isl_cnt >= 2 .AND. isl_sstd_max > 0.005_r8 .AND. &
-         sv_isl_hi > sv_isl_lo + 0.008_r8 .AND. sv_isl_lo > s_cmin)THEN
-        DO k = 0, nv
-          sv_k = REAL(k, r8) * ds_v
-          IF(sv_k >= sv_isl_lo - 0.025_r8 .AND. sv_k <= sv_isl_hi + 0.025_r8)THEN
-            IF(sv_k >= sv_isl_lo .AND. sv_k <= sv_isl_hi)THEN
-              w_isl = 0.0_r8
-            ELSE IF(sv_k < sv_isl_lo)THEN
-              w_isl = smoothstep5((sv_isl_lo - sv_k) / 0.025_r8)
-            ELSE
-              w_isl = smoothstep5((sv_k - sv_isl_hi) / 0.025_r8)
-            END IF
-            w_nest(k) = w_nest(k) * w_isl
-          END IF
-        END DO
-        IF(oft_env%head_proc)WRITE(*,'(4X,A,F6.3,A,F6.3,A,F7.4,A,I3,A,F6.4)') &
-          'GradMask IslandGate: zeroed w_nest on s_V=[', sv_isl_lo, ',', sv_isl_hi, &
-          ']  iota=', state%tr_iota(i - 1), '  cnt=', isl_cnt, '  sstd_max=', isl_sstd_max
-      END IF
-      in_isl = .FALSE.; isl_cnt = 0; isl_sstd_max = 0.0_r8
-      sv_isl_lo = 1.0_r8; sv_isl_hi = 0.0_r8
-    END IF
-  END DO
-END IF
-!--- Evaluate reference pressure p_ref(s_V) and integrate masked gradient inward from p(1)=0
-DO k = 0, nv
-  sv_k = REAL(k, r8) * ds_v
-  IF(spec%use_ext_p)THEN
-    p_ref(k) = MAX(eval_1d_uniform(state%ns, state%p_ext, sv_k), 0.0_r8)
-  ELSE
-    CALL equil_eval_profile(spec, sv_k, Te, Ti, ne, ni, dTe, dTi, dne, dni, p_val, dp_val)
-    p_ref(k) = MAX(p_val, 0.0_r8)
-  END IF
-END DO
-dp_ref(0) = (p_ref(1) - p_ref(0)) / ds_v
-DO k = 1, nv - 1
-  dp_ref(k) = (p_ref(k + 1) - p_ref(k - 1)) / (2.0_r8 * ds_v)
-END DO
-dp_ref(nv) = (p_ref(nv) - p_ref(nv - 1)) / ds_v
-!--- Enforce local Lipschitz no-amplification bound |d(p_eff/p0)/dT_norm| <= 1 in outer stochastic transition
-IF(q_env > 0.0_r8 .AND. p_ref(0) > 1.0d-12)THEN
-  DO k = 1, nv - 1
-    sv_k = REAL(k, r8) * ds_v
-    IF(sv_k >= 0.52_r8)THEN
-      a3 = f_nest(k) / MAX(sv_k, 1.0d-4)  ! |dT_norm / ds_V|
-      b3 = ABS(dp_ref(k)) / p_ref(0)       ! |d(p_ref/p0) / ds_V|
-      IF(b3 > 1.0d-12)w_nest(k) = MIN(w_nest(k), 0.75_r8 * a3 / b3)
-    END IF
-  END DO
-END IF
-p_eff(nv) = 0.0_r8
-DO k = nv - 1, 0, -1
-  p_eff(k) = p_eff(k + 1) - 0.5_r8 * (w_nest(k)*dp_ref(k) + w_nest(k + 1)*dp_ref(k + 1)) * ds_v
-  IF(p_eff(k) < 0.0_r8)p_eff(k) = 0.0_r8
-END DO
-p_scale_gm = 1.0_r8
-IF(do_hold_p0 .AND. p_eff(0) > 1.0d-12 .AND. p_ref(0) > 1.0d-12)THEN
-  ! Cap rescale factor to prevent positive-feedback core-gradient runaway when edge/islands flatten
-  p_scale_gm = MIN(p_ref(0) / p_eff(0), 1.45_r8)
-  p_eff = p_eff * p_scale_gm
-END IF
-!--- Optional 1D diagnostic profile dump (s_V, T_norm, f_nest, f_env, w_nest, p_ref, p_eff)
-IF(PRESENT(diag_file))THEN
-  IF(LEN_TRIM(diag_file) > 0 .AND. oft_env%head_proc)THEN
-    OPEN(NEWUNIT=io_u, FILE=TRIM(diag_file), STATUS='REPLACE')
-    WRITE(io_u, '(A,F10.5,A,F8.4,A,F6.2,A,F6.3)') '# GradMask M8.2 diag: f_ref=', f_ref, &
-      ' f_crit=', f_crit, ' env_q=', q_env, ' env_hw=', hw_sv
-    WRITE(io_u, '(A)') '# s_V  T_norm  f_nest  f_env  w_nest  p_ref[Pa]  p_eff[Pa]'
-    DO k = 0, nv
-      sv_k = REAL(k, r8) * ds_v
-      WRITE(io_u, '(7ES16.7)') sv_k, T_of_sV(k), f_nest(k), f_env(k), w_nest(k), p_ref(k), p_eff(k)
-    END DO
-    CLOSE(io_u)
-  END IF
-END IF
-!--- Map p_eff(s_V(s_T)) onto fine 8192-bin s_T table and L2-project onto Lagrange FE
-DO b = 0, nhist
-  p_of_sT(b) = MAX(eval_1d_uniform(nv, p_eff, sV_of_sT(b)), 0.0_r8)
-END DO
-interp_obj%u => T_vec
-interp_obj%T_max = T_max
-interp_obj%T_wall = T_wall
-interp_obj%spec = spec
-interp_obj%mode = 3
-interp_obj%ns = nhist
-interp_obj%s_lcfs = 1.0_r8
-interp_obj%p_grid => p_of_sT
-CALL interp_obj%setup(lag_rep)
-CALL equil_l2_project(lag_rep, interp_obj, p_vec)
-CALL interp_obj%delete()
-IF(oft_env%head_proc)WRITE(*,'(4X,A,F7.4,A,F6.3,A,F6.3,A,4F6.3)') &
-  'GradMask: f_ref=', f_ref, '  s_stoch=', s_stoch, '  p0/p_ref=', p_eff(0)/MAX(p_ref(0), 1.0d-30), &
-  '  w(0.25,0.50,0.65,0.80)=', w_nest(100), w_nest(200), w_nest(260), w_nest(320)
-DEALLOCATE(h_loc, h_glob, sV_of_sT, p_of_sT, T_of_sV, f_nest, f_med3, f_env, w_nest, p_ref, dp_ref, p_eff)
-DEBUG_STACK_POP
-END SUBROUTINE equil_project_grad_masked_p
 END MODULE xmhd_equil_diag
