@@ -45,7 +45,7 @@ USE oft_native_la, ONLY: oft_native_matrix, oft_native_submatrix, native_matrix_
   native_pattern_ilu_sched, oft_native_dense_matrix, oft_native_dense_cmatrix, oft_native_vector
 USE oft_native_kernels_dev, ONLY: nkd_norm_inf, nkd_set
 USE oft_native_kernels_dev_lu, ONLY: nkd_lu_rhs, nkd_lu_sol
-USE oft_gpu_lib, ONLY: gpu_dense_factor, gpu_chol_factor, gpu_chol_inverse, gpu_lu_factor, gpu_lu_solve, gpu_lib_error
+USE oft_gpu_lib, ONLY: gpu_chol_factor, gpu_chol_inverse, gpu_lu_factor, gpu_lu_solve, gpu_lib_error
 USE oft_native_kernels, ONLY: nk_ilu0_factor, nk_ilu0_solve, nk_ilu0_sched_values, &
   native_ilu_sched, native_ilu_sched_build, native_ilu_sched_free, native_ilu_sched_stats, &
   native_ilu_sched_active
@@ -4701,8 +4701,7 @@ END SUBROUTINE lapack_cholesky_real4
 !!
 !! Runs on the GPU if `mat%offload` is set and offload is enabled for matrices of this size (see
 !! @ref oft_device::oft_dev_use "oft_dev_use"), and leaves the inverse there. Otherwise uses
-!! @ref lapack_cholesky. This includes backends without dense factorizations (`amd`, see
-!! @ref oft_gpu_lib::gpu_dense_factor "gpu_dense_factor"), where the inverse is moved to the GPU by the first product.
+!! @ref lapack_cholesky.
 !---------------------------------------------------------------------------------
 SUBROUTINE native_dense_cholesky_inv(mat,error)
 CLASS(oft_native_dense_matrix), INTENT(inout) :: mat !< Matrix, replaced by its full inverse (only the upper triangle is used)
@@ -4712,7 +4711,7 @@ REAL(r8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: vals
 TYPE(oft_timer) :: stimer
 DEBUG_STACK_PUSH
 IF(mat%nr/=mat%nc)CALL oft_abort('Matrix is not square','native_dense_cholesky_inv',__FILE__)
-IF(gpu_dense_factor.AND.mat%offload.AND.(mat%nr>0).AND.oft_dev_use(mat%nr))THEN
+IF(mat%offload.AND.(mat%nr>0).AND.oft_dev_use(mat%nr))THEN
   IF(oft_env%pm)THEN
     WRITE(*,*)'Inverting real matrix (GPU)'
     CALL stimer%tick
@@ -4749,7 +4748,7 @@ INTEGER(i8), ALLOCATABLE, DIMENSION(:) :: ipiv8
 COMPLEX(c8), POINTER, CONTIGUOUS, DIMENSION(:,:) :: vals
 DEBUG_STACK_PUSH
 IF(mat%nr/=mat%nc)CALL oft_abort('Matrix is not square','native_dense_lu_solve',__FILE__)
-IF(gpu_dense_factor.AND.mat%offload.AND.(mat%nr>0).AND.oft_dev_use(mat%nr))THEN
+IF(mat%offload.AND.(mat%nr>0).AND.oft_dev_use(mat%nr))THEN
   ALLOCATE(ipiv8(mat%nr))
   CALL mat%borrow_device(vals,OFT_ACCESS_READWRITE)
   CALL gpu_lu_factor(mat%nr,vals,ipiv8,error)

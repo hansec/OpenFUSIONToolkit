@@ -3,10 +3,10 @@
 *
 * SPDX-License-Identifier: LGPL-3.0-only
 *------------------------------------------------------------------------------
-* AMD library interface for GPU offload: sparse products (rocSPARSE) and dense products
-* (rocBLAS). Provides the same functions as gpu_nvidia_bridge.c, except for dense factorizations, which
-* gpu_lib.F90 does on the CPU. Fortran interfaces are in gpu_lib.F90, which is the only caller, apart
-* from the functions at the end for STRUMPACK (strumpack_bridge.cxx).
+* AMD library interface for GPU offload: sparse products (rocSPARSE), dense products (rocBLAS)
+* and dense factorizations (rocSOLVER). Provides the same functions as gpu_nvidia_bridge.c. Fortran
+* interfaces are in gpu_lib.F90, which is the only caller, apart from the functions at the end for
+* STRUMPACK (strumpack_bridge.cxx).
 *
 * All arrays are device addresses, unless noted. Every function waits for completion before
 * returning. Calls are serialized by the caller, as they share one set of library handles.
@@ -18,10 +18,12 @@
 #include <hip/hip_runtime_api.h>
 #include <rocsparse/rocsparse.h>
 #include <rocblas/rocblas.h>
+#include <rocsolver/rocsolver.h>
 
 /* Return values, translated to messages by `gpu_lib_error` in gpu_lib.F90 */
 #define INFO_OK 0
 #define INFO_NO_MEMORY 2
+#define INFO_SINGULAR 3
 #define INFO_FAILED 4
 
 #define TRY(call) do { const int ierr_ = (call); if ( ierr_ != INFO_OK ) return ierr_; } while (0)
@@ -246,6 +248,92 @@ int oft_gpu_dense_mult_c(int device, int cmat, int cvec, int trans, int nr, int 
     }
     if ( !ierr ) ierr = finish("dense product");
     return ierr;
+}
+
+/*-----------------------------------------------------------------------------
+* Dense factorizations (upper triangle for Cholesky)
+*----------------------------------------------------------------------------*/
+
+enum { FACTOR, SOLVE, INVERSE };
+
+static size_t max_work = 0; /* Largest device work space used so far in bytes */
+
+static int solver_error(rocblas_status err, const char *what) {
+    if ( err == rocblas_status_success ) return INFO_OK;
+    fprintf(stderr, "rocSOLVER: %s failed: %s\n", what, rocblas_status_to_string(err));
+    return err == rocblas_status_memory_error ? INFO_NO_MEMORY : INFO_FAILED;
+}
+
+/* Call one rocSOLVER function, with LU factors if there are pivots, otherwise with Cholesky factors. The
+*  inverse has no variant with 64-bit integers */
+static rocblas_status solver_call(rocblas_handle h, int op, int cmplx, int n, int nrhs, void *a, int64_t *ipiv,
+                                  void *b, int64_t *info) {
+    const rocblas_fill uplo = rocblas_fill_upper;
+    const rocblas_operation trans = rocblas_operation_none;
+    if ( op == FACTOR && ipiv )
+        return cmplx ? rocsolver_zgetrf_64(h, n, n, a, n, ipiv, info) : rocsolver_dgetrf_64(h, n, n, a, n, ipiv, info);
+    if ( op == FACTOR )
+        return cmplx ? rocsolver_zpotrf_64(h, uplo, n, a, n, info) : rocsolver_dpotrf_64(h, uplo, n, a, n, info);
+    if ( op == SOLVE && ipiv )
+        return cmplx ? rocsolver_zgetrs_64(h, trans, n, nrhs, a, n, ipiv, b, n)
+                     : rocsolver_dgetrs_64(h, trans, n, nrhs, a, n, ipiv, b, n);
+    if ( op == SOLVE )
+        return cmplx ? rocsolver_zpotrs_64(h, uplo, n, nrhs, a, n, b, n) : rocsolver_dpotrs_64(h, uplo, n, nrhs, a, n, b, n);
+    return cmplx ? rocsolver_zpotri(h, uplo, n, a, n, (rocblas_int *)info)
+                 : rocsolver_dpotri(h, uplo, n, a, n, (rocblas_int *)info);
+}
+
+/* Run one rocSOLVER function and wait for completion. Uses a separate library handle with its own work space, as
+*  this can be as large as the matrix and handles keep it otherwise */
+static int solver_run(int device, int op, int cmplx, int n, int nrhs, void *a, int64_t *ipiv, void *b,
+                      const char *what) {
+    const size_t offset = 256; /* Space for the return value at the start of the work space */
+    rocblas_handle h = NULL;
+    rocblas_status err;
+    size_t nbytes = 0;
+    char *work = NULL;
+    int64_t info = 0; /* The inverse only sets the lower half, which comes first */
+    int ierr;
+    TRY( setup(device) );
+    TRY( solver_error(rocblas_create_handle(&h), "setup") );
+    ierr = solver_error(rocblas_start_device_memory_size_query(h), what);
+    if ( !ierr ) {
+        err = solver_call(h, op, cmplx, n, nrhs, a, ipiv, b, (int64_t *)a);
+        if ( err == rocblas_status_size_increased || err == rocblas_status_size_unchanged ) err = rocblas_status_success;
+        ierr = solver_error(err, what);
+    }
+    if ( !ierr ) ierr = solver_error(rocblas_stop_device_memory_size_query(h, &nbytes), what);
+    if ( !ierr ) ierr = hip_error(hipMalloc((void **)&work, nbytes + offset), "work space allocation");
+    if ( !ierr && nbytes + offset > max_work ) max_work = nbytes + offset;
+    if ( !ierr ) ierr = hip_error(hipMemset(work, 0, offset), "work space setup");
+    if ( !ierr && nbytes > 0 ) ierr = solver_error(rocblas_set_workspace(h, work + offset, nbytes), "work space setup");
+    if ( !ierr ) ierr = solver_error(solver_call(h, op, cmplx, n, nrhs, a, ipiv, b, (int64_t *)work), what);
+    if ( !ierr ) ierr = finish(what);
+    if ( !ierr ) ierr = hip_error(hipMemcpy(&info, work, sizeof(info), hipMemcpyDeviceToHost), what);
+    rocblas_destroy_handle(h);
+    if ( work ) hipFree(work);
+    if ( ierr ) return ierr;
+    return info > 0 ? INFO_SINGULAR : INFO_OK;
+}
+
+/* Factor an n by n matrix in place, with LU if there are pivots, otherwise with Cholesky */
+int oft_gpu_factor_c(int device, int cmplx, int n, void *a, int64_t *ipiv) {
+    return solver_run(device, FACTOR, cmplx, n, 0, a, ipiv, NULL, ipiv ? "LU factorization" : "Cholesky factorization");
+}
+
+/* Solve A*X = B in place with factors from oft_gpu_factor_c */
+int oft_gpu_solve_c(int device, int cmplx, int n, int nrhs, const void *a, const int64_t *ipiv, void *b) {
+    return solver_run(device, SOLVE, cmplx, n, nrhs, (void *)a, (int64_t *)ipiv, b, ipiv ? "LU solve" : "Cholesky solve");
+}
+
+/* Replace a Cholesky factor by the upper triangle of the inverse */
+int oft_gpu_chol_inverse_c(int device, int cmplx, int n, void *a) {
+    return solver_run(device, INVERSE, cmplx, n, 0, a, NULL, NULL, "inverse from Cholesky factor");
+}
+
+/* Largest device work space used by the functions above in bytes */
+int64_t oft_gpu_max_work_c(void) {
+    return (int64_t)max_work;
 }
 
 /* Memory available to new host allocations in bytes if the GPU uses the same memory (-1 if it has its own) */

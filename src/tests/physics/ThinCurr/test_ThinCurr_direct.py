@@ -178,18 +178,14 @@ def test_direct_td(direct_results, irun):
 
 @pytest.mark.coverage
 def test_direct_gpu_memory(direct_results):
-    '''Each frequency-response (except with the `amd` backend) and time-dependent run uses the GPU only if offload is
-    enabled, and leaves no memory allocated there'''
+    '''Each frequency-response and time-dependent run uses the GPU only if offload is enabled, and leaves no memory
+    allocated there'''
     stats, nbytes = np.array(direct_results['gpu_stats']), direct_results['L'].nbytes
     assert np.all(stats[:, 0] == 0)
     uploads = np.diff(stats[:, 1])
     if direct_results['use_gpu']:
         # At least one dense matrix for each frequency response (complex), and two for each time-dependent run
-        assert np.all(uploads[3:] >= 2*nbytes)
-        if oft_testing.gpu_backend() == 'amd':
-            assert np.all(uploads[:3] == 0)  # Factorizations use the CPU
-        else:
-            assert np.all(uploads[:3] >= 2*nbytes)
+        assert np.all(uploads >= 2*nbytes)
     else:
         assert np.all(stats == 0)
 

@@ -1092,7 +1092,6 @@ SUBROUTINE test_dense_factor()
 INTEGER(i4), PARAMETER :: n=30,nrhs=2
 INTEGER(i4) :: i,j,im,idev,ierr,nmove(2)
 CHARACTER(LEN=60) :: msg
-LOGICAL :: on_dev
 VT :: s(n,n),x(n,nrhs),b(n,nrhs)
 VT, POINTER, CONTIGUOUS :: vals(:,:),vv(:),vw(:)
 TYPE(DNAT), TARGET :: a,r
@@ -1134,23 +1133,16 @@ DO idev=0,MERGE(2,0,oft_env%use_gpu) ! On the host, on the device, and on the ho
     CALL check(ierr==0,TRIM(msg)//' (error)')
 #endif
     !---Only stale values are moved, to the side where the work is done
-    on_dev=(idev==1).AND.gpu_dense_factor
     nmove=0
-    IF(on_dev.AND.((im==0).OR.(im==3)))nmove(1)=1
-    IF((.NOT.on_dev).AND.(im==1))nmove(2)=1
+    IF((idev==1).AND.((im==0).OR.(im==3)))nmove(1)=1
+    IF((idev/=1).AND.(im==1))nmove(2)=1
     CALL check_transfers(nmove(1),nmove(2),TRIM(msg))
 #ifdef TEST_COMPLEX
     CALL check(MAXVAL(ABS(MATMUL(s,x)-b))<=1.d-11*MAXVAL(ABS(b)),TRIM(msg)//' (solution)')
     CALL a%delete_device
 #else
-    !---Product with the inverse, where it was computed or on the device. It is moved at most once
+    !---Product with the inverse, where it was computed
     CALL a%apply(v,w)
-    IF(idev==1)THEN
-      CALL oft_dev_reset_stats
-      CALL a%borrow_device(vals,OFT_ACCESS_READ)
-      CALL a%release_device(vals,OFT_ACCESS_READ)
-      CALL check_transfers(0,0,TRIM(msg)//' (inverse on the device)')
-    END IF
     CALL r%apply(w,wr)
     DO i=1,3 ! With and without a device copy
       CALL a%borrow_vals(vals,OFT_ACCESS_READ)

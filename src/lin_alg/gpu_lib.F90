@@ -14,13 +14,8 @@
 !! | Backend | Libraries |
 !! |---------|-----------|
 !! | `nvidia` | cuSPARSE, cuBLAS and cuSOLVER, through `gpu_nvidia_bridge.c` |
-!! | `amd` | rocSPARSE and rocBLAS, through `gpu_amd_bridge.c`. Factorizations use LAPACK on the CPU |
+!! | `amd` | rocSPARSE, rocBLAS and rocSOLVER, through `gpu_amd_bridge.c` |
 !! | `shadow` | The same operations on the CPU |
-!!
-!! Backends without GPU factorizations (@ref gpu_dense_factor is `.FALSE.`) copy matrices that are on the
-!! device to the host and back for each step, so it is better to do all steps with LAPACK on host arrays, as
-!! @ref oft_lu does. To add GPU factorizations to a backend, define `GPU_DENSE_FACTOR` for it below and
-!! provide the functions `oft_gpu_factor_c` to `oft_gpu_max_work_c` in its bridge.
 !!
 !! Functions return an error flag, which @ref gpu_lib_error converts to a message.
 !!
@@ -37,17 +32,8 @@ USE omp_lib, ONLY: omp_get_default_device
 #endif
 USE oft_local, ONLY: i4, i8, r8, c8
 USE oft_native_kernels_dev, ONLY: nkd_csr_matvec, nkd_dense_mirror, nkd_dense_identity
-!---Backends with factorizations of dense matrices on the GPU
-#if defined(OFT_GPU_NVIDIA)
-#define GPU_DENSE_FACTOR
-#endif
 IMPLICIT NONE
 PRIVATE
-#if defined(OFT_GPU_OFFLOAD) && !defined(GPU_DENSE_FACTOR)
-LOGICAL, PARAMETER, PUBLIC :: gpu_dense_factor = .FALSE. !< Can dense matrices be factored where the device copy is?
-#else
-LOGICAL, PARAMETER, PUBLIC :: gpu_dense_factor = .TRUE. !< Can dense matrices be factored where the device copy is?
-#endif
 !---------------------------------------------------------------------------------
 !> Library data for products with one CSR matrix
 !!
@@ -187,7 +173,6 @@ INTERFACE
     INTEGER(c_int), VALUE, INTENT(in) :: device !< Device number
     INTEGER(c_int64_t) :: nbytes !< Size in bytes (-1 if unknown)
   END FUNCTION oft_gpu_free_memory_c
-#ifdef GPU_DENSE_FACTOR
 !------------------------------------------------------------------------------
 !> Factor a dense matrix in place
 !------------------------------------------------------------------------------
@@ -232,7 +217,6 @@ INTERFACE
     IMPORT c_int64_t
     INTEGER(c_int64_t) :: nbytes !< Size in bytes
   END FUNCTION oft_gpu_max_work_c
-#endif
 END INTERFACE
 #endif
 PUBLIC gpu_lib_error, gpu_csr_matvec, gpu_csr_free, gpu_dense_mult
@@ -498,7 +482,7 @@ END SUBROUTINE dense_mult_cc
 !---------------------------------------------------------------------------------
 FUNCTION gpu_max_work() RESULT(nbytes)
 INTEGER(i8) :: nbytes !< Size in bytes
-#ifdef GPU_DENSE_FACTOR
+#ifdef OFT_GPU_OFFLOAD
 nbytes=oft_gpu_max_work_c()
 #else
 nbytes=0
@@ -518,7 +502,7 @@ nbytes=oft_gpu_free_memory_c(omp_get_default_device())
 nbytes=-1
 #endif
 END FUNCTION gpu_free_memory
-#ifndef GPU_DENSE_FACTOR
+#ifndef OFT_GPU_OFFLOAD
 !---------------------------------------------------------------------------------
 !> Convert the return value of a LAPACK function to an error flag of this module
 !---------------------------------------------------------------------------------
@@ -537,7 +521,7 @@ SUBROUTINE chol_factor_r(n,a,ierr)
 INTEGER(i4), INTENT(in) :: n !< Size of matrix
 REAL(r8), TARGET, INTENT(inout) :: a(n,n) !< Matrix, replaced by its factor (only the upper triangle is used) [n,n]
 INTEGER(i4), INTENT(out) :: ierr !< Error flag
-#ifdef GPU_DENSE_FACTOR
+#ifdef OFT_GPU_OFFLOAD
 !$omp target data map(tofrom: a)
 !$omp target data use_device_addr(a)
 !$omp critical (oft_gpu_lib_call)
@@ -546,13 +530,7 @@ ierr=oft_gpu_factor_c(omp_get_default_device(),0,n,C_LOC(a),c_null_ptr)
 !$omp end target data
 !$omp end target data
 #else
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update from(a)
-#endif
 CALL dpotrf('U',n,a,n,ierr)
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update to(a)
-#endif
 ierr=lapack_error(ierr)
 #endif
 END SUBROUTINE chol_factor_r
@@ -565,7 +543,7 @@ INTEGER(i4), INTENT(in) :: nrhs !< Number of right hand sides
 REAL(r8), TARGET, INTENT(in) :: a(n,n) !< Factor from @ref gpu_chol_factor [n,n]
 REAL(r8), TARGET, INTENT(inout) :: b(n,nrhs) !< Right hand sides, replaced by the solutions [n,nrhs]
 INTEGER(i4), INTENT(out) :: ierr !< Error flag
-#ifdef GPU_DENSE_FACTOR
+#ifdef OFT_GPU_OFFLOAD
 !$omp target data map(to: a) map(tofrom: b)
 !$omp target data use_device_addr(a,b)
 !$omp critical (oft_gpu_lib_call)
@@ -574,13 +552,7 @@ ierr=oft_gpu_solve_c(omp_get_default_device(),0,n,nrhs,C_LOC(a),c_null_ptr,C_LOC
 !$omp end target data
 !$omp end target data
 #else
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update from(a,b)
-#endif
 CALL dpotrs('U',n,nrhs,a,n,b,n,ierr)
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update to(b)
-#endif
 ierr=lapack_error(ierr)
 #endif
 END SUBROUTINE chol_solve_r
@@ -591,7 +563,7 @@ SUBROUTINE chol_inverse_r(n,a,ierr)
 INTEGER(i4), INTENT(in) :: n !< Size of matrix
 REAL(r8), TARGET, INTENT(inout) :: a(n,n) !< Factor from @ref gpu_chol_factor, replaced by the full inverse [n,n]
 INTEGER(i4), INTENT(out) :: ierr !< Error flag
-#ifdef GPU_DENSE_FACTOR
+#ifdef OFT_GPU_OFFLOAD
 !$omp target data map(tofrom: a)
 !$omp target data use_device_addr(a)
 !$omp critical (oft_gpu_lib_call)
@@ -601,13 +573,7 @@ ierr=oft_gpu_chol_inverse_c(omp_get_default_device(),0,n,C_LOC(a))
 IF(ierr==0)CALL nkd_dense_mirror(n,a)
 !$omp end target data
 #else
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update from(a)
-#endif
 CALL dpotri('U',n,a,n,ierr)
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update to(a)
-#endif
 ierr=lapack_error(ierr)
 IF(ierr==0)CALL nkd_dense_mirror(n,a)
 #endif
@@ -620,10 +586,10 @@ INTEGER(i4), INTENT(in) :: n !< Size of matrix
 REAL(r8), TARGET, INTENT(inout) :: a(n,n) !< Matrix, replaced by its factors [n,n]
 INTEGER(i8), TARGET, INTENT(inout) :: ipiv(n) !< Pivots (8-byte integers, as used by the libraries) [n]
 INTEGER(i4), INTENT(out) :: ierr !< Error flag
-#ifndef GPU_DENSE_FACTOR
+#ifndef OFT_GPU_OFFLOAD
 INTEGER(i4), ALLOCATABLE :: piv(:)
 #endif
-#ifdef GPU_DENSE_FACTOR
+#ifdef OFT_GPU_OFFLOAD
 !$omp target data map(tofrom: a) map(from: ipiv)
 !$omp target data use_device_addr(a,ipiv)
 !$omp critical (oft_gpu_lib_call)
@@ -633,14 +599,8 @@ ierr=oft_gpu_factor_c(omp_get_default_device(),0,n,C_LOC(a),C_LOC(ipiv))
 !$omp end target data
 #else
 ALLOCATE(piv(n))
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update from(a)
-#endif
 CALL dgetrf(n,n,a,n,piv,ierr)
 ipiv=piv
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update to(a,ipiv)
-#endif
 DEALLOCATE(piv)
 ierr=lapack_error(ierr)
 #endif
@@ -655,7 +615,7 @@ REAL(r8), TARGET, INTENT(in) :: a(n,n) !< Factors from @ref gpu_lu_factor [n,n]
 INTEGER(i8), TARGET, INTENT(in) :: ipiv(n) !< Pivots from @ref gpu_lu_factor [n]
 REAL(r8), TARGET, INTENT(inout) :: b(n,nrhs) !< Right hand sides, replaced by the solutions [n,nrhs]
 INTEGER(i4), INTENT(out) :: ierr !< Error flag
-#ifdef GPU_DENSE_FACTOR
+#ifdef OFT_GPU_OFFLOAD
 !$omp target data map(to: a,ipiv) map(tofrom: b)
 !$omp target data use_device_addr(a,ipiv,b)
 !$omp critical (oft_gpu_lib_call)
@@ -664,13 +624,7 @@ ierr=oft_gpu_solve_c(omp_get_default_device(),0,n,nrhs,C_LOC(a),C_LOC(ipiv),C_LO
 !$omp end target data
 !$omp end target data
 #else
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update from(a,ipiv,b)
-#endif
 CALL dgetrs('N',n,nrhs,a,n,INT(ipiv,i4),b,n,ierr)
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update to(b)
-#endif
 ierr=lapack_error(ierr)
 #endif
 END SUBROUTINE lu_solve_r
@@ -699,7 +653,7 @@ SUBROUTINE chol_factor_c(n,a,ierr)
 INTEGER(i4), INTENT(in) :: n !< Size of matrix
 COMPLEX(c8), TARGET, INTENT(inout) :: a(n,n) !< Matrix, replaced by its factor (only the upper triangle is used) [n,n]
 INTEGER(i4), INTENT(out) :: ierr !< Error flag
-#ifdef GPU_DENSE_FACTOR
+#ifdef OFT_GPU_OFFLOAD
 !$omp target data map(tofrom: a)
 !$omp target data use_device_addr(a)
 !$omp critical (oft_gpu_lib_call)
@@ -708,13 +662,7 @@ ierr=oft_gpu_factor_c(omp_get_default_device(),1,n,C_LOC(a),c_null_ptr)
 !$omp end target data
 !$omp end target data
 #else
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update from(a)
-#endif
 CALL zpotrf('U',n,a,n,ierr)
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update to(a)
-#endif
 ierr=lapack_error(ierr)
 #endif
 END SUBROUTINE chol_factor_c
@@ -727,7 +675,7 @@ INTEGER(i4), INTENT(in) :: nrhs !< Number of right hand sides
 COMPLEX(c8), TARGET, INTENT(in) :: a(n,n) !< Factor from @ref gpu_chol_factor [n,n]
 COMPLEX(c8), TARGET, INTENT(inout) :: b(n,nrhs) !< Right hand sides, replaced by the solutions [n,nrhs]
 INTEGER(i4), INTENT(out) :: ierr !< Error flag
-#ifdef GPU_DENSE_FACTOR
+#ifdef OFT_GPU_OFFLOAD
 !$omp target data map(to: a) map(tofrom: b)
 !$omp target data use_device_addr(a,b)
 !$omp critical (oft_gpu_lib_call)
@@ -736,13 +684,7 @@ ierr=oft_gpu_solve_c(omp_get_default_device(),1,n,nrhs,C_LOC(a),c_null_ptr,C_LOC
 !$omp end target data
 !$omp end target data
 #else
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update from(a,b)
-#endif
 CALL zpotrs('U',n,nrhs,a,n,b,n,ierr)
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update to(b)
-#endif
 ierr=lapack_error(ierr)
 #endif
 END SUBROUTINE chol_solve_c
@@ -753,7 +695,7 @@ SUBROUTINE chol_inverse_c(n,a,ierr)
 INTEGER(i4), INTENT(in) :: n !< Size of matrix
 COMPLEX(c8), TARGET, INTENT(inout) :: a(n,n) !< Factor from @ref gpu_chol_factor, replaced by the full inverse [n,n]
 INTEGER(i4), INTENT(out) :: ierr !< Error flag
-#ifdef GPU_DENSE_FACTOR
+#ifdef OFT_GPU_OFFLOAD
 !$omp target data map(tofrom: a)
 !$omp target data use_device_addr(a)
 !$omp critical (oft_gpu_lib_call)
@@ -763,13 +705,7 @@ ierr=oft_gpu_chol_inverse_c(omp_get_default_device(),1,n,C_LOC(a))
 IF(ierr==0)CALL nkd_dense_mirror(n,a)
 !$omp end target data
 #else
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update from(a)
-#endif
 CALL zpotri('U',n,a,n,ierr)
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update to(a)
-#endif
 ierr=lapack_error(ierr)
 IF(ierr==0)CALL nkd_dense_mirror(n,a)
 #endif
@@ -782,10 +718,10 @@ INTEGER(i4), INTENT(in) :: n !< Size of matrix
 COMPLEX(c8), TARGET, INTENT(inout) :: a(n,n) !< Matrix, replaced by its factors [n,n]
 INTEGER(i8), TARGET, INTENT(inout) :: ipiv(n) !< Pivots (8-byte integers, as used by the libraries) [n]
 INTEGER(i4), INTENT(out) :: ierr !< Error flag
-#ifndef GPU_DENSE_FACTOR
+#ifndef OFT_GPU_OFFLOAD
 INTEGER(i4), ALLOCATABLE :: piv(:)
 #endif
-#ifdef GPU_DENSE_FACTOR
+#ifdef OFT_GPU_OFFLOAD
 !$omp target data map(tofrom: a) map(from: ipiv)
 !$omp target data use_device_addr(a,ipiv)
 !$omp critical (oft_gpu_lib_call)
@@ -795,14 +731,8 @@ ierr=oft_gpu_factor_c(omp_get_default_device(),1,n,C_LOC(a),C_LOC(ipiv))
 !$omp end target data
 #else
 ALLOCATE(piv(n))
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update from(a)
-#endif
 CALL zgetrf(n,n,a,n,piv,ierr)
 ipiv=piv
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update to(a,ipiv)
-#endif
 DEALLOCATE(piv)
 ierr=lapack_error(ierr)
 #endif
@@ -817,7 +747,7 @@ COMPLEX(c8), TARGET, INTENT(in) :: a(n,n) !< Factors from @ref gpu_lu_factor [n,
 INTEGER(i8), TARGET, INTENT(in) :: ipiv(n) !< Pivots from @ref gpu_lu_factor [n]
 COMPLEX(c8), TARGET, INTENT(inout) :: b(n,nrhs) !< Right hand sides, replaced by the solutions [n,nrhs]
 INTEGER(i4), INTENT(out) :: ierr !< Error flag
-#ifdef GPU_DENSE_FACTOR
+#ifdef OFT_GPU_OFFLOAD
 !$omp target data map(to: a,ipiv) map(tofrom: b)
 !$omp target data use_device_addr(a,ipiv,b)
 !$omp critical (oft_gpu_lib_call)
@@ -826,13 +756,7 @@ ierr=oft_gpu_solve_c(omp_get_default_device(),1,n,nrhs,C_LOC(a),C_LOC(ipiv),C_LO
 !$omp end target data
 !$omp end target data
 #else
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update from(a,ipiv,b)
-#endif
 CALL zgetrs('N',n,nrhs,a,n,INT(ipiv,i4),b,n,ierr)
-#ifdef OFT_GPU_OFFLOAD
-!$omp target update to(b)
-#endif
 ierr=lapack_error(ierr)
 #endif
 END SUBROUTINE lu_solve_c

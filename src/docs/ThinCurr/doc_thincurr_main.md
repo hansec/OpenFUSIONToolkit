@@ -391,6 +391,5 @@ preconditioner, which is about as large as the dense diagonal blocks, stays ther
 \f$ \textrm{L} \f$ matrix does not fit in the available GPU memory a warning is printed and the CPU is used for both. If only
 the preconditioner does not fit the CPU is used for it instead.
 
-Direct solvers (`direct=True`) do all dense linear algebra on the GPU in builds for NVIDIA GPUs. In builds for AMD GPUs
-factorizations use the CPU: the inverse for time-dependent runs is computed there and then moved to the GPU, which does
-the products of each time step, while frequency-response runs do not use the GPU.
+Direct solvers (`direct=True`) do all dense linear algebra on the GPU, where the matrices and the work space of the
+factorizations must fit in GPU memory.
