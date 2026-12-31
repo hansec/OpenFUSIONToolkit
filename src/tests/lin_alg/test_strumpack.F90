@@ -18,7 +18,8 @@
 !! Solver options are set directly or read from XML (`use_xml`), in which case
 !! the parsed options are also written to the results file.
 !!
-!! With offload enabled (`use_gpu` runtime option) factorizations use the GPU, if supported.
+!! With offload enabled (`use_gpu` runtime option) factorizations use the GPU, if supported and
+!! requested for the solver (`solver_gpu`).
 !! Small values on the diagonal (`diag`) without row permutation (`row_perm=F`) give inaccurate
 !! factors, for which a warning is expected.
 !!
@@ -42,8 +43,9 @@ REAL(r8) :: diag = 4.d0
 LOGICAL :: use_xml = .FALSE.
 LOGICAL :: row_perm = .TRUE.
 LOGICAL :: verbose = .FALSE.
+LOGICAL :: solver_gpu = .FALSE.
 NAMELIST/test_strumpack_options/nsize,comp_type,leaf_size,min_sep_size, &
-  comp_rel_tol,use_xml,diag,row_perm,verbose
+  comp_rel_tol,use_xml,diag,row_perm,verbose,solver_gpu
 !---Initialize enviroment
 CALL oft_init
 !---Read in options
@@ -92,6 +94,7 @@ ELSE
   linv%row_perm=row_perm
 #ifdef HAVE_STRUMPACK
   linv%strumpack_struct%verbose=verbose
+  IF(solver_gpu)linv%strumpack_struct%use_gpu=.TRUE. ! Otherwise keep the default
   linv%strumpack_struct%comp_type=comp_type
   linv%strumpack_struct%leaf_size=leaf_size
   linv%strumpack_struct%min_sep_size=min_sep_size

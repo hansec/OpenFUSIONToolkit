@@ -30,6 +30,7 @@ oft_in_template = """
  diag={7}
  row_perm={8}
  verbose={6}
+ solver_gpu={9}
 /
 """
 
@@ -43,7 +44,7 @@ xml_template = """
       <comp_rel_tol>{1}</comp_rel_tol>
       <leaf_size>{2}</leaf_size>
       <min_sep_size>{3}</min_sep_size>
-      <use_gpu>F</use_gpu>
+      <use_gpu>T</use_gpu>
     </strumpack>
   </solver>
 </oft>
@@ -51,7 +52,7 @@ xml_template = """
 
 # Common setup function and process handling
 def strumpack_setup(nsize, comp_type, leaf_size=-1, min_sep_size=-1, comp_rel_tol=-1.0, xml_comp_type=None,
-                    use_gpu=False, diag=4.0, row_perm=True):
+                    use_gpu=False, solver_gpu=True, diag=4.0, row_perm=True):
     os.chdir(test_dir)
     use_xml = 'F'
     command = "./test_strumpack"
@@ -62,7 +63,8 @@ def strumpack_setup(nsize, comp_type, leaf_size=-1, min_sep_size=-1, comp_rel_to
             fid.write(xml_template.format(xml_comp_type, comp_rel_tol, leaf_size, min_sep_size))
     with open('oft.in','w+') as fid:
         fid.write(oft_in_template.format(nsize, comp_type, leaf_size, min_sep_size, comp_rel_tol, use_xml,
-                                         'T' if use_gpu else 'F', diag, 'T' if row_perm else 'F'))
+                                         'T' if use_gpu else 'F', diag, 'T' if row_perm else 'F',
+                                         'T' if use_gpu and solver_gpu else 'F'))
     return run_OFT(command, 1, 60, return_stdout=use_gpu)
 
 def validate_result(max_error, xml_options=None):
@@ -101,19 +103,21 @@ def test_sparse(comp_type):
 @pytest.mark.parametrize("comp_type", (("none", 0), ("hss", 1), ("blr", 2)))
 def test_sparse_xml(comp_type):
     assert strumpack_setup(60, -1, leaf_size=16, min_sep_size=16, comp_rel_tol=1.E-10, xml_comp_type=comp_type[0])
-    assert validate_result(1.E-8, xml_options=[comp_type[1], 1.E-10, 16, 16, 'F'])
+    assert validate_result(1.E-8, xml_options=[comp_type[1], 1.E-10, 16, 16, 'T'])
 
-# Test runner for factorizations (and solves with MAGMA) on a GPU, which are not used with compression
+# Test runner for factorizations (and solves with MAGMA) on a GPU, which are only used if requested and
+# without compression
 @pytest.mark.coverage
 @pytest.mark.gpu
-@pytest.mark.parametrize("comp_type", (0, 2))
-def test_sparse_gpu(comp_type):
-    success, stdout = strumpack_setup(60, comp_type, leaf_size=16, min_sep_size=16, comp_rel_tol=1.E-10, use_gpu=True)
+@pytest.mark.parametrize("comp_type, solver_gpu", ((0, True), (2, True), (0, False)))
+def test_sparse_gpu(comp_type, solver_gpu):
+    success, stdout = strumpack_setup(60, comp_type, leaf_size=16, min_sep_size=16, comp_rel_tol=1.E-10, use_gpu=True,
+                                      solver_gpu=solver_gpu)
     assert success
     assert validate_result(1.E-8)
     # With MAGMA solves use the GPU too
     n_gpu = stdout.count('STRUMPACK factorization uses GPU') + stdout.count('STRUMPACK factorization and solves use GPU')
-    assert n_gpu == (4 if comp_type == 0 else 0)
+    assert n_gpu == (4 if comp_type == 0 and solver_gpu else 0)
     assert 'Solve is performed on CPU' not in stdout
 
 # Inaccurate solutions must be reported, and are avoided by the row permutation
