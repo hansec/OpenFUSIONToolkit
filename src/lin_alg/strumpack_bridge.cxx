@@ -29,8 +29,12 @@ using namespace strumpack;
 /* From gpu_amd_bridge.c */
 extern "C" int64_t oft_gpu_shared_free_c(int device);
 extern "C" int oft_gpu_select_c(int device);
-/* Only one factorization uses the GPU at a time. Each one uses up to 90 % of the memory that is free when it
-*  starts, so two at once can run out of memory, which STRUMPACK handles by ending the program */
+#ifdef STRUMPACK_USE_MAGMA
+/* From MAGMA, where STRUMPACK stores factors on the GPU and also uses it for solves */
+extern "C" int magma_init(void);
+#endif
+/* Only one factorization or solve uses the GPU at a time. Each factorization uses up to 90 % of the memory that is
+*  free when it starts, so two at once can run out of memory, which STRUMPACK handles by ending the program */
 static std::mutex gpu_mutex;
 #endif
 
@@ -57,7 +61,8 @@ struct factors_t {
     std::unique_ptr<SparseSolver<double,int>> sp;
     int n = 0;
     int nnz = 0;
-    bool on_gpu = false; /* Do factorizations use the GPU? */
+    bool on_gpu = false; /* Do factorizations (and solves with MAGMA) use the GPU? */
+    double gpu_held = 0.0; /* Bytes used by existing factors on the GPU, freed before the next factorization */
     bool check = false;  /* Check the residual of the next solve? */
     options_t opts = {};
 };
@@ -102,6 +107,7 @@ static bool setup_solver(factors_t *f, const options_t& o, bool gpu) {
     f->sp.reset(new SparseSolver<double,int>(o.verbose != 0));
     apply_options(f->sp->options(), o, comp);
     f->on_gpu = false;
+    f->gpu_held = 0.0;
 #ifdef HAVE_STRUMPACK_GPU
     if ( gpu ) { /* Must be known when the frontal matrices are created */
         f->sp->options().enable_gpu();
@@ -114,18 +120,34 @@ static bool setup_solver(factors_t *f, const options_t& o, bool gpu) {
     return true;
 }
 
+#ifdef HAVE_STRUMPACK_GPU
+/* Exclusive use of the GPU. Not needed to free factors, which is safe during other work and for any active GPU */
+struct gpu_lock_t {
+    std::lock_guard<std::mutex> lock;
+    explicit gpu_lock_t(int gpu) : lock(gpu_mutex) {
+        if ( oft_gpu_select_c(gpu) != 0 ) throw std::runtime_error("GPU not available");
+#ifdef STRUMPACK_USE_MAGMA
+        static bool magma_ready = false; /* STRUMPACK does not initialize MAGMA */
+        if ( !magma_ready && magma_init() != 0 ) throw std::runtime_error("MAGMA initialization failed");
+        magma_ready = true;
+#endif
+    }
+};
+#endif
+
 /*
 * Is there enough memory to factor on the GPU? Call after reordering.
 *
 * If its memory is too small STRUMPACK factors in several parts, but it does not consider that some GPUs use
 * the memory of the host, which also needs space for the factors. Their size is a good estimate for the largest
-* amount on the GPU as well, so require it twice, and once more for work space.
+* amount on the GPU as well, so require it twice, and once more for work space. With MAGMA the factors are only
+* stored on the GPU, if they fit, but this is not known here.
 */
 static bool gpu_memory_ok(const factors_t& f) {
 #ifdef HAVE_STRUMPACK_GPU
     const int64_t avail = oft_gpu_shared_free_c(f.opts.gpu);
     const double need = 3.0*sizeof(double)*(double)f.sp->factor_nonzeros();
-    if ( avail < 0 || need <= (double)avail ) return true;
+    if ( avail < 0 || need <= (double)avail + f.gpu_held ) return true;
     std::cerr << "WARNING: Not enough memory for STRUMPACK factorization on the GPU, using the CPU instead ("
               << 1.e-9*need << " GB needed, " << 1.e-9*(double)avail << " GB available)" << std::endl;
 #else
@@ -134,15 +156,20 @@ static bool gpu_memory_ok(const factors_t& f) {
     return false;
 }
 
-/* Factor, one at a time on the GPU. Its use is disabled again after, as solves use the CPU and STRUMPACK prints
-*  a warning for each of them otherwise */
+/* Factor, one at a time on the GPU. Its use is disabled again after, as STRUMPACK prints a warning for each solve
+*  without MAGMA otherwise. With MAGMA the type of the factors selects where solves run, not this option */
 static ReturnCode factor(factors_t& f) {
     f.check = ( f.opts.comp_type <= 0 );
 #ifdef HAVE_STRUMPACK_GPU
     if ( f.on_gpu ) {
-        std::lock_guard<std::mutex> lock(gpu_mutex);
-        if ( oft_gpu_select_c(f.opts.gpu) != 0 ) throw std::runtime_error("GPU not available");
-        if ( f.opts.verbose ) std::cout << "# STRUMPACK factorization uses GPU " << f.opts.gpu << std::endl;
+        const gpu_lock_t lock(f.opts.gpu);
+#ifdef STRUMPACK_USE_MAGMA
+        f.gpu_held = sizeof(double)*(double)f.sp->factor_nonzeros();
+        if ( f.opts.verbose ) std::cout << "# STRUMPACK factorization and solves use GPU ";
+#else
+        if ( f.opts.verbose ) std::cout << "# STRUMPACK factorization uses GPU ";
+#endif
+        if ( f.opts.verbose ) std::cout << f.opts.gpu << std::endl;
         f.sp->options().enable_gpu();
         const ReturnCode ierr = f.sp->factor();
         f.sp->options().disable_gpu();
@@ -152,14 +179,27 @@ static ReturnCode factor(factors_t& f) {
     return f.sp->factor();
 }
 
+/* Solve, one at a time if the factors are on the GPU */
+static ReturnCode solve(factors_t& f, int nrhs, const double *b, double *x, int ld) {
+#if defined(HAVE_STRUMPACK_GPU) && defined(STRUMPACK_USE_MAGMA)
+    if ( f.on_gpu ) {
+        const gpu_lock_t lock(f.opts.gpu);
+        return f.sp->solve(nrhs, b, ld, x, ld);
+    }
+#endif
+    return f.sp->solve(nrhs, b, ld, x, ld);
+}
+
 /*
 * Warn if a solution is inaccurate (|b - A*x| relative to |A|*|x| + |b|, maximum norms). STRUMPACK only pivots
 * within each front and does not report large errors, which depend on the matrix and the row permutation.
+* Returns false if the solution is not finite, but the matrix and right-hand side are. STRUMPACK does not report
+* zero pivots in factorizations on the GPU.
 */
-static void check_residual(int n, const double *values, const int *colind, const int *rowptr,
+static bool check_residual(int n, const double *values, const int *colind, const int *rowptr,
                            const double *b, const double *x) {
     double anorm = 0.0, xnorm = 0.0, bnorm = 0.0, rnorm = 0.0;
-    bool finite = true;
+    bool finite = true, input_finite = true;
     for (int i = 0; i < n; ++i) {
         double asum = 0.0, r = b[i];
         for (int j = rowptr[i]; j < rowptr[i+1]; ++j) {
@@ -167,15 +207,17 @@ static void check_residual(int n, const double *values, const int *colind, const
             r -= values[j]*x[colind[j]];
         }
         finite = finite && std::isfinite(r);
+        input_finite = input_finite && std::isfinite(asum) && std::isfinite(b[i]);
         anorm = std::max(anorm, asum);
         xnorm = std::max(xnorm, std::abs(x[i]));
         bnorm = std::max(bnorm, std::abs(b[i]));
         rnorm = std::max(rnorm, std::abs(r));
     }
-    if ( finite && rnorm <= 1.e-8*(anorm*xnorm + bnorm) ) return;
+    if ( finite && rnorm <= 1.e-8*(anorm*xnorm + bnorm) ) return true;
     std::cerr << "WARNING: Inaccurate solution from STRUMPACK, relative residual = ";
     if ( finite ) std::cerr << rnorm/(anorm*xnorm + bnorm); else std::cerr << "NaN";
     std::cerr << " (try the other setting of \"row_perm\")" << std::endl;
+    return finite || !input_finite;
 }
 
 /*
@@ -243,8 +285,11 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
 *
 * gpu (input) int
 *      GPU for factorizations: device number, -1 -> use the CPU. Only without
-*      compression and if built for AMD GPUs (ignored otherwise). Solves always
-*      use the CPU, as STRUMPACK requires MAGMA to solve on the GPU.
+*      compression and if built for AMD GPUs (ignored otherwise). If STRUMPACK
+*      was built with MAGMA the factors stay on the GPU, which is then used for
+*      solves until the next factorization (value is ignored for solves). The
+*      CPU is used for solves without MAGMA, or if the factors do not fit in
+*      GPU memory (STRUMPACK prints a warning).
 *
 * f_factors (input/output) ptr*
 *      If iopt == 1, it is an output and contains the pointer pointing to
@@ -313,13 +358,13 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
             }
             /* Solve the system A*X=B, overwriting B with X (RHS copy required) */
             std::vector<double> rhs(b, b + (size_t)ldb*nrhs);
-            ReturnCode ierr = f->sp->solve(nrhs, rhs.data(), ldb, b, ldb);
+            ReturnCode ierr = solve(*f, nrhs, rhs.data(), b, ldb);
             if ( ierr != ReturnCode::SUCCESS ) {
                 std::cerr << "STRUMPACK solve failed: " << ierr << std::endl;
                 *info = 1;
             } else if ( f->check && nrhs > 0 ) { /* First solve with these factors */
                 f->check = false;
-                check_residual(n, values, colind, rowptr, rhs.data(), b);
+                if ( !check_residual(n, values, colind, rowptr, rhs.data(), b) && f->on_gpu ) *info = 1;
             }
         } else if ( iopt == 4 ) { /* Free storage */
             delete *f_factors;

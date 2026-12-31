@@ -103,7 +103,7 @@ def test_sparse_xml(comp_type):
     assert strumpack_setup(60, -1, leaf_size=16, min_sep_size=16, comp_rel_tol=1.E-10, xml_comp_type=comp_type[0])
     assert validate_result(1.E-8, xml_options=[comp_type[1], 1.E-10, 16, 16, 'F'])
 
-# Test runner for factorizations on a GPU, which are not used with compression
+# Test runner for factorizations (and solves with MAGMA) on a GPU, which are not used with compression
 @pytest.mark.coverage
 @pytest.mark.gpu
 @pytest.mark.parametrize("comp_type", (0, 2))
@@ -111,7 +111,10 @@ def test_sparse_gpu(comp_type):
     success, stdout = strumpack_setup(60, comp_type, leaf_size=16, min_sep_size=16, comp_rel_tol=1.E-10, use_gpu=True)
     assert success
     assert validate_result(1.E-8)
-    assert stdout.count('STRUMPACK factorization uses GPU') == (4 if comp_type == 0 else 0)
+    # With MAGMA solves use the GPU too
+    n_gpu = stdout.count('STRUMPACK factorization uses GPU') + stdout.count('STRUMPACK factorization and solves use GPU')
+    assert n_gpu == (4 if comp_type == 0 else 0)
+    assert 'Solve is performed on CPU' not in stdout
 
 # Inaccurate solutions must be reported, and are avoided by the row permutation
 @pytest.mark.coverage

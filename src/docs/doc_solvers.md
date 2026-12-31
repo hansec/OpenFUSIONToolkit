@@ -79,7 +79,7 @@ Native STRUMPACK options, in a `<strumpack>` group (values of `-1` or omitted us
 | `max_rank`     | Maximum rank of compressed blocks | int | No |
 | `min_sep_size` | Minimum separator size for compression | int | No |
 | `verbose`      | Print STRUMPACK information | bool | No |
-| `use_gpu`      | Factor on the GPU if supported and offload is enabled, see below (default: true) | bool | No |
+| `use_gpu`      | Factor, and solve if possible, on the GPU if supported and offload is enabled, see below (default: true) | bool | No |
 
 \note With compression the STRUMPACK factorization is approximate, which is intended for use as a
 preconditioner (eg. Block Jacobi sub-solver). STRUMPACK's iterative refinement is not supported. A
@@ -91,9 +91,11 @@ warning is printed if the first solution after a factorization is inaccurate (lo
 
 \note In builds for AMD GPUs (`OFT_GPU_BACKEND=amd`) with a STRUMPACK library built with HIP
 (`--strumpack_hip=<GPU types>` with `build_libs.py`), STRUMPACK factors matrices on the GPU if offload is enabled
-(`use_gpu` runtime option) and the matrix has at least `gpu_min_size` rows. Reordering and all solves use the CPU, as
-STRUMPACK needs the MAGMA library to solve on a GPU, and so do factorizations with compression or with `distributed`.
-Only one factorization in each MPI task uses the GPU at a time. If the GPU shares the memory of the host and there is
+(`use_gpu` runtime option) and the matrix has at least `gpu_min_size` rows. If STRUMPACK was also built with the MAGMA
+library (add `--strumpack_magma=1`), the factors stay in GPU memory and solves use the GPU too. Without MAGMA, or if the
+factors do not fit in GPU memory (STRUMPACK then prints "Solve is performed on CPU" once), solves use the CPU. Reordering
+always uses the CPU, and so do factorizations and solves with compression or with `distributed`.
+Only one factorization or solve in each MPI task uses the GPU at a time. If the GPU shares the memory of the host and there is
 not enough for the factorization, a warning is printed and the CPU is used. This is checked for each task on its
 own, so tasks that share a GPU can still run out of memory, in which case STRUMPACK ends the program.
 

@@ -3,7 +3,8 @@
 # Finds the STRUMPACK library for use with the Open FUSION Toolkit
 # as installed by version "8.0+" of STRUMPACK. Builds with HIP support
 # (AMD GPUs) are accepted, in which case the ROCm libraries that STRUMPACK
-# uses are also located (using `ROCM_PATH` if set) and linked. Builds for
+# uses are also located (using `ROCM_PATH` if set) and linked. These builds can
+# also use MAGMA, which is located using `OFT_MAGMA_ROOT` if set. Builds for
 # other GPUs are not accepted. Builds with MPI support (distributed factorization)
 # are accepted when OFT is built with MPI, in which case ScaLAPACK is
 # also located (using `OFT_SCALAPACK_ROOT` if set) and linked.
@@ -19,6 +20,7 @@
 #    OFT_STRUMPACK_FOUND
 #    OFT_STRUMPACK_MPI (STRUMPACK built with MPI support)
 #    OFT_STRUMPACK_HIP (STRUMPACK built with HIP support)
+#    OFT_STRUMPACK_MAGMA (STRUMPACK built with HIP and MAGMA support)
 #    OFT_STRUMPACK_INCLUDE_DIRS
 #    OFT_STRUMPACK_LIBRARIES
 #
@@ -44,6 +46,7 @@ if(OFT_STRUMPACK_FOUND)
   set(OFT_STRUMPACK_LIBRARIES ${STRUMPACK_LIBRARY})
   set(OFT_STRUMPACK_MPI FALSE)
   set(OFT_STRUMPACK_HIP FALSE)
+  set(OFT_STRUMPACK_MAGMA FALSE)
   # Check for unsupported features and dependencies not linked by OFT
   if(EXISTS "${STRUMPACK_INCLUDE_DIR}/StrumpackConfig.h")
     file(READ "${STRUMPACK_INCLUDE_DIR}/StrumpackConfig.h" config_file)
@@ -64,6 +67,18 @@ if(OFT_STRUMPACK_FOUND)
     endif()
     if(config_file MATCHES "\n#define STRUMPACK_USE_HIP[ \n]")
       set(OFT_STRUMPACK_HIP TRUE)
+      if(config_file MATCHES "\n#define STRUMPACK_USE_MAGMA[ \n]")
+        find_library(MAGMA_LIBRARY
+          NAMES magma
+          HINTS ${OFT_MAGMA_ROOT}
+          PATH_SUFFIXES lib lib64
+        )
+        if(NOT MAGMA_LIBRARY)
+          message( FATAL_ERROR "STRUMPACK built with MAGMA support, but MAGMA was not found (set OFT_MAGMA_ROOT)" )
+        endif()
+        set(OFT_STRUMPACK_MAGMA TRUE)
+        list(APPEND OFT_STRUMPACK_LIBRARIES ${MAGMA_LIBRARY})
+      endif()
       # Libraries used by STRUMPACK (also for LU factorizations of its dense blocks), not called by OFT
       foreach(lib rocsolver hipblas hipsparse rocblas amdhip64)
         find_library(ROCM_${lib}_LIBRARY ${lib} HINTS ${OFT_ROCM_HINTS} $ENV{ROCM_PATH} /opt/rocm PATH_SUFFIXES lib)
@@ -74,6 +89,8 @@ if(OFT_STRUMPACK_FOUND)
       endforeach()
       if(NOT OFT_GPU_BACKEND STREQUAL "amd")
         message( STATUS "STRUMPACK built with HIP support, but only the CPU is used without OFT_GPU_BACKEND=amd" )
+      elseif(NOT OFT_STRUMPACK_MAGMA)
+        message( STATUS "STRUMPACK built with HIP support, but solves use the CPU without MAGMA" )
       endif()
     endif()
     foreach(feature CUDA SYCL)
@@ -81,7 +98,7 @@ if(OFT_STRUMPACK_FOUND)
         message( FATAL_ERROR "STRUMPACK built with ${feature} support, which is not supported by OFT" )
       endif()
     endforeach()
-    foreach(feature SCOTCH PTSCOTCH PARMETIS ZFP SZ3 BPACK SLATE_SCALAPACK COMBBLAS MAGMA KBLAS PAPI MATLAB)
+    foreach(feature SCOTCH PTSCOTCH PARMETIS ZFP SZ3 BPACK SLATE_SCALAPACK COMBBLAS KBLAS PAPI MATLAB)
       if(config_file MATCHES "\n#define STRUMPACK_USE_${feature}[ \n]")
         message( FATAL_ERROR "STRUMPACK built with ${feature} support, which is not supported by OFT" )
       endif()

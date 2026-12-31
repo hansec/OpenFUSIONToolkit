@@ -214,7 +214,8 @@ END TYPE mkl_ilu_struc
 !!
 !! @note If offload is enabled in builds for AMD GPUs (`OFT_GPU_BACKEND=amd`) and STRUMPACK was
 !! built with HIP, factorizations use the GPU for matrices of sufficient size (see
-!! @ref oft_device::oft_dev_use "oft_dev_use"), one at a time. Solves always use the CPU, as do
+!! @ref oft_device::oft_dev_use "oft_dev_use"), one at a time. If STRUMPACK was also built with MAGMA
+!! the factors stay on the GPU, which is then used for solves too. Everything uses the CPU for
 !! factorizations with compression and distributed ones.
 !------------------------------------------------------------------------------
 TYPE :: strumpack_struc
@@ -223,7 +224,7 @@ TYPE :: strumpack_struc
   INTEGER(i4) :: max_rank = -1 !< Maximum rank of compressed blocks
   INTEGER(i4) :: min_sep_size = -1 !< Minimum separator size for compression
   LOGICAL :: verbose = .FALSE. !< Print STRUMPACK compression/factorization information
-  LOGICAL :: use_gpu = .TRUE. !< Factor on the GPU if offload is enabled and supported?
+  LOGICAL :: use_gpu = .TRUE. !< Factor (and solve) on the GPU if offload is enabled and supported?
   REAL(r8) :: comp_rel_tol = -1.d0 !< Relative compression tolerance
   REAL(r8) :: comp_abs_tol = -1.d0 !< Absolute compression tolerance
   TYPE(C_PTR) :: f_factors = C_NULL_PTR !< STRUMPACK factorization pointer
@@ -780,7 +781,7 @@ INTERFACE
   INTEGER(c_int), VALUE, INTENT(in) :: min_sep_size !< Minimum separator size for compression (<=0 -> default)
   INTEGER(c_int), VALUE, INTENT(in) :: verbose !< Print STRUMPACK information (0 -> no, 1 -> yes)
   INTEGER(c_int), VALUE, INTENT(in) :: matching !< Row permutation from MC64 matching (0 -> none, 1 -> default)
-  INTEGER(c_int), VALUE, INTENT(in) :: gpu !< Device number of GPU for factorizations (-1 -> use the CPU)
+  INTEGER(c_int), VALUE, INTENT(in) :: gpu !< Device number of GPU to use (-1 -> use the CPU)
   INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success)
   END SUBROUTINE oft_strumpack_sparse
 #ifdef HAVE_STRUMPACK_MPI
