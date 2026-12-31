@@ -335,7 +335,7 @@ now. Tested with ROCm 10.2.0 (LLVM 24.0.0git, `-fopenmp-targets=x86_64-unknown-l
 | Dense matvec, multi-RHS | Vendor BLAS | Mature and simple to call |
 | Dense Cholesky, LU, inverse | Vendor LAPACK | Not worth writing |
 | Sparse LU, NVIDIA | cuDSS | Refactorization, FP32/FP64, real and complex |
-| Sparse LU, AMD | Open: STRUMPACK, SuperLU_DIST 9.4 or rocSOLVER refactorization, to be timed on AMD (1.5, D16). On the A100, both libraries were slower than PARDISO on the CPU | Both support NVIDIA and AMD. SuperLU_DIST can also solve on the GPU; STRUMPACK can only with MAGMA. rocSOLVER refactorization needs factors computed elsewhere first, eg. by UMFPACK |
+| Sparse LU, AMD | STRUMPACK, on the CPU by default. Its GPU build with HIP and MAGMA is an option (`use_gpu` in the `<strumpack>` group, D17) | On the AMD APU the CPU was faster for all MUG matrices tested (1.5). Data center GPUs may differ |
 | ILU(0) | Stays on the CPU; GPU blocks use full LU (D14) | Sequential dependencies |
 | HODLR matvec and preconditioner | OpenMP over packed blocks; MAGMA batched only if clearly faster | Avoids a new dependency |
 | ACA+ compression | Stay on CPU | Sequential pivoting per block |
@@ -611,21 +611,20 @@ inverse is 16N^2 bytes, or 40 GB at N = 50,000.
 
 - NVIDIA: `STRUMPACK_USE_CUDA` needs `nvcc`, cuBLAS and cuSOLVER, all in the CUDA toolkit. AMD:
   `STRUMPACK_USE_HIP` needs a HIP compiler, hipBLAS, hipSPARSE, rocBLAS, rocSOLVER and rocPRIM, all part
-  of ROCm. Check that they are installed. MAGMA, KBLAS and SLATE are optional and stay off in OFT's build. SLATE is only
+  of ROCm. Check that they are installed. KBLAS and SLATE are optional and stay off in OFT's build. SLATE is only
   for distributed factorization on several GPUs.
 - For general LU, where the solve runs depends on MAGMA. Without it (`FrontGPU`), the factorization runs on
   the GPU, but the factors are copied back and the solves run on the CPU. With MAGMA (`FrontMAGMA`), the
   solves run on the GPU too if the factors fit there. This matters where one factorization serves many
   solves, as in MUG. Time factor and solve separately, for the number of solves MUG really does.
-- MAGMA would be a new library. The maintainer approved MAGMA 2.10.0 for the comparison below only, built
-  separately. Adding it to `build_libs.py` or OFT's build needs a new decision (D16).
+- MAGMA 2.10.0 may be used in OFT's build of STRUMPACK for AMD, and is off by default (D16).
 - Matrices and vectors are passed in host memory. If a factorization does not fit on the GPU, STRUMPACK
   splits it into parts, so larger problems than with a plain GPU solver may work.
 - The GPU is on by default in GPU builds. OFT must turn it off when offload is off, and block-Jacobi must
   not start several GPU factorizations at once without a check of the memory. GPU builds that also use
   MPI are not distributed over GPUs.
 - `FindOFT_STRUMPACK.cmake` rejects all GPU builds today. Accept CUDA and HIP and link their libraries;
-  keep rejecting SLATE, MAGMA and KBLAS. `build_libs.py` gets an option that is off by default.
+  keep rejecting SLATE and KBLAS. `build_libs.py` gets an option that is off by default.
 
 **SuperLU_DIST comparison in 1.5**, before any change to OFT (written from the source and README of 9.4.0. The
 NVIDIA part is done; see the results below):
@@ -640,17 +639,21 @@ NVIDIA part is done; see the results below):
 - Report analysis, factorization, refactorization with the same pattern, and one solve, each on its own, with
   accuracy and GPU memory. Also give the total for one factorization plus the number of solves MUG does.
   For SuperLU_DIST, time the CPU and the GPU solve, and both drivers.
-- On AMD, also try rocSOLVER's refactorization (`csrrf_analysis`, `csrrf_refactlu`, `csrrf_solve`) with first
-  factors from UMFPACK, which OFT already links and which returns L, U and both permutations through
-  `umfpack_di_get_numeric`. STRUMPACK has no public function for its factors. Refactorization and solve then
-  run fully on the GPU. Limits: real FP32 and FP64 only; the pivot order stays that of the first matrix;
-  each new pattern needs a CPU factorization. UMFPACK leaves entries that are zero out of L and U, but
-  refactorization needs the full fill pattern, or new nonzeros there are lost. Its row scaling must be
-  applied to later matrices, and OFT passes it the transpose. rocSOLVER uses general sparse kernels
-  (rocSPARSE ILU(0) and triangular solves on the filled pattern), not dense blocks, so speed is an open
-  question. Check the residual after each refactorization and factor again on the CPU if it is too large.
 - Result: a recommendation for each vendor. If SuperLU_DIST is better, report what the upgrade to 9.x and
   the change of driver would take, and let the maintainer decide.
+
+**Results on the AMD APU for 1.5** (December 2026, 8 CPU threads, STRUMPACK without row permutation on the CPU):
+
+| Matrix | Refactorization, CPU / GPU with MAGMA (s) | One solve, CPU / GPU with MAGMA (ms) |
+|---|---|---|
+| 2D, 118,784 rows | 0.30 / 0.32-0.36 | 11 / 32 |
+| 2D, 860,160 rows | 4.0 / 4.1-4.3 | 91 / 120 |
+| 3D block, 77,947 rows | 0.30 / 0.48 | 17 / 35 |
+
+- STRUMPACK sets up GPU handles, memory and lists again in each solve. Keeping them would bring the 3D solve to
+  about 21 ms *(estimate)*, still slower than the CPU. The change (about 100-150 lines) belongs upstream.
+- Factoring on the CPU with UMFPACK and solving on the GPU with rocSOLVER or rocSPARSE was tried outside OFT and
+  dropped: correct, but slower in total than STRUMPACK on the CPU at MUG's number of solves.
 
 **Gate to continue:**
 
@@ -1093,7 +1096,7 @@ Problems found on `main` along the way, not fixed yet:
 | PRs 457 and 549 conflict in `xmhd.F90` | Settle their merge order before WP 4.1 |
 | GPU memory limits | Check free memory before allocating; clear error or CPU fallback |
 | Several MPI ranks sharing one GPU | Document one rank per GPU as the starting configuration |
-| AMD has no counterpart to cuDSS; STRUMPACK solves on the CPU unless built with MAGMA, and the speed of SuperLU_DIST's and rocSOLVER's GPU solves is unknown | 1.5 is separate and does not block NVIDIA work |
+| AMD has no counterpart to cuDSS, and STRUMPACK was slower on the GPU than on the CPU on the APU | Sparse LU stays on the CPU by default on AMD. Time STRUMPACK with MAGMA on an Instinct GPU before changing that |
 | AMD performance cannot be judged on the APU | Claim correctness only; seek Instinct access before tuning |
 
 ## 9. Decisions
@@ -1113,7 +1116,8 @@ Settled by the maintainer:
 | D13 | PR 558 merges before PR 549, which is then updated for both `main` and 558. 549 replaces the empty `ordered` region that 558 adds. |
 | D14 | Full LU matters more than ILU. GPU work starts with LU solves (`cudss`) and general dense and sparse linear algebra. ILU on the GPU, and the study of smoothers to replace it (WP 3.1), are deferred. |
 | D15 | Use vendor libraries for sparse and dense products. For sparse products, time them against an OpenMP kernel on OFT's matrices before fixing the default. |
-| D16 | After cuDSS, add GPU builds of STRUMPACK for all vendors, on one GPU and without SLATE. Compare with SuperLU_DIST 9.4.0 first, with MAGMA allowed in that comparison only. No other library is added to the build without the maintainer's permission. |
+| D16 | After cuDSS, add GPU builds of STRUMPACK for all vendors, on one GPU and without SLATE. Compare with SuperLU_DIST 9.4.0 first. MAGMA is allowed for STRUMPACK's AMD build. No other library is added to the build without the maintainer's permission. |
+| D17 | Sparse LU: `cudss` on NVIDIA. On AMD, STRUMPACK, on the CPU by default, with its GPU build (HIP and MAGMA) as an option. No route through rocSOLVER for sparse matrices. Dense matrices on AMD use rocSOLVER. |
 | D4 | The 3D MUG examples get LU on the GPU as an option. ILU stays the default on the CPU. |
 | D3 | After Stage 1, the MUG linear solver (3.2, then 3.3) comes before Stage 2, to stay within the linear algebra. Integration and assembly, including ThinCurr's L, come later. |
 
@@ -1122,7 +1126,6 @@ Still open; the recommendation applies unless changed:
 | # | Question | Recommendation |
 |---|---|---|
 | D6 | Are the revised gate values acceptable? | Use as written (Stages 1, 2, 3 and 5 changed after the baselines), and update the CPU numbers after C1, C2 and PR 549 |
-| D17 | Which sparse LU packages get GPU builds, after the comparison in 1.5? | `cudss` only on NVIDIA. Decide on STRUMPACK's GPU build for AMD after timing it there next to SuperLU_DIST and the rocSOLVER route |
 | D18 | Should `lin_tol` be tightened in the 3D MUG examples? It is an absolute tolerance on scaled residuals, and the automatic `vel_scale` (PR 485) made it looser for Spheromak_tilt and slab_recon | 1e-10 for all LU runs and for slab_recon; keep 1e-9 for the other ILU runs. `nl_tol` is absolute too and limits the total accuracy on Spheromak_tilt |
 | D8 | May WPs 4.1, 4.2 and 5.1 start beside Stage 3? | Yes, once PR 457 is merged |
 
@@ -1134,7 +1137,6 @@ Vendor documentation, read December 2026. Recheck versions when starting a packa
 - [R2] Flang OpenMP support: https://flang.llvm.org/docs/OpenMPSupport.html
 - [R3] NVHPC user guide: https://docs.nvidia.com/hpc-sdk/compilers/hpc-compilers-user-guide/
 - [R5] cuDSS: https://docs.nvidia.com/cuda/cudss/latest/advanced_features.html
-- [R6] rocSOLVER refactorization: https://rocm.docs.amd.com/projects/rocSOLVER/en/latest/reference/refact.html
 - [R7] hipfort with OpenMP offload: https://rocm.docs.amd.com/projects/hipfort/en/latest/how-to/openmp-offload.html
 - [R8] STRUMPACK GPU support: https://portal.nersc.gov/project/sparse/strumpack/master/GPU_Support.html
 - SuperLU_DIST 9.4.0: https://github.com/xiaoyeli/superlu_dist/tree/v9.4.0
