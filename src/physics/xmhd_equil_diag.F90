@@ -4331,11 +4331,13 @@ IF((do_mask_sol .OR. do_lcfs_clamp .OR. do_mask_islands .OR. do_uniform_q) .AND.
     sp_bar = eval_1d_uniform(nhist, sPhi_T0, MIN(MAX(state%tr_sbar(i), 0.0_r8), 1.0_r8))
     IF((.NOT.state%tr_good(i)) .AND. sp_bar > 0.35_r8)s_open = MIN(s_open, sp_bar)
   END DO
-  ! Scan inward from wall: require an actual open SOL (s_open < 0.90) to apply the sensitive
-  ! rel_std_i > 0.30 chaos criterion; if s_open >= 0.90 (no open SOL, e.g. coarse p=2 nested W7-X),
-  ! only flag a genuinely wide closed chaotic layer (dsp_i > 0.22).
+  ! Detect outer chaotic/SOL boundary s_stoch via majority-chaotic tail test:
+  ! Scan forward (i = 1..ntr) and locate the innermost chaotic/open line (sp_bar > 0.38)
+  ! for which >= 55% of all outer lines [i..ntr] are chaotic/open (with at least 3 chaotic lines).
+  ! This cleanly bridges embedded remnant islands inside the chaotic sea (e.g. 2/3 in li383)
+  ! while never mistaking interior islands or single wall-grazing lines (e.g. W7-X) for a SOL!
   n_sol_tr = 0_i4
-  k_anch_lo = 0_i4  ! consecutive nested lines encountered scanning inward
+  k_anch_lo = 0_i4  ! total valid lines in outer tail [i..ntr]
   DO i = state%ntr, 1, -1
     IF(state%tr_sbar(i) <= 1.0d-12)CYCLE
     sp_bar = eval_1d_uniform(nhist, sPhi_T0, MIN(MAX(state%tr_sbar(i), 0.0_r8), 1.0_r8))
@@ -4345,17 +4347,16 @@ IF((do_mask_sol .OR. do_lcfs_clamp .OR. do_mask_islands .OR. do_uniform_q) .AND.
     sp_hi = eval_1d_uniform(nhist, sPhi_T0, sT_hi)
     dsp_i = sp_hi - sp_lo
     rel_std_i = state%tr_sstd(i) / MAX(1.0_r8 - state%tr_sbar(i), 1.0d-4)
-    IF(sp_bar > 0.38_r8 .AND. ((.NOT.state%tr_good(i)) .OR. (dsp_i > 0.22_r8) .OR. &
+    k_anch_lo = k_anch_lo + 1_i4
+    IF(sp_bar > 0.38_r8 .AND. ((.NOT.state%tr_good(i)) .OR. (dsp_i > 0.30_r8) .OR. &
        (s_open < 0.90_r8 .AND. ((dsp_i > 0.14_r8) .OR. (rel_std_i > 0.30_r8)))))THEN
       n_sol_tr = n_sol_tr + 1_i4
-      k_anch_lo = 0_i4
-      s_stoch = MIN(s_stoch, sp_bar)
-    ELSE
-      k_anch_lo = k_anch_lo + 1_i4
-      IF(k_anch_lo >= 2_i4)EXIT
+      IF(n_sol_tr >= 3_i4 .AND. REAL(n_sol_tr, r8) >= 0.55_r8 * REAL(k_anch_lo, r8))THEN
+        s_stoch = MIN(s_stoch, sp_bar)
+      END IF
     END IF
   END DO
-  IF(n_sol_tr < 2_i4 .OR. s_stoch >= 0.90_r8)THEN
+  IF(n_sol_tr < 3_i4 .OR. s_stoch >= 0.90_r8)THEN
     s_stoch = 1.0_r8
   ELSE
     s_stoch = MIN(MAX(s_stoch, 0.42_r8), 0.90_r8)
