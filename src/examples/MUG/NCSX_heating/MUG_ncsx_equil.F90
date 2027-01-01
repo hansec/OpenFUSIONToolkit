@@ -149,16 +149,18 @@ CHARACTER(LEN=256) :: compare_vmec_file = ''       ! Optional 3D VMEC binary gri
 REAL(r8) :: exact_launch_r(8) = 0.0_r8             ! Optional exact midplane launch radii R [m] for zero-quantization Poincare
 CHARACTER(LEN=32)  :: profile_mode = 'kperp_matched' ! 'kperp_matched' (default), 'direct_transport', 'standard'/'tracer_lcfs', 'transport_target', or 'fixed_conduction'
 CHARACTER(LEN=256) :: transport_src_file = ''      ! Optional pre-calibrated smooth transport source file (SP-5)
-INTEGER(i4) :: kperp_n_passes = 3                  ! Calibration passes for kperp_matched (ignored if kperp_direct_transport=T)
-REAL(r8) :: kperp_min_fac = 0.1_r8                 ! Lower clamp kperp_min / perp_ratio on nested surfaces
-REAL(r8) :: kperp_max_fac = 10.0_r8                ! Upper clamp kperp_max / perp_ratio on nested surfaces
+INTEGER(i4) :: kperp_n_passes = 5                  ! Calibration passes for kperp_matched (ignored if kperp_direct_transport=T)
+REAL(r8) :: kperp_min_fac = 0.02_r8                ! Lower clamp alpha_min (fixed_aniso) or kperp_min/perp_ratio on nested surfaces
+REAL(r8) :: kperp_max_fac = 100.0_r8               ! Upper clamp alpha_max (fixed_aniso) or kperp_max/perp_ratio on nested surfaces
 REAL(r8) :: kperp_env_hw = 0.06_r8                 ! Local upper-envelope half-window in s_Phi for gradient bridging
-LOGICAL :: kperp_hold_p0 = .TRUE.                  ! Hold core peak pressure near p_ref(0) when edge pedestal is pinned
+LOGICAL :: kperp_hold_p0 = .FALSE.                 ! Default F: floating gradient-matched p0 (set T to hold core peak near p_ref(0))
 LOGICAL :: kperp_uniform_q = .TRUE.                ! Default T: uniform nested heating source Q (zero in islands & SOL)
 LOGICAL :: kperp_lcfs_clamp = .TRUE.               ! Default T: volumetric SPD p=0 clamp past traced T_LCFS (auto F if mask_sol=T)
-LOGICAL :: kperp_mask_islands = .TRUE.             ! Default T (calibrated) / F (direct_transport): elevate kperp in traced islands
+LOGICAL :: kperp_mask_islands = .TRUE.             ! Default T (calibrated) / F (direct_transport): elevate alpha/kperp in traced islands
 LOGICAL :: kperp_mask_sol = .FALSE.                ! Alternative SOL-masking mode: elevate kperp in SOL instead of LCFS clamp
 LOGICAL :: kperp_direct_transport = .FALSE.        ! Direct single-pass 3D SPD transport solve (no calibration loop)
+LOGICAL :: kperp_fixed_aniso = .TRUE.              ! Default T: scale BOTH kpar and kperp by alpha(s_Phi) at strictly fixed anisotropy 1/perp_ratio
+LOGICAL :: adaptive_nl_tol = .TRUE.                ! Default T: loosen inner Newton tol on early outer iters, exact nl_tol on final 2 iters
 REAL(r8) :: kperp_mask_max = 5.0d-5                ! Max kperp in masked island/SOL bands (keeps kpar/kperp >= 2e4)
 REAL(r8) :: kperp_omega = 0.5_r8                   ! Outer-iteration log-space under-relaxation on kperp(s_Phi)
 CHARACTER(LEN=256) :: kperp_prof_file = ''         ! Optional 2-col (s_Phi, kperp/kpar) table for direct transport mode
@@ -186,11 +188,11 @@ NAMELIST/ncsx_equil_options/order,tracer_order,minlev,restart_order,nfp,qs_N,ns,
   enable_bootstrap,freeze_lam_bs,helical_bs_flatten,helical_bs_cut,cd_I_target,cd_s0,cd_sigma, &
   tracer_use_mg,tracer_core_cut,export_gpu_mats,eval_j_proj,fix_Ip_target,ip_ctrl_omega,use_psi_profile,ext_prof_on_psi,write_boozer,booz_stel_sym,booz_hanning,write_poinc,write_poinc_p,dump_pol_grid,pol_grid_nr,pol_grid_nz,dump_b3d_nphi,b3d_nr,b3d_nz,b3d_bounds, &
   taper_edge,taper_p_edge,reset_V,inexact_nl,si_pre_only,verbose_inner,dump_xdmf,pm, &
-  out_prefix,restart_file,save_file,ext_lam_file,ext_p_file,coils_file,tok2d_init_file,vmec_init_file,compare_b_file,compare_vmec_file,exact_launch_r,profile_mode,transport_src_file,kperp_n_passes,kperp_min_fac,kperp_max_fac,kperp_env_hw,kperp_hold_p0,kperp_mask_sol,kperp_lcfs_clamp,kperp_mask_islands,kperp_uniform_q,kperp_direct_transport,kperp_mask_max,kperp_omega,kperp_prof_file,q_prof_file, &
+  out_prefix,restart_file,save_file,ext_lam_file,ext_p_file,coils_file,tok2d_init_file,vmec_init_file,compare_b_file,compare_vmec_file,exact_launch_r,profile_mode,transport_src_file,kperp_n_passes,kperp_min_fac,kperp_max_fac,kperp_env_hw,kperp_hold_p0,kperp_mask_sol,kperp_lcfs_clamp,kperp_mask_islands,kperp_uniform_q,kperp_direct_transport,kperp_fixed_aniso,adaptive_nl_tol,kperp_mask_max,kperp_omega,kperp_prof_file,q_prof_file, &
   run_eccd_tangent,tan_n_basis,tan_max_outer,tan_couple_dp,tan_couple_dlam,tan_fixed_source, &
   tan_save_frozen,tan_trace_basis,tan_outer_rtol,tan_s0,tan_sigma,tan_dI_kA,tan_combo_file
 !--- Local objects
-INTEGER(i4) :: ierr, io_unit, hist_unit, k, j, idx_p, nst, lits, nlits, lits_cum, nlits_cum
+INTEGER(i4) :: ierr, io_unit, hist_unit, k, j, idx_p, nst, lits, nlits, lits_cum, nlits_cum, lits_prev, nlits_prev, nfp_tr_k
 INTEGER(i4) :: fe_minlev, h1_minlev, lag_minlev, lev, tr_its, n_ex_launch, t_order, t_qord
 REAL(r8) :: T_max, rel_res, bs_res, ekin, dB_rel, t_wall, t_iter, beta_ratio, t_tr_one
 REAL(r8) :: ekin_full, ekin_eth, dt_curr, dt_end, nl_tol_stage, outer_err, aa_mix
@@ -539,7 +541,8 @@ ELSE
   IF(use_kperp_matched)THEN
     IF(use_kperp_hybrid)THEN
       CALL stage_timer%tick()
-      CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=MIN(nfp_trace, 360_i4), &
+      nfp_tr_k = MERGE(MIN(nfp_trace, 160_i4), MIN(nfp_trace, 360_i4), n_outer >= 3_i4)
+      CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=nfp_tr_k, &
         phi_launch=phi_launch_rad)
       t_topo_tr_tot = t_topo_tr_tot + stage_timer%tock()
     END IF
@@ -553,7 +556,7 @@ ELSE
       k_mask_max=kperp_mask_max, kperp_persist=kperp_persist, kperp_omega=kperp_omega, &
       uniform_q=kperp_uniform_q, direct_transport=kperp_direct_transport, &
       kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file, &
-      s_stoch_persist=s_stoch_persist, freeze_topo=.FALSE.)
+      s_stoch_persist=s_stoch_persist, freeze_topo=.FALSE., fixed_aniso=kperp_fixed_aniso)
     IF(use_decoupled_T)THEN
       p_T_fe%u => p_T_vec; CALL p_T_fe%setup(ML_lag_T%current_level)
       CALL equil_l2_project(xmhd_ML_lagrange%current_level, p_T_fe, p_vec)
@@ -628,6 +631,8 @@ ALLOCATE(lam_prev(0:ns), aa_wts(0:ns))
 !--- Outer fixed-point Picard / Anderson loop
 lits_cum = 0
 nlits_cum = 0
+lits_prev = 0
+nlits_prev = 0
 converged = .FALSE.
 bs_res = 1.0_r8
 dB_rel = 1.0_r8
@@ -649,7 +654,12 @@ DO k = 1, n_outer
   T_fe%u => T_vec; CALL T_fe%setup(ML_lag_T%current_level)
   IF((.NOT.use_transport_target) .AND. (.NOT.use_fixed_cond) .AND. ((enable_bootstrap .AND. (.NOT.freeze_lam_bs)) .OR. (freeb_mode > 0 .AND. k > 1)))THEN
     CALL sub_timer%tick()
-    CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=nfp_trace, &
+    IF(s_stoch_persist > 0.0_r8 .AND. s_stoch_persist < 0.90_r8)THEN
+      nfp_tr_k = nfp_trace
+    ELSE
+      nfp_tr_k = MERGE(MIN(nfp_trace, 240_i4), nfp_trace, (k <= n_outer - 3_i4 .AND. dB_rel > 2.0d-3))
+    END IF
+    CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=nfp_tr_k, &
       phi_launch=phi_launch_rad)
     t_tr_one = sub_timer%tock()
     t_trace_tot = t_trace_tot + t_tr_one
@@ -839,7 +849,7 @@ END IF
           mask_sol=kperp_mask_sol, lcfs_clamp=kperp_lcfs_clamp, mask_islands=kperp_mask_islands, &
           k_mask_max=kperp_mask_max, kperp_persist=kperp_persist, kperp_omega=kperp_omega, &
           uniform_q=kperp_uniform_q, direct_transport=kperp_direct_transport, &
-          kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file)
+          kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file, fixed_aniso=kperp_fixed_aniso)
         IF(use_decoupled_T)THEN
           p_T_fe%u => p_T_vec; CALL p_T_fe%setup(ML_lag_T%current_level)
           CALL equil_l2_project(xmhd_ML_lagrange%current_level, p_T_fe, p_vec)
@@ -869,7 +879,7 @@ END IF
           mask_sol=kperp_mask_sol, lcfs_clamp=kperp_lcfs_clamp, mask_islands=kperp_mask_islands, &
           k_mask_max=kperp_mask_max, kperp_persist=kperp_persist, kperp_omega=kperp_omega, &
           uniform_q=kperp_uniform_q, direct_transport=kperp_direct_transport, &
-          kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file)
+          kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file, fixed_aniso=kperp_fixed_aniso)
         IF(use_decoupled_T)THEN
           p_T_fe%u => p_T_vec; CALL p_T_fe%setup(ML_lag_T%current_level)
           CALL equil_l2_project(xmhd_ML_lagrange%current_level, p_T_fe, p_vec)
@@ -897,7 +907,7 @@ END IF
           mask_sol=kperp_mask_sol, lcfs_clamp=kperp_lcfs_clamp, mask_islands=kperp_mask_islands, &
           k_mask_max=kperp_mask_max, kperp_persist=kperp_persist, kperp_omega=kperp_omega, &
           uniform_q=kperp_uniform_q, direct_transport=kperp_direct_transport, &
-          kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file)
+          kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file, fixed_aniso=kperp_fixed_aniso)
         IF(use_decoupled_T)THEN
           p_T_fe%u => p_T_vec; CALL p_T_fe%setup(ML_lag_T%current_level)
           CALL equil_l2_project(xmhd_ML_lagrange%current_level, p_T_fe, p_vec)
@@ -918,13 +928,21 @@ END IF
   END IF
   t_p_solve_tot = t_p_solve_tot + stage_timer%tock()
   CALL B_fe%delete(); CALL J_fe%delete(); CALL T_fe%delete(); CALL p_fe%delete()
-  !--- Adaptive inexact inner Newton tolerance (slaved to outer residual)
+  !--- Adaptive inexact inner Newton tolerance (slaved to outer residual / stage)
   IF(inexact_nl)THEN
     IF(k == 1)THEN
       nl_tol_stage = nl_tol_max
     ELSE
       outer_err = MAX(bs_res, 5.0_r8 * dB_rel)
       nl_tol_stage = MIN(nl_tol_max, MAX(nl_tol_min, 2.0d-3 * outer_err))
+    END IF
+  ELSE IF(adaptive_nl_tol .AND. n_outer >= 4_i4)THEN
+    IF(k <= n_outer - 3_i4 .AND. dB_rel > 2.0d-3)THEN
+      nl_tol_stage = 1.0d-4
+    ELSE IF(k == n_outer - 2_i4 .AND. dB_rel > 1.0d-3)THEN
+      nl_tol_stage = 1.0d-5
+    ELSE
+      nl_tol_stage = -1.0_r8
     END IF
   ELSE
     nl_tol_stage = -1.0_r8
@@ -935,7 +953,11 @@ END IF
   IF(k == 1)nst = nsteps_first
   do_clean = (divclean_freq > 0)
   IF(do_clean)do_clean = (MOD(k, divclean_freq) == 0)
-  do_force_pre = (k == 1) .OR. (enable_bootstrap .AND. k <= 3) .OR. use_eta_vec
+  do_force_pre = (k == 1) .OR. use_eta_vec
+  IF(k > 1 .AND. nlits_prev > 0)THEN
+    IF((REAL(lits_prev, r8) / REAL(MAX(nlits_prev, 1_i4), r8) > 35.0_r8) .OR. &
+       (lits_prev > 180_i4))do_force_pre = .TRUE.
+  END IF
   IF(enable_bootstrap .OR. freeze_lam_bs .OR. (LEN_TRIM(ext_lam_file) > 0) .OR. has_cd)THEN
     IF(use_eta_vec)THEN
       CALL xmhd_equil_relax(nst, dt_curr, reset_V, do_clean, B_vec, V_vec, &
@@ -982,6 +1004,8 @@ END IF
   END IF
   lits_cum  = lits_cum  + lits
   nlits_cum = nlits_cum + nlits
+  lits_prev = lits
+  nlits_prev = nlits
   !--- Post-stage exact diagnostics (refresh T & binning on updated B)
   B_fe%u => B_vec; CALL B_fe%setup(xmhd_ML_hcurl_grad%current_level)
   J_fe%u => B_vec; CALL J_fe%setup(xmhd_ML_hcurl_grad%current_level)
@@ -1026,21 +1050,26 @@ END IF
     IF(use_kperp_matched)THEN
       IF(use_kperp_hybrid .AND. MOD(k, 2_i4) == 0_i4 .AND. k <= n_outer - 2_i4)THEN
         CALL stage_timer%tick()
-        CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=MIN(nfp_trace, 360_i4), &
+        IF(s_stoch_persist > 0.0_r8 .AND. s_stoch_persist < 0.90_r8)THEN
+          nfp_tr_k = MIN(nfp_trace, 360_i4)
+        ELSE
+          nfp_tr_k = MERGE(MIN(nfp_trace, 240_i4), MIN(nfp_trace, 360_i4), (k <= n_outer - 3_i4 .AND. dB_rel > 2.0d-3))
+        END IF
+        CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=nfp_tr_k, &
           phi_launch=phi_launch_rad)
         t_topo_tr_tot = t_topo_tr_tot + stage_timer%tock()
       END IF
       CALL stage_timer%tick()
       CALL equil_solve_kperp_matched_p(ML_lag_T, B_fe, T_vec, T_max, 0.0_r8, &
         spec, state, p_T_vec, perp_ratio, core_cut=tracer_core_cut, quad_order=t_qord, &
-        hold_p0=kperp_hold_p0, n_passes=MERGE(1_i4, MERGE(MIN(kperp_n_passes, 2_i4), kperp_n_passes, kperp_omega < 0.999_r8), k > n_outer - 2_i4), &
+        hold_p0=kperp_hold_p0, n_passes=MERGE(1_i4, MIN(kperp_n_passes, 2_i4), k >= 2_i4), &
         k_min_fac=kperp_min_fac, k_max_fac=kperp_max_fac, &
         env_halfwin=kperp_env_hw, diag_file=TRIM(out_prefix)//'_kperp_diag.dat', &
         mask_sol=kperp_mask_sol, lcfs_clamp=kperp_lcfs_clamp, mask_islands=kperp_mask_islands, &
         k_mask_max=kperp_mask_max, kperp_persist=kperp_persist, kperp_omega=kperp_omega, &
         uniform_q=kperp_uniform_q, direct_transport=kperp_direct_transport, &
         kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file, &
-        s_stoch_persist=s_stoch_persist, freeze_topo=(k > n_outer - 2_i4))
+        s_stoch_persist=s_stoch_persist, freeze_topo=(k > n_outer - 2_i4), fixed_aniso=kperp_fixed_aniso)
       IF(use_decoupled_T)THEN
         p_T_fe%u => p_T_vec; CALL p_T_fe%setup(ML_lag_T%current_level)
         CALL equil_l2_project(xmhd_ML_lagrange%current_level, p_T_fe, p_vec)
@@ -1145,6 +1174,12 @@ CALL stage_timer%tick()
 IF(write_poinc_p)THEN
   CALL equil_dump_poloidal_grid(mg_mesh, B_fe, p_fe, T_fe, state%taxis, phi_launch_rad, &
     500_i4, 1_i4, TRIM(out_prefix)//'_midplane_p.dat', z_chord=state%Z_ax0)
+  IF(use_decoupled_T .AND. use_kperp_matched)THEN
+    p_T_fe%u => p_T_vec; CALL p_T_fe%setup(ML_lag_T%current_level)
+    CALL equil_dump_poloidal_grid(mg_mesh, B_fe, p_T_fe, T_fe, state%taxis, phi_launch_rad, &
+      500_i4, 1_i4, TRIM(out_prefix)//'_midplane_pT.dat', z_chord=state%Z_ax0)
+    CALL p_T_fe%delete()
+  END IF
 END IF
 IF(extra_chord_phi_frac >= 0.0_r8)THEN
   CALL equil_dump_poloidal_grid(mg_mesh, B_fe, p_fe, T_fe, state%taxis, &

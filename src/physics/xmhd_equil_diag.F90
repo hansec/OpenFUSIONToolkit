@@ -200,6 +200,21 @@ CONTAINS
   PROCEDURE :: interp => s_table_interp_apply
 END TYPE s_table_interp
 !------------------------------------------------------------------------------
+!> SPD diagonal similarity-scaled wrapper around a factored preconditioner:
+!! \f$ P_k^{-1} = S_k \, P_0^{-1} \, S_k \f$ with \f$ S_k = \sqrt{\mathrm{diag}(A_0)/\mathrm{diag}(A_k)} \f$.
+!! Preserves strict symmetry and positive-definiteness for PCG when \f$ P_0^{-1} \f$ is SPD.
+!------------------------------------------------------------------------------
+TYPE, EXTENDS(oft_solver) :: diag_scaled_pre
+  CLASS(oft_solver), POINTER :: base_pre => NULL() !< Already-factored SPD preconditioner
+  CLASS(oft_vector), POINTER :: scale_vec => NULL() !< Positive diagonal scaling S_k
+  CLASS(oft_vector), POINTER :: work_in => NULL() !< Reusable scratch vector
+CONTAINS
+  !> Apply P_k^{-1} g = S_k * (P_0^{-1} (S_k * g))
+  PROCEDURE :: apply => diag_scaled_pre_apply
+  !> Clean up internal scratch vector (does not destroy base_pre or scale_vec)
+  PROCEDURE :: delete => diag_scaled_pre_delete
+END TYPE diag_scaled_pre
+!------------------------------------------------------------------------------
 !> Type-II Anderson Acceleration history state for 1D fixed-point profiles
 !------------------------------------------------------------------------------
 TYPE, PUBLIC :: equil_aa_state
@@ -680,8 +695,8 @@ IF(do_mg)THEN
     lev = minlev_p + i - 1
     CALL ml_lag%set_level(lev)
     NULLIFY(pdop_ml(i)%m)
-    CALL oft_lag_getpdop(ml_lag%current_level, pdop_ml(i)%m, B_interp, 'list', &
-      perp=perp_ratio, be_flag=ml_lag%current_level%global%gbe)
+    CALL assemble_const_pdop(ml_lag%current_level, pdop_ml(i)%m, B_interp, perp_ratio, &
+      ml_lag%current_level%global%gbe)
   END DO
   CALL ml_lag%set_level(fine_lev)
   pdop => pdop_ml(nlev_p)%m
@@ -793,7 +808,7 @@ IF(do_mg)THEN
   DEALLOCATE(pdop_ml)
   NULLIFY(pdop)
 ELSE
-  CALL oft_lag_getpdop(lag_rep, pdop, B_interp, 'list', perp=perp_ratio, be_flag=lag_rep%global%gbe)
+  CALL assemble_const_pdop(lag_rep, pdop, B_interp, perp_ratio, lag_rep%global%gbe)
   !--- Solve SPD anisotropic heat system with Block-Jacobi LU preconditioned CG
   CALL create_cg_solver(cg_sol)
   CALL create_bjacobi_pre(bj_pre, 1)
@@ -3982,11 +3997,106 @@ DEALLOCATE(h_loc, h_glob)
 DEBUG_STACK_POP
 END SUBROUTINE build_phi_cdf_of_T
 !------------------------------------------------------------------------------
+!> Assemble SPD 3D anisotropic conduction matrix with constant perpendicular
+!! diffusivity \f$ \kappa_\perp = \texttt{perp\_ratio} \f$ via batched BLAS DSYRK
+!!
+!! Drop-in accelerated replacement for \ref oft_lag_operators::oft_lag_getpdop
+!! on both hexahedral and tetrahedral scalar Lagrange spaces.
+!------------------------------------------------------------------------------
+SUBROUTINE assemble_const_pdop(fe_rep, mat, B_interp, perp_ratio, be_flag)
+CLASS(oft_afem_type), TARGET, INTENT(inout) :: fe_rep
+CLASS(oft_matrix), POINTER, INTENT(inout) :: mat
+CLASS(fem_interp), INTENT(inout) :: B_interp
+REAL(r8), INTENT(in) :: perp_ratio
+LOGICAL, INTENT(in) :: be_flag(:)
+INTEGER(i4) :: i, m, jr, jc, nce, np
+INTEGER(i4), ALLOCATABLE :: j(:)
+REAL(r8) :: vol, det, goptmp(3,4), B_nodal(3), bnorm, par_diff, perp_diff
+REAL(r8) :: w_par, w_perp
+REAL(r8), ALLOCATABLE :: gop(:,:), pdop(:,:), A_par(:,:), A_perp(:,:)
+LOGICAL :: curved
+CLASS(oft_vector), POINTER :: oft_lag_vec
+CLASS(oft_scalar_fem), POINTER :: lag_rep
+EXTERNAL :: DSYRK
+DEBUG_STACK_PUSH
+IF(.NOT.oft_3D_lagrange_cast(lag_rep, fe_rep))CALL oft_abort("Incorrect FE type", &
+  "assemble_const_pdop", __FILE__)
+IF(.NOT.ASSOCIATED(mat))THEN
+  CALL lag_rep%mat_create(mat)
+ELSE
+  CALL mat%zero
+END IF
+perp_diff = perp_ratio
+par_diff = 1.0_r8 - perp_diff
+nce = lag_rep%nce
+np = lag_rep%quad%np
+!$omp parallel private(j,gop,det,pdop,A_par,A_perp,B_nodal,bnorm,w_par,w_perp,curved,goptmp,m,vol,jc,jr)
+ALLOCATE(j(nce), gop(3, nce), pdop(nce, nce), A_par(nce, np), A_perp(nce, 3*np))
+!$omp do schedule(guided)
+DO i = 1, lag_rep%mesh%nc
+  CALL lag_rep%ncdofs(i, j)
+  curved = cell_is_curved(lag_rep%mesh, i)
+  DO m = 1, np
+    IF(curved .OR. m == 1)CALL lag_rep%mesh%jacobian(i, lag_rep%quad%pts(:,m), goptmp, vol)
+    det = vol * lag_rep%quad%wts(m)
+    CALL oft_lag_geval_all(lag_rep, i, lag_rep%quad%pts(:,m), gop, goptmp)
+    CALL B_interp%interp(i, lag_rep%quad%pts(:,m), goptmp, B_nodal)
+    bnorm = MAX(SQRT(SUM(B_nodal**2)), 1.0d-30)
+    B_nodal = B_nodal / bnorm
+    w_par = SQRT(MAX(par_diff * det, 0.0_r8))
+    w_perp = SQRT(MAX(perp_diff * det, 0.0_r8))
+    DO jr = 1, nce
+      A_par(jr, m) = w_par * (gop(1, jr)*B_nodal(1) + gop(2, jr)*B_nodal(2) + gop(3, jr)*B_nodal(3))
+      A_perp(jr, 3*m - 2) = w_perp * gop(1, jr)
+      A_perp(jr, 3*m - 1) = w_perp * gop(2, jr)
+      A_perp(jr, 3*m)     = w_perp * gop(3, jr)
+    END DO
+  END DO
+  CALL DSYRK('L', 'N', nce, np, 1.0_r8, A_par, nce, 0.0_r8, pdop, nce)
+  CALL DSYRK('L', 'N', nce, 3*np, 1.0_r8, A_perp, nce, 1.0_r8, pdop, nce)
+  DO jc = 2, nce
+    DO jr = 1, jc - 1
+      pdop(jr, jc) = pdop(jc, jr)
+    END DO
+  END DO
+  DO jr = 1, nce
+    IF(be_flag(j(jr)))THEN
+      pdop(jr, :) = 0.0_r8
+      pdop(:, jr) = 0.0_r8
+    END IF
+  END DO
+  CALL mat%atomic_add_values(j, j, pdop, nce, nce)
+END DO
+DEALLOCATE(j, gop, pdop, A_par, A_perp)
+!$omp end parallel
+ALLOCATE(pdop(1, 1), j(1))
+pdop(1, 1) = 1.0_r8
+DO i = 1, lag_rep%ne
+  IF(lag_rep%be(i))CYCLE
+  IF(.NOT.be_flag(i))CYCLE
+  j(1) = i
+  CALL mat%add_values(j, j, pdop, 1, 1)
+END DO
+DO i = 1, lag_rep%nbe
+  IF(.NOT.lag_rep%linkage%leo(i))CYCLE
+  IF(.NOT.be_flag(lag_rep%lbe(i)))CYCLE
+  j(1) = lag_rep%lbe(i)
+  CALL mat%add_values(j, j, pdop, 1, 1)
+END DO
+DEALLOCATE(j, pdop)
+CALL lag_rep%vec_create(oft_lag_vec)
+CALL mat%assemble(oft_lag_vec)
+CALL oft_lag_vec%delete()
+DEALLOCATE(oft_lag_vec)
+DEBUG_STACK_POP
+END SUBROUTINE assemble_const_pdop
+!------------------------------------------------------------------------------
 !> Assemble SPD 3D anisotropic conduction matrix with spatially varying
 !! perpendicular diffusivity \f$ \kappa_\perp(s_\Phi(T_0(\mathbf{x}))) \f$
 !------------------------------------------------------------------------------
 SUBROUTINE assemble_kperp_pdop(fe_rep, mat, B_interp, T_interp, T_max, T_wall, &
-    nhist, sPhi_of_sT, nv, kperp_of_sPhi, be_flag, gamma_of_sPhi)
+    nhist, sPhi_of_sT, nv, kperp_of_sPhi, be_flag, gamma_of_sPhi, aniso_eps, &
+    cache_bhat, cache_sphi, cache_det, cache_goptmp, cache_ready)
 CLASS(oft_afem_type), TARGET, INTENT(inout) :: fe_rep
 CLASS(oft_matrix), POINTER, INTENT(inout) :: mat
 CLASS(fem_interp), INTENT(inout) :: B_interp
@@ -3996,12 +4106,15 @@ INTEGER(i4), INTENT(in) :: nhist, nv
 REAL(r8), INTENT(in) :: sPhi_of_sT(0:nhist), kperp_of_sPhi(0:nv)
 LOGICAL, INTENT(in) :: be_flag(:)
 REAL(r8), OPTIONAL, INTENT(in) :: gamma_of_sPhi(0:nv)
+REAL(r8), OPTIONAL, INTENT(in) :: aniso_eps
+REAL(r8), OPTIONAL, INTENT(inout) :: cache_bhat(:,:,:), cache_sphi(:,:), cache_det(:,:), cache_goptmp(:,:,:,:)
+LOGICAL, OPTIONAL, INTENT(inout) :: cache_ready
 INTEGER(i4) :: i, m, jr, jc, nce, np, ngam
 INTEGER(i4), ALLOCATABLE :: j(:)
 REAL(r8) :: vol, det, goptmp(3,4), B_nodal(3), bnorm, Tval(1), sT, s_phi, k_perp_q, par_q, gam_q
-REAL(r8) :: w_par, w_perp, w_gam
+REAL(r8) :: w_par, w_perp, w_gam, eps_fix, alpha_q
 REAL(r8), ALLOCATABLE :: gop(:,:), rop(:), pdop(:,:), A_par(:,:), A_perp(:,:), A_gam(:,:)
-LOGICAL :: curved, has_gamma
+LOGICAL :: curved, has_gamma, has_fixed_aniso, use_cache, fill_cache
 CLASS(oft_vector), POINTER :: oft_lag_vec
 CLASS(oft_scalar_fem), POINTER :: lag_rep
 EXTERNAL :: DSYRK
@@ -4014,9 +4127,27 @@ ELSE
   CALL mat%zero
 END IF
 has_gamma = PRESENT(gamma_of_sPhi)
+has_fixed_aniso = .FALSE.
+eps_fix = 0.0_r8
+IF(PRESENT(aniso_eps))THEN
+  IF(aniso_eps > 0.0_r8)THEN
+    has_fixed_aniso = .TRUE.
+    eps_fix = aniso_eps
+  END IF
+END IF
+use_cache = .FALSE.
+fill_cache = .FALSE.
+IF(PRESENT(cache_bhat) .AND. PRESENT(cache_sphi) .AND. PRESENT(cache_det) .AND. &
+   PRESENT(cache_goptmp) .AND. PRESENT(cache_ready))THEN
+  IF(cache_ready)THEN
+    use_cache = .TRUE.
+  ELSE
+    fill_cache = .TRUE.
+  END IF
+END IF
 nce = lag_rep%nce
 np = lag_rep%quad%np
-!$omp parallel private(j,gop,rop,det,pdop,A_par,A_perp,A_gam,B_nodal,bnorm,Tval,sT,s_phi,k_perp_q,par_q,gam_q,w_par,w_perp,w_gam,curved,goptmp,m,vol,jc,jr,ngam)
+!$omp parallel private(j,gop,rop,det,pdop,A_par,A_perp,A_gam,B_nodal,bnorm,Tval,sT,s_phi,k_perp_q,par_q,gam_q,w_par,w_perp,w_gam,alpha_q,curved,goptmp,m,vol,jc,jr,ngam)
 ALLOCATE(j(nce), gop(3, nce), rop(nce), pdop(nce, nce))
 ALLOCATE(A_par(nce, np), A_perp(nce, 3*np))
 IF(has_gamma)ALLOCATE(A_gam(nce, np))
@@ -4026,17 +4157,36 @@ DO i = 1, lag_rep%mesh%nc
   curved = cell_is_curved(lag_rep%mesh, i)
   ngam = 0_i4
   DO m = 1, np
-    IF(curved .OR. m == 1)CALL lag_rep%mesh%jacobian(i, lag_rep%quad%pts(:,m), goptmp, vol)
-    det = vol * lag_rep%quad%wts(m)
-    CALL oft_lag_geval_all(lag_rep, i, lag_rep%quad%pts(:,m), gop, goptmp)
-    CALL B_interp%interp(i, lag_rep%quad%pts(:,m), goptmp, B_nodal)
-    bnorm = MAX(SQRT(SUM(B_nodal**2)), 1.0d-30)
-    B_nodal = B_nodal / bnorm
-    CALL T_interp%interp(i, lag_rep%quad%pts(:,m), goptmp, Tval)
-    sT = MIN(MAX(1.0_r8 - (Tval(1) - T_wall) / MAX(T_max - T_wall, 1.0d-30), 0.0_r8), 1.0_r8)
-    s_phi = eval_1d_uniform(nhist, sPhi_of_sT, sT)
+    IF(use_cache)THEN
+      goptmp = cache_goptmp(:, :, m, i)
+      det = cache_det(m, i)
+      B_nodal = cache_bhat(:, m, i)
+      s_phi = cache_sphi(m, i)
+      CALL oft_lag_geval_all(lag_rep, i, lag_rep%quad%pts(:,m), gop, goptmp)
+    ELSE
+      IF(curved .OR. m == 1)CALL lag_rep%mesh%jacobian(i, lag_rep%quad%pts(:,m), goptmp, vol)
+      det = vol * lag_rep%quad%wts(m)
+      CALL oft_lag_geval_all(lag_rep, i, lag_rep%quad%pts(:,m), gop, goptmp)
+      CALL B_interp%interp(i, lag_rep%quad%pts(:,m), goptmp, B_nodal)
+      bnorm = MAX(SQRT(SUM(B_nodal**2)), 1.0d-30)
+      B_nodal = B_nodal / bnorm
+      CALL T_interp%interp(i, lag_rep%quad%pts(:,m), goptmp, Tval)
+      sT = MIN(MAX(1.0_r8 - (Tval(1) - T_wall) / MAX(T_max - T_wall, 1.0d-30), 0.0_r8), 1.0_r8)
+      s_phi = eval_1d_uniform(nhist, sPhi_of_sT, sT)
+      IF(fill_cache)THEN
+        cache_goptmp(:, :, m, i) = goptmp
+        cache_det(m, i) = det
+        cache_bhat(:, m, i) = B_nodal
+        cache_sphi(m, i) = s_phi
+      END IF
+    END IF
     k_perp_q = eval_1d_uniform(nv, kperp_of_sPhi, s_phi)
-    par_q = 1.0_r8 - k_perp_q
+    IF(has_fixed_aniso)THEN
+      alpha_q = k_perp_q / eps_fix
+      par_q = alpha_q * (1.0_r8 - eps_fix)
+    ELSE
+      par_q = 1.0_r8 - k_perp_q
+    END IF
     w_par = SQRT(MAX(par_q * det, 0.0_r8))
     w_perp = SQRT(MAX(k_perp_q * det, 0.0_r8))
     DO jr = 1, nce
@@ -4079,6 +4229,7 @@ END DO
 DEALLOCATE(j, gop, rop, pdop, A_par, A_perp)
 IF(has_gamma)DEALLOCATE(A_gam)
 !$omp end parallel
+IF(fill_cache)cache_ready = .TRUE.
 ALLOCATE(pdop(1, 1), j(1))
 pdop(1, 1) = 1.0_r8
 DO i = 1, lag_rep%ne
@@ -4179,6 +4330,37 @@ CALL MPI_BCAST(arr_out, nv + 1_i4, OFT_MPI_R8, 0, oft_env%COMM, ierr)
 DEBUG_STACK_POP
 END SUBROUTINE load_1d_sphi_table
 !------------------------------------------------------------------------------
+!> Apply SPD diagonally scaled preconditioner: u = S_k * (P_0^{-1} (S_k * g))
+!------------------------------------------------------------------------------
+SUBROUTINE diag_scaled_pre_apply(self, u, g)
+CLASS(diag_scaled_pre), INTENT(inout) :: self !< Preconditioner object
+CLASS(oft_vector), INTENT(inout) :: u !< Output preconditioned vector
+CLASS(oft_vector), INTENT(inout) :: g !< Input residual vector
+DEBUG_STACK_PUSH
+IF(.NOT.ASSOCIATED(self%work_in))CALL g%new(self%work_in)
+CALL self%work_in%copy(g)
+CALL self%work_in%mult(self%scale_vec)
+CALL u%set(0.0_r8)
+CALL self%base_pre%apply(u, self%work_in)
+CALL u%mult(self%scale_vec)
+DEBUG_STACK_POP
+END SUBROUTINE diag_scaled_pre_apply
+!------------------------------------------------------------------------------
+!> Release internal scratch storage for @ref diag_scaled_pre
+!------------------------------------------------------------------------------
+SUBROUTINE diag_scaled_pre_delete(self, propogate)
+CLASS(diag_scaled_pre), INTENT(inout) :: self !< Preconditioner object
+LOGICAL, OPTIONAL, INTENT(in) :: propogate !< Unused (base_pre owned externally)
+DEBUG_STACK_PUSH
+IF(ASSOCIATED(self%work_in))THEN
+  CALL self%work_in%delete()
+  DEALLOCATE(self%work_in)
+END IF
+NULLIFY(self%base_pre, self%scale_vec, self%A, self%pre, self%bc)
+self%initialized = .FALSE.
+DEBUG_STACK_POP
+END SUBROUTINE diag_scaled_pre_delete
+!------------------------------------------------------------------------------
 !> Direct 3D SPD anisotropic conduction pressure solver (`kperp_matched`)
 !!
 !! Solves the strictly symmetric positive-definite (SPD) 3D anisotropic
@@ -4211,7 +4393,7 @@ END SUBROUTINE load_1d_sphi_table
 SUBROUTINE equil_solve_kperp_matched_p(ml_lag, B_interp, T_vec, T_max, T_wall, spec, state, &
     p_vec, perp_ratio, core_cut, quad_order, hold_p0, n_passes, k_min_fac, k_max_fac, &
     env_halfwin, diag_file, mask_sol, lcfs_clamp, mask_islands, k_mask_max, kperp_persist, kperp_omega, &
-    uniform_q, direct_transport, kperp_prof_file, q_prof_file, s_stoch_persist, freeze_topo)
+    uniform_q, direct_transport, kperp_prof_file, q_prof_file, s_stoch_persist, freeze_topo, fixed_aniso)
 TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ml_lag
 CLASS(fem_interp), INTENT(inout) :: B_interp
 CLASS(oft_vector), TARGET, INTENT(inout) :: T_vec
@@ -4223,34 +4405,39 @@ REAL(r8), INTENT(in) :: perp_ratio
 REAL(r8), OPTIONAL, INTENT(in) :: core_cut, k_min_fac, k_max_fac, env_halfwin, k_mask_max, kperp_omega
 INTEGER(i4), OPTIONAL, INTENT(in) :: quad_order, n_passes
 LOGICAL, OPTIONAL, INTENT(in) :: hold_p0, mask_sol, lcfs_clamp, mask_islands, uniform_q
-LOGICAL, OPTIONAL, INTENT(in) :: direct_transport, freeze_topo
+LOGICAL, OPTIONAL, INTENT(in) :: direct_transport, freeze_topo, fixed_aniso
 CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: diag_file, kperp_prof_file, q_prof_file
 REAL(r8), OPTIONAL, INTENT(inout) :: kperp_persist(0:300), s_stoch_persist
 INTEGER(i4), PARAMETER :: nhist = 4096_i4, nv = 300_i4
 INTEGER(i4) :: i, k, ipass, npass_eff, qord, ierr, idx_lo, hw, k_lo, k_hi, io_u, cg_its_tot
-INTEGER(i4) :: n_anch, isl_cnt, n_sol_tr, k_anch_lo, k_anch_hi, k_sl_hi
+INTEGER(i4) :: n_anch, isl_cnt, n_sol_tr, k_anch_lo, k_anch_hi, k_sl_hi, n_fac_p
 REAL(r8) :: cut_src, cut_src_eff, kmin_f, kmax_f, hw_sp, k_min, k_max, k_mask_hi, omega_kp, ds_p, sp_k, frac, s_loc
 REAL(r8) :: Te, Ti, ne, ni, dTe, dTi, dne, dni, p_val, dp_val, q_max_tab
 REAL(r8) :: a3, b3, c3, rhs_norm, res_norm, pmax_loc, pmax_curr, p_scale_fin
 REAL(r8) :: slope_num, slope_den, g_ref, k_ratio_min, k_ratio_max, aniso_min, aniso_max
-REAL(r8) :: c_anch, k_num_est, d_eff_k, fac_k
+REAL(r8) :: c_anch, k_num_est, d_eff_k, fac_k, t_asm, t_p0, t_cg, t_cdf, r_dyn
 REAL(r8) :: s_stoch, s_open, sT_lcfs, sT_lo, sT_hi, sp_bar, sp_lo, sp_hi, dsp_i, rel_std_i
 REAL(r8) :: sp_isl_lo, sp_isl_hi, isl_dsp_max, w_isl, w_reg, p_sol_max
-REAL(r8), POINTER :: vals(:), tvals(:)
+REAL(r8), POINTER :: vals(:), tvals(:), d0_vals(:), dk_vals(:), sc_vals(:)
 REAL(r8), ALLOCATABLE :: sPhi_T0(:), sPhi_curr(:), p0_of_sPhi(:), p_of_sPhi(:)
 REAL(r8), ALLOCATABLE :: g_raw(:), g_med3(:), g_env(:), p_ref(:), dp_ref_abs(:)
-REAL(r8), ALLOCATABLE :: kperp_of_sPhi(:), log_kp(:), w_nested(:), gamma_sol(:), q_tab(:)
+REAL(r8), ALLOCATABLE :: kperp_of_sPhi(:), kperp_pre0(:), log_kp(:), w_nested(:), gamma_sol(:), q_tab(:)
+REAL(r8), ALLOCATABLE :: qcache_bhat(:,:,:), qcache_sphi(:,:), qcache_det(:,:), qcache_goptmp(:,:,:,:)
 REAL(r8), ALLOCATABLE, TARGET :: Q_of_sT(:)
 CLASS(oft_afem_type), POINTER :: lag_rep
 CLASS(oft_scalar_fem), POINTER :: slag_rep
 CLASS(oft_mesh), POINTER :: mesh
-CLASS(oft_vector), POINTER :: src_vec, rhs_Q, rhs_work
-CLASS(oft_matrix), POINTER :: mop, pdop
-CLASS(oft_solver), POINTER :: cg_sol, bj_pre
+CLASS(oft_vector), POINTER :: src_vec, rhs_Q, rhs_work, scale_vec
+CLASS(oft_matrix), POINTER :: mop, pdop, pdop0
+CLASS(oft_solver), POINTER :: cg_sol, bj_pre0
+TYPE(diag_scaled_pre), TARGET :: ds_pre
+TYPE(oft_timer) :: sub_t
 TYPE(oft_lag_rinterp) :: T0_rloc
 TYPE(s_table_interp) :: Q_interp
 LOGICAL :: do_hold_p0, do_mask_sol, do_lcfs_clamp, do_mask_islands, do_uniform_q
-LOGICAL :: do_direct, has_kperp_file, has_q_file, has_persist, do_freeze_topo, in_isl
+LOGICAL :: do_direct, has_kperp_file, has_q_file, has_persist, do_freeze_topo, do_fixed_aniso, in_isl
+LOGICAL :: qcache_ready
+REAL(r8) :: aniso_eps_arg
 DEBUG_STACK_PUSH
 lag_rep => ml_lag%current_level
 IF(.NOT.oft_3D_lagrange_cast(slag_rep, lag_rep))CALL oft_abort("Incorrect FE type", &
@@ -4263,7 +4450,7 @@ END IF
 cut_src_eff = cut_src
 qord = 6
 IF(PRESENT(quad_order))qord = quad_order
-do_hold_p0 = .TRUE.
+do_hold_p0 = .FALSE.
 IF(PRESENT(hold_p0))do_hold_p0 = hold_p0
 has_kperp_file = .FALSE.
 IF(PRESENT(kperp_prof_file))THEN
@@ -4285,12 +4472,12 @@ IF(PRESENT(uniform_q))do_uniform_q = uniform_q
 do_mask_islands = (.NOT. do_direct)
 IF(PRESENT(mask_islands))do_mask_islands = mask_islands
 IF(do_mask_sol)do_mask_islands = .TRUE.
-npass_eff = 3
+npass_eff = 5
 IF(PRESENT(n_passes))npass_eff = MAX(n_passes, 0_i4)
 IF(do_direct)npass_eff = 0_i4
-kmin_f = 0.1_r8
+kmin_f = 0.02_r8
 IF(PRESENT(k_min_fac))kmin_f = k_min_fac
-kmax_f = 10.0_r8
+kmax_f = 100.0_r8
 IF(PRESENT(k_max_fac))kmax_f = k_max_fac
 k_mask_hi = 5.0d-5
 IF(PRESENT(k_mask_max))k_mask_hi = MIN(MAX(k_mask_max, perp_ratio), 5.0d-3)
@@ -4302,14 +4489,23 @@ IF(PRESENT(kperp_persist) .AND. (.NOT. do_direct))THEN
 END IF
 do_freeze_topo = .FALSE.
 IF(PRESENT(freeze_topo))do_freeze_topo = freeze_topo
+do_fixed_aniso = .TRUE.
+IF(PRESENT(fixed_aniso))do_fixed_aniso = fixed_aniso
+aniso_eps_arg = MERGE(perp_ratio, -1.0_r8, do_fixed_aniso)
 hw_sp = 0.06_r8
 IF(PRESENT(env_halfwin))hw_sp = env_halfwin
-k_min = MAX(kmin_f * perp_ratio, 1.0d-10)
-k_max = MIN(MAX(kmax_f * perp_ratio, k_mask_hi), 5.0d-3)
-IF(.NOT.(do_mask_sol .OR. do_mask_islands))k_max = MIN(kmax_f * perp_ratio, 1.0d-3)
+IF(do_fixed_aniso)THEN
+  k_min = MAX(kmin_f * perp_ratio, 1.0d-12)
+  k_max = MAX(kmax_f, 100.0_r8) * perp_ratio
+  k_mask_hi = MIN(MAX(k_mask_hi, perp_ratio), 100.0_r8 * perp_ratio)
+ELSE
+  k_min = MAX(kmin_f * perp_ratio, 1.0d-10)
+  k_max = MIN(MAX(kmax_f * perp_ratio, k_mask_hi), 5.0d-3)
+  IF(.NOT.(do_mask_sol .OR. do_mask_islands))k_max = MIN(kmax_f * perp_ratio, 1.0d-3)
+END IF
 ALLOCATE(sPhi_T0(0:nhist), sPhi_curr(0:nhist), p0_of_sPhi(0:nv), p_of_sPhi(0:nv), Q_of_sT(0:nhist))
 ALLOCATE(g_raw(0:nv), g_med3(0:nv), g_env(0:nv), p_ref(0:nv), dp_ref_abs(0:nv))
-ALLOCATE(kperp_of_sPhi(0:nv), log_kp(0:nv), w_nested(0:nv), gamma_sol(0:nv), q_tab(0:nv))
+ALLOCATE(kperp_of_sPhi(0:nv), kperp_pre0(0:nv), log_kp(0:nv), w_nested(0:nv), gamma_sol(0:nv), q_tab(0:nv))
 w_nested = 1.0_r8
 gamma_sol = 0.0_r8
 s_stoch = 1.0_r8
@@ -4445,7 +4641,8 @@ IF((do_mask_sol .OR. do_lcfs_clamp .OR. do_mask_islands .OR. do_uniform_q) .AND.
 END IF
 !--- 2. Build fixed, strictly positive smooth core-only source rhs_Q = int Q(s_Phi) N_i dV
 !--- Q(s_Phi) = 1 in inner core, C^2 smoothstep to 0 strictly before cut_src_eff
-NULLIFY(src_vec, rhs_Q, rhs_work, mop, pdop, cg_sol, bj_pre, vals, tvals)
+NULLIFY(src_vec, rhs_Q, rhs_work, scale_vec, mop, pdop, pdop0, cg_sol, bj_pre0, vals, tvals, d0_vals, dk_vals, sc_vals)
+t_asm = 0.0_r8; t_p0 = 0.0_r8; t_cg = 0.0_r8; t_cdf = 0.0_r8; n_fac_p = 1_i4
 CALL ml_lag%vec_create(rhs_Q)
 CALL ml_lag%vec_create(rhs_work)
 IF(has_q_file)THEN
@@ -4535,22 +4732,45 @@ ELSE
 END IF
 T0_rloc%u => T_vec
 CALL T0_rloc%setup(lag_rep)
-IF(do_lcfs_clamp .OR. has_persist .OR. has_kperp_file .OR. (do_direct .AND. do_mask_islands))THEN
-  IF(do_lcfs_clamp .AND. s_stoch < 0.97_r8)THEN
-    CALL assemble_kperp_pdop(lag_rep, pdop, B_interp, T0_rloc, T_max, T_wall, &
-      nhist, sPhi_T0, nv, kperp_of_sPhi, lag_rep%global%gbe, gamma_of_sPhi=gamma_sol)
+! Allocate per-quadrature-point cache (B_hat, s_phi, det, goptmp) when multiple passes run
+qcache_ready = .FALSE.
+IF(npass_eff > 0_i4)THEN
+  ALLOCATE(qcache_bhat(3, slag_rep%quad%np, mesh%nc), qcache_sphi(slag_rep%quad%np, mesh%nc))
+  ALLOCATE(qcache_det(slag_rep%quad%np, mesh%nc), qcache_goptmp(3, 4, slag_rep%quad%np, mesh%nc))
+END IF
+CALL sub_t%tick()
+IF(do_lcfs_clamp .OR. has_persist .OR. has_kperp_file .OR. (do_direct .AND. do_mask_islands) .OR. do_fixed_aniso)THEN
+  IF(npass_eff > 0_i4)THEN
+    IF(do_lcfs_clamp .AND. s_stoch < 0.97_r8)THEN
+      CALL assemble_kperp_pdop(lag_rep, pdop0, B_interp, T0_rloc, T_max, T_wall, &
+        nhist, sPhi_T0, nv, kperp_of_sPhi, lag_rep%global%gbe, gamma_of_sPhi=gamma_sol, aniso_eps=aniso_eps_arg, &
+        cache_bhat=qcache_bhat, cache_sphi=qcache_sphi, cache_det=qcache_det, &
+        cache_goptmp=qcache_goptmp, cache_ready=qcache_ready)
+    ELSE
+      CALL assemble_kperp_pdop(lag_rep, pdop0, B_interp, T0_rloc, T_max, T_wall, &
+        nhist, sPhi_T0, nv, kperp_of_sPhi, lag_rep%global%gbe, aniso_eps=aniso_eps_arg, &
+        cache_bhat=qcache_bhat, cache_sphi=qcache_sphi, cache_det=qcache_det, &
+        cache_goptmp=qcache_goptmp, cache_ready=qcache_ready)
+    END IF
   ELSE
-    CALL assemble_kperp_pdop(lag_rep, pdop, B_interp, T0_rloc, T_max, T_wall, &
-      nhist, sPhi_T0, nv, kperp_of_sPhi, lag_rep%global%gbe)
+    IF(do_lcfs_clamp .AND. s_stoch < 0.97_r8)THEN
+      CALL assemble_kperp_pdop(lag_rep, pdop0, B_interp, T0_rloc, T_max, T_wall, &
+        nhist, sPhi_T0, nv, kperp_of_sPhi, lag_rep%global%gbe, gamma_of_sPhi=gamma_sol, aniso_eps=aniso_eps_arg)
+    ELSE
+      CALL assemble_kperp_pdop(lag_rep, pdop0, B_interp, T0_rloc, T_max, T_wall, &
+        nhist, sPhi_T0, nv, kperp_of_sPhi, lag_rep%global%gbe, aniso_eps=aniso_eps_arg)
+    END IF
   END IF
 ELSE
-  CALL oft_lag_getpdop(lag_rep, pdop, B_interp, 'list', perp=perp_ratio, be_flag=lag_rep%global%gbe)
+  CALL assemble_const_pdop(lag_rep, pdop0, B_interp, perp_ratio, lag_rep%global%gbe)
 END IF
+t_asm = t_asm + sub_t%tock()
+CALL sub_t%tick()
 CALL create_cg_solver(cg_sol)
-CALL create_bjacobi_pre(bj_pre, 1)
-cg_sol%A => pdop
-bj_pre%A => pdop
-cg_sol%pre => bj_pre
+CALL create_bjacobi_pre(bj_pre0, 1)
+cg_sol%A => pdop0
+bj_pre0%A => pdop0
+cg_sol%pre => bj_pre0
 cg_sol%its = 8000
 cg_sol%atol = MAX(1.0d-10 * rhs_norm, 1.0d-18)
 cg_sol%rtol = 1.0d-10
@@ -4560,12 +4780,18 @@ CALL rhs_work%add(0.0_r8, 1.0_r8, rhs_Q)
 CALL cg_sol%apply(p_vec, rhs_work)
 cg_its_tot = cg_sol%cits
 CALL cg_sol%delete(); DEALLOCATE(cg_sol)
-CALL bj_pre%delete(); DEALLOCATE(bj_pre)
-CALL pdop%delete(); DEALLOCATE(pdop); NULLIFY(pdop)
+t_p0 = t_p0 + sub_t%tock()
+IF(npass_eff > 0_i4)THEN
+  CALL ml_lag%vec_create(scale_vec)
+  ds_pre%base_pre => bj_pre0
+  ds_pre%scale_vec => scale_vec
+  kperp_pre0 = kperp_of_sPhi
+END IF
 !--- 5. Iterative trace-free Phi(p) -> kperp(s_Phi) calibration & direct SPD solve
 hw = MAX(4_i4, NINT(hw_sp * REAL(nv, r8), i4))
 p0_of_sPhi = 0.0_r8
 DO ipass = 1, npass_eff
+  CALL sub_t%tick()
   CALL p_vec%get_local(vals)
   pmax_loc = MAXVAL(vals)
   DEALLOCATE(vals)
@@ -4576,6 +4802,7 @@ DO ipass = 1, npass_eff
 #endif
   CALL build_phi_cdf_of_T(mesh, lag_rep, B_interp, p_vec, pmax_curr, 0.0_r8, &
     state%taxis, state%nfp, qord, nhist, sPhi_curr)
+  t_cdf = t_cdf + sub_t%tock()
   ! Invert monotonically to p_norm(s_Phi)
   p_of_sPhi(0) = 1.0_r8
   p_of_sPhi(nv) = 0.0_r8
@@ -4644,7 +4871,9 @@ DO ipass = 1, npass_eff
   END IF
   c_anch = MAX(c_anch / REAL(MAX(n_anch, 1_i4), r8), 1.0d-6)
   ! Effective numerical perpendicular floor estimate so updates step cleanly out of k_num
-  IF(do_uniform_q)THEN
+  IF(do_fixed_aniso)THEN
+    k_num_est = 0.0_r8
+  ELSE IF(do_uniform_q)THEN
     k_num_est = perp_ratio
   ELSE
     k_num_est = MAX(10.0_r8 * perp_ratio, 1.0d-6)
@@ -4657,7 +4886,9 @@ DO ipass = 1, npass_eff
       a3 = MAX(dp_ref_abs(k), 0.12_r8)
     END IF
     fac_k = g_env(k) / (c_anch * a3)
-    IF(do_uniform_q)THEN
+    IF(do_fixed_aniso)THEN
+      fac_k = MIN(MAX(fac_k, 0.15_r8), 6.0_r8)
+    ELSE IF(do_uniform_q)THEN
       fac_k = MIN(MAX(fac_k, 0.20_r8), 4.0_r8)
     ELSE IF(do_mask_sol .OR. do_lcfs_clamp .OR. do_mask_islands)THEN
       fac_k = MIN(MAX(fac_k, 0.12_r8), 8.0_r8)
@@ -4667,9 +4898,16 @@ DO ipass = 1, npass_eff
     IF(sp_k > 0.45_r8 .AND. (.NOT.do_uniform_q))fac_k = MIN(fac_k, 1.0_r8)
     d_eff_k = (kperp_of_sPhi(k) + k_num_est) * (fac_k**MERGE(0.75_r8, 0.8_r8, do_uniform_q)) - k_num_est
     ! Preserve full target anisotropy outside nested core:
-    ! With uniform_q, allow mild smooth calibration (<= kmax_f*perp_ratio) across the entire nested
-    ! plasma up to s_stoch (masked island/SOL bands below override to k_mask_hi).
-    IF(do_uniform_q)THEN
+    ! With fixed_aniso, alpha(s_Phi) scales BOTH kpar and kperp (constant anisotropy 1/perp_ratio),
+    ! blending smoothly back to alpha=1 past s_stoch so gamma_sol keeps its exact SOL decay length.
+    IF(do_fixed_aniso)THEN
+      IF(s_stoch >= 0.97_r8)THEN
+        b3 = kmax_f * perp_ratio
+      ELSE
+        b3 = (kmax_f * perp_ratio) * smoothstep5((s_stoch - sp_k) / 0.04_r8) + &
+             perp_ratio * (1.0_r8 - smoothstep5((s_stoch - sp_k) / 0.04_r8))
+      END IF
+    ELSE IF(do_uniform_q)THEN
       IF(s_stoch >= 0.97_r8)THEN
         b3 = MIN(kmax_f * perp_ratio, 1.0d-3)
       ELSE
@@ -4680,7 +4918,11 @@ DO ipass = 1, npass_eff
       b3 = k_max * smoothstep5((0.28_r8 - sp_k) / 0.10_r8) + perp_ratio * (1.0_r8 - smoothstep5((0.28_r8 - sp_k) / 0.10_r8))
     END IF
     kperp_of_sPhi(k) = MIN(MAX(d_eff_k, k_min), b3)
-    ! In masked island / SOL bands, raise kperp smoothly toward k_mask_hi inside the 3D SPD PDE
+    IF(do_fixed_aniso .AND. s_stoch < 0.97_r8)THEN
+      w_reg = smoothstep5((s_stoch - sp_k) / 0.04_r8)
+      kperp_of_sPhi(k) = EXP(w_reg * LOG(kperp_of_sPhi(k)) + (1.0_r8 - w_reg) * LOG(perp_ratio))
+    END IF
+    ! In masked island / SOL bands, raise kperp (or alpha) smoothly toward k_mask_hi inside the 3D SPD PDE
     IF((do_mask_sol .OR. do_mask_islands) .AND. w_nested(k) < 0.999_r8)THEN
       IF((.NOT.do_lcfs_clamp) .OR. sp_k < s_stoch)THEN
         kperp_of_sPhi(k) = EXP(w_nested(k) * LOG(kperp_of_sPhi(k)) + (1.0_r8 - w_nested(k)) * LOG(k_mask_hi))
@@ -4702,31 +4944,111 @@ DO ipass = 1, npass_eff
     END DO
   END IF
   ! Assemble SPD anisotropic conduction operator with kperp_new(s_Phi(T_0(x))) and solve for p_vec
+  CALL sub_t%tick()
   IF(do_lcfs_clamp .AND. s_stoch < 0.97_r8)THEN
     CALL assemble_kperp_pdop(lag_rep, pdop, B_interp, T0_rloc, T_max, T_wall, &
-      nhist, sPhi_T0, nv, kperp_of_sPhi, lag_rep%global%gbe, gamma_of_sPhi=gamma_sol)
+      nhist, sPhi_T0, nv, kperp_of_sPhi, lag_rep%global%gbe, gamma_of_sPhi=gamma_sol, aniso_eps=aniso_eps_arg, &
+      cache_bhat=qcache_bhat, cache_sphi=qcache_sphi, cache_det=qcache_det, &
+      cache_goptmp=qcache_goptmp, cache_ready=qcache_ready)
   ELSE
     CALL assemble_kperp_pdop(lag_rep, pdop, B_interp, T0_rloc, T_max, T_wall, &
-      nhist, sPhi_T0, nv, kperp_of_sPhi, lag_rep%global%gbe)
+      nhist, sPhi_T0, nv, kperp_of_sPhi, lag_rep%global%gbe, aniso_eps=aniso_eps_arg, &
+      cache_bhat=qcache_bhat, cache_sphi=qcache_sphi, cache_det=qcache_det, &
+      cache_goptmp=qcache_goptmp, cache_ready=qcache_ready)
   END IF
-  CALL create_cg_solver(cg_sol)
-  CALL create_bjacobi_pre(bj_pre, 1)
-  cg_sol%A => pdop
-  bj_pre%A => pdop
-  cg_sol%pre => bj_pre
-  cg_sol%its = 8000
-  cg_sol%atol = MAX(1.0d-10 * rhs_norm, 1.0d-18)
-  cg_sol%rtol = 1.0d-10
-  cg_sol%pm = .FALSE.
-  CALL p_vec%set(0.0_r8)
-  CALL rhs_work%add(0.0_r8, 1.0_r8, rhs_Q)
-  CALL cg_sol%apply(p_vec, rhs_work)
-  res_norm = SQRT(MAX(rhs_work%dot(rhs_work), 0.0_r8))
-  cg_its_tot = cg_its_tot + cg_sol%cits
-  CALL cg_sol%delete(); DEALLOCATE(cg_sol)
-  CALL bj_pre%delete(); DEALLOCATE(bj_pre)
-  CALL pdop%delete(); DEALLOCATE(pdop); NULLIFY(pdop)
+  t_asm = t_asm + sub_t%tock()
+  ! Decide between SPD diagonally scaled LU reuse (r_dyn <= 2) vs fresh LU factorization.
+  ! Cap reused-LU PCG at 35 iterations (~0.5x LU cost); if unconverged, immediately
+  ! refresh the base LU so reuse is strictly guaranteed never to be slower than LU.
+  r_dyn = MAXVAL(kperp_of_sPhi / MAX(kperp_pre0, 1.0d-30)) / &
+          MAX(MINVAL(kperp_of_sPhi / MAX(kperp_pre0, 1.0d-30)), 1.0d-30)
+  CALL sub_t%tick()
+  IF(r_dyn > 2.0_r8)THEN
+    ! Large localized diffusivity jump (e.g. Pass 1 or IslandMask onset): refresh base LU directly
+    CALL bj_pre0%delete(); DEALLOCATE(bj_pre0)
+    CALL pdop0%delete(); DEALLOCATE(pdop0)
+    pdop0 => pdop; NULLIFY(pdop)
+    CALL create_bjacobi_pre(bj_pre0, 1)
+    bj_pre0%A => pdop0
+    ds_pre%base_pre => bj_pre0
+    kperp_pre0 = kperp_of_sPhi
+    n_fac_p = n_fac_p + 1_i4
+    CALL create_cg_solver(cg_sol)
+    cg_sol%A => pdop0
+    cg_sol%pre => bj_pre0
+    cg_sol%its = 8000
+    cg_sol%atol = MAX(1.0d-10 * rhs_norm, 1.0d-18)
+    cg_sol%rtol = 1.0d-10
+    cg_sol%pm = .FALSE.
+    CALL p_vec%set(0.0_r8)
+    CALL rhs_work%add(0.0_r8, 1.0_r8, rhs_Q)
+    CALL cg_sol%apply(p_vec, rhs_work)
+    res_norm = SQRT(MAX(rhs_work%dot(rhs_work), 0.0_r8))
+    cg_its_tot = cg_its_tot + cg_sol%cits
+    CALL cg_sol%delete(); DEALLOCATE(cg_sol)
+    t_p0 = t_p0 + sub_t%tock()
+  ELSE
+    ! Reuse factored bj_pre0 via exact SPD diagonal similarity scaling: P_k^{-1} = S_k * P_0^{-1} * S_k
+    CALL pdop0%D%get_local(d0_vals)
+    CALL pdop%D%get_local(dk_vals)
+    CALL scale_vec%get_local(sc_vals)
+    DO i = 1, lag_rep%ne
+      sc_vals(i) = SQRT(MAX(d0_vals(i), 1.0d-30) / MAX(dk_vals(i), 1.0d-30))
+    END DO
+    CALL scale_vec%restore_local(sc_vals)
+    DEALLOCATE(d0_vals, dk_vals, sc_vals)
+    NULLIFY(d0_vals, dk_vals, sc_vals)
+    CALL create_cg_solver(cg_sol)
+    cg_sol%A => pdop
+    cg_sol%pre => ds_pre
+    cg_sol%its = 35
+    cg_sol%atol = MAX(1.0d-10 * rhs_norm, 1.0d-18)
+    cg_sol%rtol = 1.0d-10
+    cg_sol%pm = .FALSE.
+    CALL p_vec%set(0.0_r8)
+    CALL rhs_work%add(0.0_r8, 1.0_r8, rhs_Q)
+    CALL cg_sol%apply(p_vec, rhs_work)
+    res_norm = SQRT(MAX(rhs_work%dot(rhs_work), 0.0_r8))
+    cg_its_tot = cg_its_tot + cg_sol%cits
+    CALL cg_sol%delete(); DEALLOCATE(cg_sol)
+    t_cg = t_cg + sub_t%tock()
+    IF(res_norm > MAX(1.0d-9 * rhs_norm, 1.0d-17))THEN
+      ! Reused preconditioner did not converge within 35 iters: refresh base LU & finish solve
+      CALL sub_t%tick()
+      CALL bj_pre0%delete(); DEALLOCATE(bj_pre0)
+      CALL pdop0%delete(); DEALLOCATE(pdop0)
+      pdop0 => pdop; NULLIFY(pdop)
+      CALL create_bjacobi_pre(bj_pre0, 1)
+      bj_pre0%A => pdop0
+      ds_pre%base_pre => bj_pre0
+      kperp_pre0 = kperp_of_sPhi
+      n_fac_p = n_fac_p + 1_i4
+      CALL create_cg_solver(cg_sol)
+      cg_sol%A => pdop0
+      cg_sol%pre => bj_pre0
+      cg_sol%its = 8000
+      cg_sol%atol = MAX(1.0d-10 * rhs_norm, 1.0d-18)
+      cg_sol%rtol = 1.0d-10
+      cg_sol%pm = .FALSE.
+      CALL p_vec%set(0.0_r8)
+      CALL rhs_work%add(0.0_r8, 1.0_r8, rhs_Q)
+      CALL cg_sol%apply(p_vec, rhs_work)
+      res_norm = SQRT(MAX(rhs_work%dot(rhs_work), 0.0_r8))
+      cg_its_tot = cg_its_tot + cg_sol%cits
+      CALL cg_sol%delete(); DEALLOCATE(cg_sol)
+      t_p0 = t_p0 + sub_t%tock()
+    ELSE
+      CALL pdop%delete(); DEALLOCATE(pdop); NULLIFY(pdop)
+    END IF
+  END IF
 END DO
+IF(npass_eff > 0_i4)THEN
+  CALL ds_pre%delete()
+  CALL scale_vec%delete(); DEALLOCATE(scale_vec)
+END IF
+CALL bj_pre0%delete(); DEALLOCATE(bj_pre0)
+CALL pdop0%delete(); DEALLOCATE(pdop0); NULLIFY(pdop0)
+IF(ALLOCATED(qcache_bhat))DEALLOCATE(qcache_bhat, qcache_sphi, qcache_det, qcache_goptmp)
 IF(PRESENT(kperp_persist))kperp_persist = kperp_of_sPhi
 CALL T0_rloc%delete()
 CALL rhs_work%delete(); DEALLOCATE(rhs_work)
@@ -4764,12 +5086,12 @@ DO k = 1, nv - 1
   p_of_sPhi(k) = MAX(1.0_r8 - s_loc, 0.0_r8)
 END DO
 IF(npass_eff == 0)p0_of_sPhi = p_of_sPhi
-IF(do_direct)THEN
+IF(do_direct .OR. (s_stoch >= 0.97_r8 .AND. MINVAL(w_nested) > 0.99_r8))THEN
   p_scale_fin = p_ref(0) / MAX(pmax_curr, 1.0d-30)
 ELSE
-  ! Match nested core gradient weighted by w_nested on s_Phi in [0.12, min(0.45, s_stoch)]
+  ! Match nested core gradient weighted by w_nested on s_Phi in [0.12, min(0.45/0.85, s_stoch)]
   slope_num = 0.0_r8; slope_den = 0.0_r8
-  k_sl_hi = NINT(MIN(0.45_r8, MAX(s_stoch - 0.01_r8, 0.25_r8)) * REAL(nv, r8), i4)
+  k_sl_hi = NINT(MIN(MERGE(0.85_r8, 0.45_r8, do_fixed_aniso), MAX(s_stoch - 0.02_r8, 0.25_r8)) * REAL(nv, r8), i4)
   DO k = NINT(0.12_r8 * REAL(nv, r8), i4), k_sl_hi
     c3 = w_nested(k)
     a3 = c3 * MAX((p_of_sPhi(k - 1) - p_of_sPhi(k + 1)) / (2.0_r8 * ds_p), 0.0_r8) * pmax_curr
@@ -4789,16 +5111,22 @@ END IF
 CALL p_vec%scale(p_scale_fin)
 k_ratio_min = MINVAL(kperp_of_sPhi) / MAX(perp_ratio, 1.0d-30)
 k_ratio_max = MAXVAL(kperp_of_sPhi) / MAX(perp_ratio, 1.0d-30)
-aniso_min = (1.0_r8 - MAXVAL(kperp_of_sPhi)) / MAX(MAXVAL(kperp_of_sPhi), 1.0d-30)
-aniso_max = (1.0_r8 - MINVAL(kperp_of_sPhi)) / MAX(MINVAL(kperp_of_sPhi), 1.0d-30)
+IF(do_fixed_aniso)THEN
+  aniso_min = (1.0_r8 - perp_ratio) / MAX(perp_ratio, 1.0d-30)
+  aniso_max = aniso_min
+ELSE
+  aniso_min = (1.0_r8 - MAXVAL(kperp_of_sPhi)) / MAX(MAXVAL(kperp_of_sPhi), 1.0d-30)
+  aniso_max = (1.0_r8 - MINVAL(kperp_of_sPhi)) / MAX(MINVAL(kperp_of_sPhi), 1.0d-30)
+END IF
 p_sol_max = 0.0_r8
 IF(s_stoch < 0.95_r8)THEN
   p_sol_max = MAXVAL(p_of_sPhi(MIN(NINT((s_stoch + 0.04_r8) * REAL(nv, r8), i4), nv):nv))
 END IF
-IF(oft_env%head_proc)WRITE(*,'(4X,A,I3,A,2ES9.2,A,2ES9.2,A,F6.3,A,F6.3,A,ES9.2)') &
-  'KperpMatched: cg_its=', cg_its_tot, '  kp/kp0=[', k_ratio_min, k_ratio_max, &
+IF(oft_env%head_proc)WRITE(*,'(4X,A,I5,A,I2,A,2ES9.2,A,2ES9.2,A,F6.3,A,F6.3,A,ES9.2,A,4F6.2,A)') &
+  'KperpMatched: cg_its=', cg_its_tot, '  nfac=', n_fac_p, '  kp/kp0=[', k_ratio_min, k_ratio_max, &
   ']  kpar/kp=[', aniso_min, aniso_max, ']  p0/pref=', (pmax_curr*p_scale_fin)/MAX(p_ref(0), 1.0d-30), &
-  '  p(0.35)/p0=', p_of_sPhi(NINT(0.35_r8 * REAL(nv, r8), i4)), '  p_sol/p0=', p_sol_max
+  '  p(0.35)/p0=', p_of_sPhi(NINT(0.35_r8 * REAL(nv, r8), i4)), '  p_sol/p0=', p_sol_max, &
+  '  t(asm,p0,cg,cdf)=[', t_asm, t_p0, t_cg, t_cdf, ']'
 IF(PRESENT(diag_file))THEN
   IF(LEN_TRIM(diag_file) > 0 .AND. oft_env%head_proc)THEN
     OPEN(NEWUNIT=io_u, FILE=TRIM(diag_file), STATUS='REPLACE')
@@ -4809,13 +5137,13 @@ IF(PRESENT(diag_file))THEN
       sp_k = REAL(k, r8) * ds_p
       WRITE(io_u, '(9ES16.7)') sp_k, p0_of_sPhi(k), p_of_sPhi(k), &
         kperp_of_sPhi(k) / MAX(perp_ratio, 1.0d-30), &
-        (1.0_r8 - kperp_of_sPhi(k)) / MAX(kperp_of_sPhi(k), 1.0d-30), &
+        MERGE(aniso_min, (1.0_r8 - kperp_of_sPhi(k)) / MAX(kperp_of_sPhi(k), 1.0d-30), do_fixed_aniso), &
         p_ref(k), p_of_sPhi(k) * pmax_curr * p_scale_fin, w_nested(k), gamma_sol(k)
     END DO
     CLOSE(io_u)
   END IF
 END IF
-DEALLOCATE(sPhi_T0, sPhi_curr, p0_of_sPhi, p_of_sPhi, Q_of_sT, g_raw, g_med3, g_env, p_ref, dp_ref_abs, kperp_of_sPhi, log_kp, w_nested, gamma_sol, q_tab)
+DEALLOCATE(sPhi_T0, sPhi_curr, p0_of_sPhi, p_of_sPhi, Q_of_sT, g_raw, g_med3, g_env, p_ref, dp_ref_abs, kperp_of_sPhi, kperp_pre0, log_kp, w_nested, gamma_sol, q_tab)
 DEBUG_STACK_POP
 END SUBROUTINE equil_solve_kperp_matched_p
 END MODULE xmhd_equil_diag

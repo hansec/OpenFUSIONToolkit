@@ -103,11 +103,13 @@ REAL(r8) :: dt_relax = 2.0e-3_r8
 REAL(r8) :: dt_max = 6.0e-3_r8
 REAL(r8) :: ser_factor = 1.3_r8
 REAL(r8) :: dB_tol = 1.0e-5_r8
-INTEGER(i4) :: kperp_n_passes = 3
-REAL(r8) :: kperp_min_fac = 0.1_r8
-REAL(r8) :: kperp_max_fac = 10.0_r8
+INTEGER(i4) :: kperp_n_passes = 5
+REAL(r8) :: kperp_min_fac = 0.02_r8
+REAL(r8) :: kperp_max_fac = 100.0_r8
 REAL(r8) :: kperp_mask_max = 5.0e-5_r8
 REAL(r8) :: kperp_omega = 0.5_r8
+LOGICAL :: kperp_hold_p0 = .FALSE.
+LOGICAL :: kperp_fixed_aniso = .TRUE.
 LOGICAL :: kperp_uniform_q = .TRUE.
 LOGICAL :: kperp_lcfs_clamp = .TRUE.
 LOGICAL :: kperp_mask_islands = .TRUE.
@@ -132,7 +134,7 @@ NAMELIST/stellamaker_options/order,minlev,nfp,ns,ntr,nfp_trace,prof_type, &
   n_outer,nsteps_first,nsteps_inner,divclean_freq,flux,vac_R0,vac_Z0, &
   trace_phi_frac,n0,n_edge,T0,T_edge,target_Itor,perp_ratio,tracer_core_cut, &
   dt_relax,dt_max,ser_factor,dB_tol,kperp_n_passes,kperp_min_fac,kperp_max_fac, &
-  kperp_mask_max,kperp_omega,kperp_uniform_q,kperp_lcfs_clamp,kperp_mask_islands, &
+  kperp_mask_max,kperp_omega,kperp_hold_p0,kperp_fixed_aniso,kperp_uniform_q,kperp_lcfs_clamp,kperp_mask_islands, &
   kperp_mask_sol,kperp_direct_transport,kperp_prof_file,q_prof_file, &
   fix_Ip_target,use_psi_profile,ext_prof_on_psi,write_poinc,write_poinc_p, &
   profile_mode,vmec_init_file,ext_p_file,ext_lam_file,restart_file,save_file, &
@@ -341,18 +343,21 @@ DO k = 1, n_outer
     END IF
   ELSE IF(use_kperp_matched)THEN
     IF(k == 1 .OR. (MOD(k, 2_i4) == 0_i4 .AND. k <= n_outer - 2_i4))THEN
-      CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=MIN(nfp_trace, 360_i4), &
+      CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, &
+        nfp_trace=MERGE(MIN(nfp_trace, 360_i4), &
+          MERGE(MIN(nfp_trace, 240_i4), MIN(nfp_trace, 360_i4), k <= n_outer - 3_i4), &
+          (s_stoch_persist > 0.0_r8 .AND. s_stoch_persist < 0.90_r8)), &
         phi_launch=phi_launch_rad)
     END IF
     CALL equil_solve_kperp_matched_p(xmhd_ML_lagrange, B_fe, T_vec, T_max, 0.0_r8, &
       spec, state, p_vec, perp_ratio, core_cut=tracer_core_cut, quad_order=2*order+2, &
-      n_passes=MERGE(1_i4, kperp_n_passes, k > n_outer - 2_i4), &
+      hold_p0=kperp_hold_p0, n_passes=MERGE(kperp_n_passes, MERGE(2_i4, 1_i4, k == 2_i4), k == 1_i4), &
       k_min_fac=kperp_min_fac, k_max_fac=kperp_max_fac, &
       mask_sol=kperp_mask_sol, lcfs_clamp=kperp_lcfs_clamp, mask_islands=kperp_mask_islands, &
       k_mask_max=kperp_mask_max, kperp_persist=kperp_persist, kperp_omega=kperp_omega, &
       uniform_q=kperp_uniform_q, direct_transport=kperp_direct_transport, &
       kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file, &
-      s_stoch_persist=s_stoch_persist, freeze_topo=(k > n_outer - 2_i4))
+      s_stoch_persist=s_stoch_persist, freeze_topo=(k > n_outer - 2_i4), fixed_aniso=kperp_fixed_aniso)
     IF(LEN_TRIM(ext_lam_file) > 0)THEN
       CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
         spec, state=state, lam_mu_vec=lam_mu_vec)
@@ -407,13 +412,13 @@ ELSE IF(use_kperp_matched)THEN
   END IF
   CALL equil_solve_kperp_matched_p(xmhd_ML_lagrange, B_fe, T_vec, T_max, 0.0_r8, &
     spec, state, p_vec, perp_ratio, core_cut=tracer_core_cut, quad_order=2*order+2, &
-    n_passes=MERGE(kperp_n_passes, 1_i4, n_outer == 0), &
+    hold_p0=kperp_hold_p0, n_passes=MERGE(kperp_n_passes, 1_i4, n_outer == 0), &
     k_min_fac=kperp_min_fac, k_max_fac=kperp_max_fac, &
     mask_sol=kperp_mask_sol, lcfs_clamp=kperp_lcfs_clamp, mask_islands=kperp_mask_islands, &
     k_mask_max=kperp_mask_max, kperp_persist=kperp_persist, kperp_omega=kperp_omega, &
     uniform_q=kperp_uniform_q, direct_transport=kperp_direct_transport, &
     kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file, &
-    s_stoch_persist=s_stoch_persist, freeze_topo=(n_outer > 0))
+    s_stoch_persist=s_stoch_persist, freeze_topo=(n_outer > 0), fixed_aniso=kperp_fixed_aniso)
 ELSE
   CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
     spec, p_vec=p_vec, state=state)
