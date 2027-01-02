@@ -27,8 +27,10 @@
  xmhd_therm_equil=F
  xmhd_mfnk=T
  xmhd_diss_centered=T
- xmhd_si=0.25
+ xmhd_si=0.0
  xmhd_si_sound=0.0
+ xmhd_drag=10.0
+ xmhd_v_subgrid=1.5e-3
  ew_forcing=T
  ew_eta_max=0.35
  bbc='bc'
@@ -37,10 +39,10 @@
  tbc='d'
  visc_type='kin'
  mu_ion=200.0
- dt=0.002
+ dt=0.005
  eta=1.0
  eta_temp=-1.0
- nu_visc=150.0
+ nu_visc=10.0
  nu_par=-1.0
  lin_tol=1.e-8
  lin_rtol=1.e-10
@@ -52,7 +54,8 @@
  xmhd_nparts=1,1,1
 /
 &stellamaker_options
- order=2
+ order=3
+ marker_order=4
  nfp=5
  flux=2.10706
  vac_R0=5.9685
@@ -68,13 +71,13 @@
  T_edge=100.0
  perp_ratio=1.0e-5
  marker_core_cut=0.0
- profile_mode='marker_lcfs'
+ profile_mode='kperp_matched'
  n_outer=6
- nsteps_first=4
- nsteps_inner=4
- dt_relax=0.002
- dt_max=0.006
- ser_factor=1.3
+ nsteps_first=2
+ nsteps_inner=2
+ dt_relax=0.005
+ dt_max=0.005
+ ser_factor=1.0
  divclean_freq=2
  dB_tol=1.0e-5
  use_psi_profile=T

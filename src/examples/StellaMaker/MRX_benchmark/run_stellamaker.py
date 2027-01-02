@@ -224,6 +224,10 @@ def parse_stage_log(log_text):
     if m:
         info["t_tot_s"] = float(m.group(1))
 
+    m = re.search(r"TIMING_PROD\s+\[s\]:\s+tot=\s*([0-9.]+)", log_text)
+    if m:
+        info["t_prod_s"] = float(m.group(1))
+
     m = re.search(r"<beta>\s*\[%\]\s*=\s*([0-9.+-eEdD]+)\s+I_tor\s*\[kA\]\s*=\s*([0-9.+-eEdD]+)", log_text)
     if m:
         info["beta_pct"] = float(m.group(1))
@@ -280,6 +284,12 @@ def build_recipe_stages(args, base_text, group):
             d["xmhd_v_subgrid"] = args.v_subgrid
         return d
 
+    def apply_marker_order(eq_dict, mhd_order, default_inc=False):
+        if args.marker_order is not None:
+            eq_dict["marker_order"] = args.marker_order
+        elif default_inc:
+            eq_dict["marker_order"] = mhd_order + 1
+
     if args.recipe == "monolithic":
         # Single-stage uniform Monolithic Coupled (B, V) PTC across p = 2, 3, 4
         # (with perpendicular subgrid Hartmann stabilization xmhd_v_subgrid for even p)
@@ -298,6 +308,7 @@ def build_recipe_stages(args, base_text, group):
             "out_prefix": base_prefix,
             "write_poinc": True,
         }
+        apply_marker_order(eq_upd, order)
         if is_ncsx_driver:
             eq_upd["reset_V"] = False
             eq_upd["restart_order"] = 0
@@ -336,6 +347,7 @@ def build_recipe_stages(args, base_text, group):
             "out_prefix": "{}_s1".format(base_prefix),
             "write_poinc": False,
         }
+        apply_marker_order(s1_eq, order)
         if is_ncsx_driver:
             s1_eq["reset_V"] = False
             s1_eq["restart_order"] = 0
@@ -364,6 +376,7 @@ def build_recipe_stages(args, base_text, group):
             "out_prefix": base_prefix,
             "write_poinc": True,
         }
+        apply_marker_order(s2_eq, order)
         if is_ncsx_driver:
             s2_eq["reset_V"] = False
             s2_eq["restart_order"] = 0
@@ -379,7 +392,7 @@ def build_recipe_stages(args, base_text, group):
         )
 
     elif args.recipe == "two-stage":
-        # Canonical p=2 Block-Schur -> p=3 Monolithic PTC prolongation
+        # Canonical p=2 Block-Schur -> p=3, p_T=4 Monolithic PTC prolongation
         if not is_ncsx_driver:
             raise ValueError(
                 "Cross-order prolongation (p=2 -> p=3) requires MUG_ncsx_equil "
@@ -388,6 +401,22 @@ def build_recipe_stages(args, base_text, group):
             )
         s1_ckpt = "{}_s1_p2.h5".format(base_prefix)
         s2_ckpt = "{}_s2_p3.h5".format(base_prefix)
+        s2_eq = {
+            "order": 3,
+            "restart_order": 2,
+            "reset_V": False,
+            "n_outer": args.s2_outer,
+            "nsteps_first": 2,
+            "nsteps_inner": 2,
+            "dt_relax": args.mono_dt,
+            "dt_max": args.mono_dt,
+            "ser_factor": 1.0,
+            "restart_file": s1_ckpt,
+            "save_file": s2_ckpt,
+            "out_prefix": base_prefix,
+            "write_poinc": True,
+        }
+        apply_marker_order(s2_eq, 3, default_inc=True)
         stages.append(
             {
                 "name": "stage1_block_schur_p2",
@@ -397,6 +426,7 @@ def build_recipe_stages(args, base_text, group):
                 "xmhd": {"xmhd_si": 0.25, "eta": 0.5, "nu_visc": 150.0, "dt": 2.0e-3},
                 "equil": {
                     "order": 2,
+                    "marker_order": 3,
                     "restart_order": 0,
                     "reset_V": False,
                     "n_outer": args.s1_outer,
@@ -418,21 +448,7 @@ def build_recipe_stages(args, base_text, group):
                 "precision": args.precision,
                 "order": 3,
                 "xmhd": mono_xmhd_dict(),
-                "equil": {
-                    "order": 3,
-                    "restart_order": 2,
-                    "reset_V": False,
-                    "n_outer": args.s2_outer,
-                    "nsteps_first": 2,
-                    "nsteps_inner": 2,
-                    "dt_relax": args.mono_dt,
-                    "dt_max": args.mono_dt,
-                    "ser_factor": 1.0,
-                    "restart_file": s1_ckpt,
-                    "save_file": s2_ckpt,
-                    "out_prefix": base_prefix,
-                    "write_poinc": True,
-                },
+                "equil": s2_eq,
             }
         )
 
@@ -517,6 +533,7 @@ def build_recipe_stages(args, base_text, group):
             if is_ncsx_driver:
                 eq_upd["reset_V"] = False
                 eq_upd["restart_order"] = 0
+            apply_marker_order(eq_upd, order, default_inc=True)
             stages.append(
                 {
                     "name": "flatten_{}_p{}".format(tag, order),
@@ -559,6 +576,7 @@ def build_recipe_stages(args, base_text, group):
         }
         if is_ncsx_driver:
             eq_upd["reset_V"] = False
+        apply_marker_order(eq_upd, order, default_inc=True)
         stages.append(
             {
                 "name": "vmec_warm_monolithic_p{}".format(order),
@@ -650,6 +668,12 @@ def main():
         help="Multi-stage workflow recipe to execute",
     )
     ap.add_argument("--order", type=int, default=None, help="Override FE polynomial order (default: from input)")
+    ap.add_argument(
+        "--marker-order",
+        type=int,
+        default=None,
+        help="Decoupled scalar FE order p_T for marker T and p (e.g., 4 with --order 3)",
+    )
     ap.add_argument("--prefix", default=None, help="Override out_prefix for outputs and checkpoints")
     ap.add_argument(
         "--precision",

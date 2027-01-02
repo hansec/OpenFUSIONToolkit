@@ -11,14 +11,14 @@ Do **not** hand-edit multi-stage namelists or XML preconditioner files when a st
 
 | Goal | Command |
 |---|---|
-| Uniform `FP64` Monolithic PTC (`p = 2, 3, 4` on hexes) | `python3 run_stellamaker.py --exe <exe> --base-in oft.in --recipe monolithic --order 3 --precision fp64` |
-| Canonical `p = 2 -> p = 3` (`MUG_ncsx_equil`) | `python3 run_stellamaker.py --exe <exe> --base-in oft.in --recipe two-stage --precision fp64` |
-| Same-order Block-Schur $\to$ Monolithic polish (`StellaMaker_MRX` or `MUG_ncsx_equil`) | `python3 run_stellamaker.py --exe <exe> --base-in oft.in --recipe polish --order 3 --precision fp64` |
-| Island / stochastic pressure flattening (`grad_masked`, broad VMEC core + flat edge) | `python3 run_stellamaker.py --exe <exe> --base-in oft_li383.in --recipe flatten --profile-mode grad_masked --perp-schedule 1e-6,1e-7` |
-| Warm start from a 3D VMEC equilibrium (`1.6–3.1×` faster) | `python3 run_stellamaker.py --exe <exe> --base-in oft.in --recipe vmec-warm --vmec-bin vmec_b3d.bin` |
+| Production Monolithic `FP32` PTC (`p = 3, p_T = 4` on hexes) | `python3 run_stellamaker.py --exe <exe> --base-in oft.in --recipe monolithic --order 3 --marker-order 4 --precision fp32` |
+| Canonical `p = 2 -> p = 3, p_T = 4` (`MUG_ncsx_equil`) | `python3 run_stellamaker.py --exe <exe> --base-in oft.in --recipe two-stage --precision fp32` |
+| Same-order Block-Schur $\to$ Monolithic polish (`StellaMaker_MRX` or `MUG_ncsx_equil`) | `python3 run_stellamaker.py --exe <exe> --base-in oft.in --recipe polish --order 3 --marker-order 4 --precision fp32` |
+| Island / stochastic pressure flattening (`kperp_matched`, fixed-aniso + LCFS clamp) | `python3 run_stellamaker.py --exe <exe> --base-in oft_li383.in --recipe flatten --profile-mode kperp_matched --order 3 --marker-order 4 --precision fp32 --perp-schedule 1e-6` |
+| Warm start from a 3D VMEC equilibrium (`1.5–2.3×` faster) | `python3 run_stellamaker.py --exe <exe> --base-in oft.in --recipe vmec-warm --order 3 --marker-order 4 --precision fp32 --vmec-bin vmec_b3d.bin` |
 | Free-boundary Level 1 $\to$ Level 2 open boundary (`MUG_ncsx_equil`) | `python3 run_stellamaker.py --exe <exe> --base-in oft.in --recipe freeb --core-cut 0.65` |
 
-Add `--dry-run` to inspect generated stage inputs and XMLs before launching, `--precision fp32` when RAM-constrained on large (`>= 500k`-DOF) CPU solves, and `--v-subgrid 0` only when targeting an older binary without `xmhd_v_subgrid`.
+Add `--dry-run` to inspect generated stage inputs and XMLs before launching, `--precision fp64` for canonical `FP64` reference benchmarks, and `--v-subgrid 0` only when targeting an older binary without `xmhd_v_subgrid`.
 
 ## 2. Engineering Judgment Decisions (Not Hardcoded in the Script)
 
@@ -38,7 +38,7 @@ Add `--dry-run` to inspect generated stage inputs and XMLs before launching, `--
 - **Always prevent nested BLAS threading:** `OPENBLAS_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`.
 - **Single-node CPU parallelism:** Prefer `1` MPI rank $\times$ OpenMP threads (`ppn = 1`) with shared-memory sparse direct LU (`STRUMPACK` gave the best single-node CPU performance on 16-core AMD Ryzen and Apple M5 Max; on NVIDIA GPUs use `cuDSS` when available).
 - **Apple Silicon (Darwin `libgomp`) nuance:** On `order = 2` Block-Schur and moderate-size `p = 3` solves, `OMP_NUM_THREADS = 12` with `VECLIB_MAXIMUM_THREADS = 1` avoids Darwin `libgomp` pthread synchronization contention and beats `16–18` threads.
-- **Preconditioner rules:** Always keep `row_perm = F` (unless extreme `eta_vac_ratio > 1000` causes zero pivots), `comp_type = none` (disable BLR/HSS compression), `xmhd_nparts = 1, 1, 1` (no 1-level Additive-Schwarz), and `marker_use_mg = F`.
+- **Preconditioner rules:** Always keep `row_perm = F` (unless extreme `eta_vac_ratio > 1000` causes zero pivots), `comp_type = none` (disable BLR/HSS compression), `xmhd_nparts = 1, 1, 1` (1-level cell-mode Additive Schwarz is `3.9–6.4×` slower on MHD and `5–14×` slower on marker-$T$ solves on 1 MPI rank), and `marker_use_mg = F`. Block-Schur (`lower`, `xmhd_si = 0.25`, `nu_visc = 150`, `dt = 2e-3`) cuts RAM `~42%` as a fallback at `p = 3` (use `FP64` or `dt <= 1e-3` / `nu_visc = 300` on high-$B$ fine meshes), while Monolithic `FP32` (`xmhd_si = 0`) is fastest at `p = 3`.
 
 ## 3. Troubleshooting Checklist
 

@@ -38,7 +38,8 @@ The same system is also advanced by the \ref xmhd_lag "Lagrange only" variant, s
 For preconditioning 3-D MUG solves, see \ref doc_solvers_basic_schur "Physics-Based Block-Schur (MUG)" and
 \ref doc_solvers_basic_schwarz "Additive Schwarz" in \ref doc_solvers.
 
-For 2D slab and axisymmetric simulations see \ref doc_mug2d_main "MUG 2D".
+For 2D slab and axisymmetric simulations see \ref doc_mug2d_main "MUG 2D". For 3D static MHD equilibria
+with magnetic islands, stochastic layers, and free boundaries see \ref doc_stellamaker_main "StellaMaker".
 
 \section doc_mhd_main_perf Performance notes
 The primary implementation (\ref xmhd) evaluates the nonlinear residual and the Jacobian from a precomputed

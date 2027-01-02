@@ -49,10 +49,12 @@
  gmres_maxits=250
  xmhd_prefreq=20
  nl_update=8
+ xmhd_v_subgrid=1.5e-3
  xmhd_nparts=1,1,1
 /
 &stellamaker_options
  order=2
+ marker_order=3
  nfp=3
  flux=0.514386
  vac_R0=1.57812

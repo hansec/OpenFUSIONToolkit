@@ -15,6 +15,7 @@ The code is fully open-source and available on [GitHub](https://github.com/openf
 Currently the framework is used to implement the following physics modules:
 
  - \ref doc_gs_main "TokaMaker": Free-boundary Grad-Shafranov equilibrium solver (static and time-dependent)
+ - \ref doc_stellamaker_main "StellaMaker": 3D non-nested MHD equilibrium solver (fixed- and free-boundary)
  - \ref doc_tw_main "ThinCurr": 3D thin-wall electromagnetic simulation package
  - \ref doc_mhd_main "MUG": 3D linear/nonlinear extended MHD simulation package
  - \ref doc_mug2d_main "MUG 2D": 2D slab/axisymmetric linear/nonlinear MHD simulation package
@@ -56,6 +57,7 @@ functions present in the API.
 The following is a list of documented examples for using the OFT API
 
  - \ref doc_gs_main_ex "TokaMaker examples"
+ - \ref doc_stellamaker_main_ex "StellaMaker examples"
  - \ref doc_tw_main_ex "ThinCurr examples"
  - \ref doc_mhd_main_ex "MUG examples"
  - \ref doc_taylor_main "Marklin examples"
