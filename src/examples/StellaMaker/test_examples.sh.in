@@ -1,0 +1,31 @@
+#!/bin/bash
+
+log_path=$1
+ROOT_PATH=$(pwd)
+
+run_test() {
+  cd $1
+  start_time=$SECONDS
+  jupyter nbconvert --execute --to notebook --inplace --ExecutePreprocessor.timeout=600 --ExecutePreprocessor.kernel_name=@OFT_PY_KERNEL@ $2 > tmp.log 2>&1
+  if [ $? -ne 0 ]; then
+    elapsed=$((SECONDS - start_time))
+    echo "Example StellaMaker/$1/$2 failed in $elapsed seconds."
+    echo "" >> $log_path
+    echo "====== Begin StellaMaker/$1/$2 output ======" >> $log_path
+    cat tmp.log >> $log_path
+    echo "======  End StellaMaker/$1/$2 output  ======" >> $log_path
+    echo "" >> $log_path
+  else
+    elapsed=$((SECONDS - start_time))
+    echo "Example StellaMaker/$1/$2 ran successfully in $elapsed seconds."
+  fi
+  rm tmp.log
+  cd $ROOT_PATH
+}
+
+# MRX benchmark cases (W7-X fixed-boundary + NCSX li383)
+run_test MRX_benchmark MRX_benchmark_ex.ipynb
+
+# W7-X fixed-boundary and free-boundary cases
+run_test W7X W7X_fixed_boundary_ex.ipynb
+run_test W7X W7X_free_boundary_ex.ipynb

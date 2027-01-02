@@ -734,7 +734,8 @@ CONTAINS
 !! otherwise every small GEMM is threaded and the Jacobian build stops scaling with the number of OpenMP threads.
 !
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_read_settings(dt,lin_tol,nl_tol,rst_ind,nsteps,rst_freq,nclean,maxextrap,ittarget,nl_update)
+SUBROUTINE xmhd_read_settings(dt,lin_tol,nl_tol,rst_ind,nsteps,rst_freq,nclean,maxextrap,ittarget,nl_update, &
+  xml_root_in,allow_missing_nml)
 real(r8), intent(out) :: dt !< Initial timestep
 real(r8), intent(out) :: lin_tol !< Linear solver tolerance
 real(r8), intent(out) :: nl_tol !< Nonlinear solver tolerance
@@ -745,8 +746,13 @@ integer(i4), intent(out) :: nclean !< Frequency to clean divergence
 integer(i4), intent(out) :: maxextrap !< Extrapolation order for initial guess
 integer(i4), intent(out) :: ittarget !< Maximum number of linear iterations
 integer(i4), intent(out) :: nl_update !< Maximum number of linear iterations
+TYPE(xml_node), POINTER, OPTIONAL, INTENT(in) :: xml_root_in !< Optional XML root or pre node overriding oft_env%xml
+LOGICAL, OPTIONAL, INTENT(in) :: allow_missing_nml !< Allow missing xmhd_options namelist (keep defaults)?
 integer(i4) :: io_unit,ierr
 real(r8) :: nu_perp !< Legacy name for `nu_visc` (deprecated)
+LOGICAL :: allow_missing
+TYPE(xml_node), POINTER :: xml_src
+TYPE(xml_node) :: empty_xml_node
 !---
 namelist/xmhd_options/xmhd_jcb,xmhd_advec,xmhd_adv_den,xmhd_adv_temp,xmhd_hall,xmhd_ohmic, &
   xmhd_visc_heat,xmhd_brag,xmhd_upwind,xmhd_therm_equil,bbc,vbc,nbc,tbc,visc_type,dt,eta, &
@@ -782,10 +788,23 @@ nu_perp=-HUGE(nu_perp)
 !------------------------------------------------------------------------------
 ! Read-in Parameters
 !------------------------------------------------------------------------------
-open(NEWUNIT=io_unit,FILE=oft_env%ifile)
-read(io_unit,xmhd_options,IOSTAT=ierr)
-close(io_unit)
-if(ierr<0)call oft_abort('No MHD options found in input file.','xmhd_read_settings',__FILE__)
+allow_missing=.FALSE.
+IF(PRESENT(allow_missing_nml))allow_missing=allow_missing_nml
+IF(TRIM(oft_env%ifile)/='none')THEN
+  open(NEWUNIT=io_unit,FILE=oft_env%ifile,IOSTAT=ierr)
+  IF(ierr==0)THEN
+    read(io_unit,xmhd_options,IOSTAT=ierr)
+    close(io_unit)
+  ELSE
+    ierr=-1
+  END IF
+ELSE
+  ierr=-1
+END IF
+if(ierr<0)then
+  if(.not.allow_missing)call oft_abort('No MHD options found in input file.','xmhd_read_settings',__FILE__)
+  if(nu_visc<0.d0)nu_visc=1.d-2
+end if
 if(ierr>0)call oft_abort('Error parsing MHD options in input file.','xmhd_read_settings',__FILE__)
 !---Legacy name for fluid viscosity
 IF(nu_perp>-HUGE(nu_perp))THEN
@@ -797,12 +816,28 @@ IF(dt_max<0.d0)dt_max=dt
 xmhd_use_schur=.FALSE.
 xmhd_schur_type=1
 xmhd_schur_sv_scale=1.d0
-IF(ASSOCIATED(oft_env%xml))THEN
-  CALL xml_get_element(oft_env%xml,"xmhd",xmhd_root_node,ierr)
-  IF(ierr==0)THEN
-    !---Look for pre node
-    CALL xml_get_element(xmhd_root_node,"pre",xmhd_pre_node,ierr)
+xmhd_root_node=empty_xml_node
+xmhd_pre_node=empty_xml_node
+xml_src=>oft_env%xml
+IF(PRESENT(xml_root_in))THEN
+  IF(ASSOCIATED(xml_root_in))xml_src=>xml_root_in
+END IF
+IF(ASSOCIATED(xml_src))THEN
+  IF(xml_src%associated())THEN
+    CALL xml_get_element(xml_src,"xmhd",xmhd_root_node,ierr)
     IF(ierr==0)THEN
+      !---Look for pre node
+      CALL xml_get_element(xmhd_root_node,"pre",xmhd_pre_node,ierr)
+    ELSE
+      !---Allow caller to pass <xmhd> or <pre> node directly
+      CALL xml_get_element(xml_src,"pre",xmhd_pre_node,ierr)
+      IF(ierr==0)THEN
+        xmhd_root_node=xml_src
+      ELSE
+        xmhd_pre_node=xml_src
+      END IF
+    END IF
+    IF(xmhd_pre_node%associated())THEN
       CALL xmhd_parse_schur_xml(xmhd_pre_node,xmhd_use_schur,xmhd_schur_sv_scale,schur_type=xmhd_schur_type)
     END IF
   END IF
@@ -10223,8 +10258,9 @@ END SUBROUTINE xmhd_equil_set_eta
 !! builds composite FE operators, 2x2 Block-Schur preconditioner, MFNK/GMRES/Newton
 !! solvers, and divergence cleaner once for reuse across outer Picard iterations.
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_setup(initial_fields)
+SUBROUTINE xmhd_equil_setup(initial_fields, pre_xml_node)
 TYPE(xmhd_sub_fields), INTENT(inout) :: initial_fields !< Initial B, V, Ne (constant rho0 reference), Ti
+TYPE(xml_node), POINTER, OPTIONAL, INTENT(in) :: pre_xml_node !< Optional XML root/<xmhd>/<pre> node (falls back to oft_env%xml)
 INTEGER(i4) :: nlevels, i, rst_ind, nsteps, rst_freq, nclean, maxextrap
 INTEGER(i4), ALLOCATABLE :: levels(:)
 REAL(r8) :: dt, lin_tol, nl_tol
@@ -10241,8 +10277,13 @@ IF(.NOT.oft_3D_h1_cast(oft_hgrad, xmhd_ML_H1grad%current_level)) &
   CALL oft_abort("Invalid Grad FE object", "xmhd_equil_setup", __FILE__)
 mesh => oft_hcurl%mesh
 !--- Read standard xmhd_options namelist & XML
-CALL xmhd_read_settings(dt, lin_tol, nl_tol, rst_ind, nsteps, rst_freq, nclean, maxextrap, &
-  eq_ittarget, eq_nl_update)
+IF(PRESENT(pre_xml_node))THEN
+  CALL xmhd_read_settings(dt, lin_tol, nl_tol, rst_ind, nsteps, rst_freq, nclean, maxextrap, &
+    eq_ittarget, eq_nl_update, xml_root_in=pre_xml_node, allow_missing_nml=.TRUE.)
+ELSE
+  CALL xmhd_read_settings(dt, lin_tol, nl_tol, rst_ind, nsteps, rst_freq, nclean, maxextrap, &
+    eq_ittarget, eq_nl_update)
+END IF
 !--- Enforce equilibrium fixed-point (B, V) Backward Euler mode
 xmhd_adv_den = .FALSE.
 xmhd_adv_temp = .FALSE.
@@ -10858,6 +10899,8 @@ END SUBROUTINE xmhd_equil_tangent_cleanup
 !> Release all persistent storage allocated by @ref xmhd_equil_setup
 !------------------------------------------------------------------------------
 SUBROUTINE xmhd_equil_cleanup()
+INTEGER(i4) :: i
+TYPE(xml_node) :: empty_xml_node
 DEBUG_STACK_PUSH
 IF(tan_initialized)CALL xmhd_equil_tangent_cleanup()
 IF(.NOT.eq_initialized)THEN
@@ -10881,20 +10924,120 @@ END IF
 CALL eq_nksolver%delete()
 NULLIFY(xmhd_pre)
 CALL eq_solver%delete(.TRUE.)
+IF(xmhd_mfnk)CALL mfmat%delete()
 CALL eq_divout%delete()
 CALL xmhd_clear_b_proj_cache()
 CALL xmhd_v_subgrid_free()
 CALL xmhd_qcache_free()
 NULLIFY(xmhd_si_ref, xmhd_si_b_src, eq_p_field, eq_lam_mu_field, eq_eta_field)
 IF(ALLOCATED(xmhd_si_b_vlag))DEALLOCATE(xmhd_si_b_vlag)
-CALL eq_u%delete();  DEALLOCATE(eq_u)
-CALL eq_up%delete(); DEALLOCATE(eq_up)
-CALL eq_v%delete();  DEALLOCATE(eq_v)
+IF(ASSOCIATED(eq_u))THEN
+  CALL eq_u%delete(); DEALLOCATE(eq_u)
+END IF
+IF(ASSOCIATED(eq_up))THEN
+  CALL eq_up%delete(); DEALLOCATE(eq_up)
+END IF
+IF(ASSOCIATED(eq_v))THEN
+  CALL eq_v%delete(); DEALLOCATE(eq_v)
+END IF
 IF(ASSOCIATED(eq_sub_fields%B))THEN
   CALL eq_sub_fields%B%delete(); DEALLOCATE(eq_sub_fields%B)
 END IF
+NULLIFY(eq_sub_fields%V, eq_sub_fields%Ne, eq_sub_fields%Ti, &
+  eq_sub_fields%Te, eq_sub_fields%N2, eq_sub_fields%J2)
 IF(ALLOCATED(neg_flag))DEALLOCATE(neg_flag)
 IF(ALLOCATED(neg_source))DEALLOCATE(neg_source)
+!--- Release per-level operators, matrices, and BC masks
+IF(ASSOCIATED(oft_xmhd_ops_ML))THEN
+  DO i = 1, SIZE(oft_xmhd_ops_ML)
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%b1_bc))DEALLOCATE(oft_xmhd_ops_ML(i)%b1_bc)
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%b2_bc))DEALLOCATE(oft_xmhd_ops_ML(i)%b2_bc)
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%n_bc))DEALLOCATE(oft_xmhd_ops_ML(i)%n_bc)
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%t_bc))DEALLOCATE(oft_xmhd_ops_ML(i)%t_bc)
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%solid_node))DEALLOCATE(oft_xmhd_ops_ML(i)%solid_node)
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%v_bc_type))DEALLOCATE(oft_xmhd_ops_ML(i)%v_bc_type)
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%J))THEN
+      CALL oft_xmhd_ops_ML(i)%J%delete(); DEALLOCATE(oft_xmhd_ops_ML(i)%J)
+    END IF
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%J_BB))THEN
+      CALL oft_xmhd_ops_ML(i)%J_BB%delete(); DEALLOCATE(oft_xmhd_ops_ML(i)%J_BB)
+    END IF
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%S_V))THEN
+      CALL oft_xmhd_ops_ML(i)%S_V%delete(); DEALLOCATE(oft_xmhd_ops_ML(i)%S_V)
+    END IF
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%J_SS))THEN
+      CALL oft_xmhd_ops_ML(i)%J_SS%delete(); DEALLOCATE(oft_xmhd_ops_ML(i)%J_SS)
+    END IF
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%J_VB))THEN
+      CALL oft_xmhd_ops_ML(i)%J_VB%delete(); DEALLOCATE(oft_xmhd_ops_ML(i)%J_VB)
+    END IF
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%J_VS))THEN
+      CALL oft_xmhd_ops_ML(i)%J_VS%delete(); DEALLOCATE(oft_xmhd_ops_ML(i)%J_VS)
+    END IF
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%J_BV))THEN
+      CALL oft_xmhd_ops_ML(i)%J_BV%delete(); DEALLOCATE(oft_xmhd_ops_ML(i)%J_BV)
+    END IF
+    IF(ASSOCIATED(oft_xmhd_ops_ML(i)%J_SV))THEN
+      CALL oft_xmhd_ops_ML(i)%J_SV%delete(); DEALLOCATE(oft_xmhd_ops_ML(i)%J_SV)
+    END IF
+    NULLIFY(oft_xmhd_ops_ML(i)%interp, oft_xmhd_ops_ML(i)%A%up)
+  END DO
+  DEALLOCATE(oft_xmhd_ops_ML)
+END IF
+NULLIFY(oft_xmhd_ops)
+!--- Release MG matrix pointer tables
+IF(ASSOCIATED(ml_int))DEALLOCATE(ml_int)
+IF(ASSOCIATED(ml_J))DEALLOCATE(ml_J)
+IF(ASSOCIATED(ml_JBB))DEALLOCATE(ml_JBB)
+IF(ASSOCIATED(ml_SV))DEALLOCATE(ml_SV)
+IF(ASSOCIATED(ml_JSS))DEALLOCATE(ml_JSS)
+!--- Release cell overlap builders (after matrices that reference them)
+IF(ASSOCIATED(xmhd_cell_ovl))THEN
+  DO i = 1, SIZE(xmhd_cell_ovl)
+    CALL xmhd_cell_ovl(i)%delete()
+  END DO
+  DEALLOCATE(xmhd_cell_ovl)
+END IF
+IF(ASSOCIATED(xmhd_cell_ovl_B))THEN
+  DO i = 1, SIZE(xmhd_cell_ovl_B)
+    CALL xmhd_cell_ovl_B(i)%delete()
+  END DO
+  DEALLOCATE(xmhd_cell_ovl_B)
+END IF
+IF(ASSOCIATED(xmhd_cell_ovl_V))THEN
+  DO i = 1, SIZE(xmhd_cell_ovl_V)
+    CALL xmhd_cell_ovl_V(i)%delete()
+  END DO
+  DEALLOCATE(xmhd_cell_ovl_V)
+END IF
+IF(ASSOCIATED(xmhd_cell_ovl_S))THEN
+  DO i = 1, SIZE(xmhd_cell_ovl_S)
+    CALL xmhd_cell_ovl_S(i)%delete()
+  END DO
+  DEALLOCATE(xmhd_cell_ovl_S)
+END IF
+IF(ALLOCATED(xmhd_mat_mask))DEALLOCATE(xmhd_mat_mask)
+IF(ALLOCATED(eta_reg))DEALLOCATE(eta_reg)
+IF(ALLOCATED(reg_solid))DEALLOCATE(reg_solid)
+IF(ALLOCATED(xmhd_cell_shared))DEALLOCATE(xmhd_cell_shared)
+NULLIFY(xmhd_cell_shared_mesh)
+!--- Release composite FE representations and reset module pointers/flags
+IF(ML_xmhd_rep%nlevels > 0)CALL ML_xmhd_rep%delete()
+IF(ML_schur_B%nlevels > 0)CALL ML_schur_B%delete()
+IF(ML_schur_V%nlevels > 0)CALL ML_schur_V%delete()
+IF(ML_schur_S%nlevels > 0)CALL ML_schur_S%delete()
+NULLIFY(xmhd_rep, oft_lagrange, oft_hcurl, oft_hgrad, mg_mesh, mesh)
+NULLIFY(xmhd_ml_vecspace%ML_FE_rep, xmhd_ml_b_vs%ML_FE_rep, &
+  xmhd_ml_v_vs%ML_FE_rep, xmhd_ml_s_vs%ML_FE_rep)
+xmhd_root_node = empty_xml_node
+xmhd_pre_node = empty_xml_node
+xmhd_use_schur = .FALSE.
+xmhd_schur_has_s = .FALSE.
+te_ind = -1
+n2_ind = -1
+j2_ind = -1
+vel_scale = -1.d0
+temp_scale = -1.d0
 eq_initialized = .FALSE.
 DEBUG_STACK_POP
 END SUBROUTINE xmhd_equil_cleanup

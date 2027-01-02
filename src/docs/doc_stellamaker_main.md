@@ -21,9 +21,16 @@ Key Fortran modules:
    memory-constrained solves
 
 \section doc_stellamaker_main_ex StellaMaker Examples
-The following documented example demonstrates fixed-boundary W7-X verification and island-bearing
-NCSX `li383` pressure flattening on curved quadratic hexahedral meshes:
+The following documented examples illustrate usage of StellaMaker for fixed-boundary W7-X
+verification, island-bearing NCSX `li383` pressure flattening, and Level-2 open free-boundary
+50-coil W7-X equilibria on curved quadratic hexahedral meshes:
 
+**Python interface**
+ - \subpage doc_stellamaker_mrx_py_ex
+ - \subpage doc_stellamaker_w7x_fixb_ex
+ - \subpage doc_stellamaker_w7x_freeb_ex
+
+**Fortran interface**
  - \subpage doc_stellamaker_mrx_ex1
 
 An additional research driver exercising free-boundary Level-2 open boundaries, self-consistent

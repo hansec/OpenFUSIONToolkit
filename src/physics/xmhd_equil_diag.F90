@@ -259,7 +259,9 @@ PUBLIC :: equil_bs_init, equil_bs_delete, equil_eval_profile, equil_solve_marker
   equil_calibrate_transport_p, equil_solve_transport_p, &
   equil_l2_project, equil_project_profiles, equil_volume_binning, equil_trace_surfaces, &
   equil_detect_lcfs, equil_compute_bootstrap, equil_eval_diagnostics, equil_write_profile_table, &
-  equil_write_boozer_bc, equil_dump_poloidal_grid, equil_dump_b3d_grid, equil_load_ext_lam, equil_load_ext_p, &
+  equil_write_boozer_bc, equil_eval_poloidal_grid, equil_dump_poloidal_grid, equil_dump_b3d_grid, &
+  equil_load_ext_lam, equil_load_ext_p, equil_set_ext_lam, equil_set_ext_p, &
+  equil_interp_sphi_table, &
   equil_cyl_coords, equil_grad_phi, equil_aa_init, equil_aa_step, equil_aa_delete, &
   equil_dp_tan_setup, equil_dp_tan_apply, equil_dp_tan_delete, &
   equil_eval_pdop_rhs, equil_solve_fixed_p, equil_solve_kperp_matched_p
@@ -1771,7 +1773,8 @@ END SUBROUTINE eval_mag_axis
 !------------------------------------------------------------------------------
 SUBROUTINE equil_trace_surfaces(ml_mesh, B_interp, T_interp, T_max, T_wall, state, &
     nfp_trace, poinc_file, trace_tol, extract_boozer, booz_mmax, booz_nmax, booz_stel_sym, &
-    phi_launch, p_interp, poinc_p_file, booz_hanning, poinc_T_file, r_launch_custom)
+    phi_launch, p_interp, poinc_p_file, booz_hanning, poinc_T_file, r_launch_custom, &
+    poinc_npts_out, poinc_r_out, poinc_z_out, poinc_p_out, poinc_T_out, poinc_line_out, poinc_plane_out)
 TYPE(multigrid_mesh), TARGET, INTENT(inout) :: ml_mesh
 CLASS(fem_interp), TARGET, INTENT(inout) :: B_interp
 CLASS(fem_interp), INTENT(inout) :: T_interp
@@ -1789,9 +1792,19 @@ CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: poinc_p_file !< Optional 5-column (lin
 LOGICAL, OPTIONAL, INTENT(in) :: booz_hanning !< Use Hanning-windowed O(1/L^3) c0/iota regression (default .TRUE.)
 CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: poinc_T_file !< Optional 5-column (line,plane,R,Z,T) Poincare marker-T output file
 REAL(r8), OPTIONAL, INTENT(in) :: r_launch_custom(:) !< Optional explicit launch radii R at launch plane (Z=0 if stelsym)
+INTEGER(i4), OPTIONAL, INTENT(out) :: poinc_npts_out !< Optional total in-memory Poincare puncture count returned
+REAL(r8), OPTIONAL, INTENT(out) :: poinc_r_out(:) !< Optional in-memory Poincare R [m]
+REAL(r8), OPTIONAL, INTENT(out) :: poinc_z_out(:) !< Optional in-memory Poincare Z [m]
+REAL(r8), OPTIONAL, INTENT(out) :: poinc_p_out(:) !< Optional in-memory Poincare p [Pa]
+REAL(r8), OPTIONAL, INTENT(out) :: poinc_T_out(:) !< Optional in-memory Poincare marker T
+INTEGER(i4), OPTIONAL, INTENT(out) :: poinc_line_out(:) !< Optional in-memory Poincare field-line index (1..ntr)
+INTEGER(i4), OPTIONAL, INTENT(out) :: poinc_plane_out(:) !< Optional in-memory Poincare plane index (1..3)
 INTEGER(i4) :: ntr, nfpt, i, j, k, q, round, max_rounds, ierr, cell, cell_loc, owner, n_active
 INTEGER(i4) :: max_samp, io_unit, ip, mmax_b, nmax_b, nmodes, p, m_idx, n_idx, info, ns_loc
+INTEGER(i4) :: npoinc_tot, npoinc_cap, npoinc_copy
 INTEGER(i4), ALLOCATABLE :: nsamp(:), ncross(:), status_tr(:), base_to_loc(:), last_bcell(:)
+INTEGER(i4), ALLOCATABLE :: p_rcnt(:), p_disp(:), p_int_all(:)
+REAL(r8), ALLOCATABLE :: p_real_all(:)
 REAL(r8) :: tol_use, dphi_per, dphi_target, r_lo, r_hi, z_launch, pt(3), pt_old(3), pt_unmap(3)
 REAL(r8) :: phi_l, phi_use, phi_b0, r_ax_l, z_ax_l, r_out_l, r_scan, dr_step
 REAL(r8) :: f(4), fmin, fmax, amap(3,4), inv_map(3,4), t_old, ds_step
@@ -1816,6 +1829,7 @@ INTEGER(i4), ALLOCATABLE :: poinc_line(:), poinc_plane(:)
 REAL(r8), ALLOCATABLE :: poinc_RZ(:,:), poinc_P(:), poinc_T(:)
 REAL(r8) :: phi_planes(3), phi_p, s0, s1_p, dphi_since_T
 LOGICAL :: wrapped, write_poinc, write_poinc_p, write_poinc_T, crossed, do_booz, do_stelsym, do_hanning
+LOGICAL :: want_poinc_mem, need_poinc, need_poinc_p, need_poinc_T
 LOGICAL :: subsample_T, eval_T_now
 CLASS(oft_mesh), POINTER :: mesh, base_mesh
 TYPE(oft_tracer_rk), ALLOCATABLE, TARGET :: tracers(:)
@@ -1852,6 +1866,11 @@ write_poinc_T = PRESENT(poinc_T_file)
 IF(write_poinc_T)THEN
   IF(LEN_TRIM(poinc_T_file) == 0)write_poinc_T = .FALSE.
 END IF
+want_poinc_mem = PRESENT(poinc_npts_out) .AND. PRESENT(poinc_r_out) .AND. PRESENT(poinc_z_out)
+need_poinc = write_poinc .OR. write_poinc_p .OR. write_poinc_T .OR. want_poinc_mem
+need_poinc_p = write_poinc_p .OR. (want_poinc_mem .AND. PRESENT(p_interp) .AND. PRESENT(poinc_p_out))
+need_poinc_T = write_poinc_T .OR. (want_poinc_mem .AND. PRESENT(poinc_T_out))
+IF(PRESENT(poinc_npts_out))poinc_npts_out = 0_i4
 do_booz = .FALSE.
 IF(PRESENT(extract_boozer))do_booz = extract_boozer
 do_hanning = .TRUE.
@@ -1914,10 +1933,10 @@ ALLOCATE(B_samp(max_samp, ntr), ds_samp(max_samp, ntr), zraw_samp(max_samp, ntr)
 ALLOCATE(ds_ft_loc(ntr), ds_ft_glob(ntr))
 ds_ft_loc = 0.0_r8
 last_bcell = 0
-IF(write_poinc .OR. write_poinc_p .OR. write_poinc_T)THEN
+IF(need_poinc)THEN
   ALLOCATE(poinc_line(max_poinc), poinc_plane(max_poinc), poinc_RZ(2, max_poinc))
-  IF(write_poinc_p)ALLOCATE(poinc_P(max_poinc))
-  IF(write_poinc_T)ALLOCATE(poinc_T(max_poinc))
+  IF(need_poinc_p)ALLOCATE(poinc_P(max_poinc))
+  IF(need_poinc_T)ALLOCATE(poinc_T(max_poinc))
   npoinc_loc = 0
 END IF
 acc_loc = 0.0_r8
@@ -1947,7 +1966,7 @@ DO i = 1, ntr
   CALL tracers(i)%setup(pt, init=.TRUE.)
 END DO
 !--- Synchronous round-based parallel tracing across all MPI ranks
-subsample_T = (.NOT. write_poinc_T) .AND. (.NOT. write_poinc_p)
+subsample_T = (.NOT. need_poinc_T) .AND. (.NOT. need_poinc_p)
 max_rounds = MAX(2000, nfpt * 40)
 DO round = 1, max_rounds
   n_active = COUNT(status_tr == 1)
@@ -2000,7 +2019,7 @@ DO round = 1, max_rounds
     CALL B_interp%interp(tracers(i)%cell, tracers(i)%f, gop_tmp, B0)
     CALL T_interp%interp(tracers(i)%cell, tracers(i)%f, gop_tmp, T0)
     P0 = 0.0_r8
-    IF(write_poinc_p)CALL p_interp%interp(tracers(i)%cell, tracers(i)%f, gop_tmp, P0)
+    IF(need_poinc_p)CALL p_interp%interp(tracers(i)%cell, tracers(i)%f, gop_tmp, P0)
     IF(round == 1)THEN
       state%tr_s0(i) = MIN(MAX(1.0_r8 - (T0(1) - T_wall) / MAX(T_max - T_wall, 1.0d-30), 0.0_r8), 1.0_r8)
     END IF
@@ -2045,7 +2064,7 @@ DO round = 1, max_rounds
         ELSE
           T1 = T0
         END IF
-        IF(write_poinc_p)THEN
+        IF(need_poinc_p)THEN
           CALL p_interp%interp(tracers(i)%cell, tracers(i)%f, gop_tmp, P1)
         ELSE
           P1 = P0
@@ -2081,7 +2100,7 @@ DO round = 1, max_rounds
         END IF
       END IF
       !--- Detect Poincare crossings (in unmapped segment [phi0, phi0 + dphi])
-      IF((write_poinc .OR. write_poinc_p .OR. write_poinc_T) .AND. ABS(dphi) > 1.0d-12)THEN
+      IF(need_poinc .AND. ABS(dphi) > 1.0d-12)THEN
         DO ip = 1, 3
           phi_p = phi_planes(ip)
           s0 = phi0 - phi_p
@@ -2102,8 +2121,8 @@ DO round = 1, max_rounds
                 poinc_plane(npoinc_loc) = ip
                 poinc_RZ(1, npoinc_loc) = R_c
                 poinc_RZ(2, npoinc_loc) = Z_c
-                IF(write_poinc_p)poinc_P(npoinc_loc) = P_c
-                IF(write_poinc_T)poinc_T(npoinc_loc) = T_c
+                IF(need_poinc_p)poinc_P(npoinc_loc) = P_c
+                IF(need_poinc_T)poinc_T(npoinc_loc) = T_c
               END IF
               !$omp end critical(poinc_append)
             END IF
@@ -2487,6 +2506,91 @@ IF(write_poinc_T)THEN
     CLOSE(io_unit)
   END DO
   CALL oft_mpi_barrier(ierr)
+END IF
+!--- Optionally return in-memory Poincare puncture arrays
+IF(want_poinc_mem)THEN
+  npoinc_cap = MIN(SIZE(poinc_r_out), SIZE(poinc_z_out))
+  IF(PRESENT(poinc_p_out))npoinc_cap = MIN(npoinc_cap, SIZE(poinc_p_out))
+  IF(PRESENT(poinc_T_out))npoinc_cap = MIN(npoinc_cap, SIZE(poinc_T_out))
+  IF(PRESENT(poinc_line_out))npoinc_cap = MIN(npoinc_cap, SIZE(poinc_line_out))
+  IF(PRESENT(poinc_plane_out))npoinc_cap = MIN(npoinc_cap, SIZE(poinc_plane_out))
+#ifdef HAVE_MPI
+  ALLOCATE(p_rcnt(oft_env%nprocs), p_disp(oft_env%nprocs))
+  CALL MPI_ALLGATHER(npoinc_loc, 1, OFT_MPI_I4, p_rcnt, 1, OFT_MPI_I4, oft_env%COMM, ierr)
+  npoinc_tot = SUM(p_rcnt)
+  p_disp(1) = 0_i4
+  DO k = 2, oft_env%nprocs
+    p_disp(k) = p_disp(k - 1) + p_rcnt(k - 1)
+  END DO
+  npoinc_copy = MIN(npoinc_tot, npoinc_cap)
+  poinc_npts_out = npoinc_copy
+  IF(npoinc_copy > 0_i4)THEN
+    ALLOCATE(p_real_all(MAX(npoinc_tot, 1_i4)))
+    CALL MPI_ALLGATHERV(poinc_RZ(1, 1:MAX(npoinc_loc, 1_i4)), npoinc_loc, OFT_MPI_R8, &
+      p_real_all, p_rcnt, p_disp, OFT_MPI_R8, oft_env%COMM, ierr)
+    poinc_r_out(1:npoinc_copy) = p_real_all(1:npoinc_copy)
+    CALL MPI_ALLGATHERV(poinc_RZ(2, 1:MAX(npoinc_loc, 1_i4)), npoinc_loc, OFT_MPI_R8, &
+      p_real_all, p_rcnt, p_disp, OFT_MPI_R8, oft_env%COMM, ierr)
+    poinc_z_out(1:npoinc_copy) = p_real_all(1:npoinc_copy)
+    IF(PRESENT(poinc_p_out))THEN
+      IF(need_poinc_p)THEN
+        CALL MPI_ALLGATHERV(poinc_P(1:MAX(npoinc_loc, 1_i4)), npoinc_loc, OFT_MPI_R8, &
+          p_real_all, p_rcnt, p_disp, OFT_MPI_R8, oft_env%COMM, ierr)
+        poinc_p_out(1:npoinc_copy) = p_real_all(1:npoinc_copy)
+      ELSE
+        poinc_p_out(1:npoinc_copy) = 0.0_r8
+      END IF
+    END IF
+    IF(PRESENT(poinc_T_out))THEN
+      IF(need_poinc_T)THEN
+        CALL MPI_ALLGATHERV(poinc_T(1:MAX(npoinc_loc, 1_i4)), npoinc_loc, OFT_MPI_R8, &
+          p_real_all, p_rcnt, p_disp, OFT_MPI_R8, oft_env%COMM, ierr)
+        poinc_T_out(1:npoinc_copy) = p_real_all(1:npoinc_copy)
+      ELSE
+        poinc_T_out(1:npoinc_copy) = 0.0_r8
+      END IF
+    END IF
+    DEALLOCATE(p_real_all)
+    IF(PRESENT(poinc_line_out) .OR. PRESENT(poinc_plane_out))THEN
+      ALLOCATE(p_int_all(MAX(npoinc_tot, 1_i4)))
+      IF(PRESENT(poinc_line_out))THEN
+        CALL MPI_ALLGATHERV(poinc_line(1:MAX(npoinc_loc, 1_i4)), npoinc_loc, OFT_MPI_I4, &
+          p_int_all, p_rcnt, p_disp, OFT_MPI_I4, oft_env%COMM, ierr)
+        poinc_line_out(1:npoinc_copy) = p_int_all(1:npoinc_copy)
+      END IF
+      IF(PRESENT(poinc_plane_out))THEN
+        CALL MPI_ALLGATHERV(poinc_plane(1:MAX(npoinc_loc, 1_i4)), npoinc_loc, OFT_MPI_I4, &
+          p_int_all, p_rcnt, p_disp, OFT_MPI_I4, oft_env%COMM, ierr)
+        poinc_plane_out(1:npoinc_copy) = p_int_all(1:npoinc_copy)
+      END IF
+      DEALLOCATE(p_int_all)
+    END IF
+  END IF
+  DEALLOCATE(p_rcnt, p_disp)
+#else
+  npoinc_copy = MIN(npoinc_loc, npoinc_cap)
+  poinc_npts_out = npoinc_copy
+  IF(npoinc_copy > 0_i4)THEN
+    poinc_r_out(1:npoinc_copy) = poinc_RZ(1, 1:npoinc_copy)
+    poinc_z_out(1:npoinc_copy) = poinc_RZ(2, 1:npoinc_copy)
+    IF(PRESENT(poinc_p_out))THEN
+      IF(need_poinc_p)THEN
+        poinc_p_out(1:npoinc_copy) = poinc_P(1:npoinc_copy)
+      ELSE
+        poinc_p_out(1:npoinc_copy) = 0.0_r8
+      END IF
+    END IF
+    IF(PRESENT(poinc_T_out))THEN
+      IF(need_poinc_T)THEN
+        poinc_T_out(1:npoinc_copy) = poinc_T(1:npoinc_copy)
+      ELSE
+        poinc_T_out(1:npoinc_copy) = 0.0_r8
+      END IF
+    END IF
+    IF(PRESENT(poinc_line_out))poinc_line_out(1:npoinc_copy) = poinc_line(1:npoinc_copy)
+    IF(PRESENT(poinc_plane_out))poinc_plane_out(1:npoinc_copy) = poinc_plane(1:npoinc_copy)
+  END IF
+#endif
 END IF
 IF(ALLOCATED(poinc_line))DEALLOCATE(poinc_line, poinc_plane, poinc_RZ)
 IF(ALLOCATED(poinc_P))DEALLOCATE(poinc_P)
@@ -3339,6 +3443,106 @@ CALL MPI_BCAST(state%p_ext, state%ns + 1, OFT_MPI_R8, 0, oft_env%COMM, ierr)
 #endif
 END SUBROUTINE equil_load_ext_p
 !------------------------------------------------------------------------------
+!> Interpolate caller-provided 1D lambda_bs(s) [A/(T*m^2)] array onto state%s_grid(0:ns)
+!------------------------------------------------------------------------------
+SUBROUTINE equil_set_ext_lam(npts, s_arr, lam_arr, state)
+INTEGER(i4), INTENT(in) :: npts !< Number of input points
+REAL(r8), INTENT(in) :: s_arr(npts) !< Input normalized flux coordinate array
+REAL(r8), INTENT(in) :: lam_arr(npts) !< Input lambda_bs [A/(T*m^2)] array
+TYPE(equil_bs_state), INTENT(inout) :: state !< Equilibrium state receiving interpolated state%lam_bs
+INTEGER(i4) :: i, j, k
+REAL(r8) :: s, frac, lv, tmp
+REAL(r8), ALLOCATABLE :: s_loc(:), l_loc(:)
+DEBUG_STACK_PUSH
+IF(npts <= 0_i4)THEN
+  state%lam_bs = 0.0_r8
+  DEBUG_STACK_POP
+  RETURN
+END IF
+ALLOCATE(s_loc(npts), l_loc(npts))
+s_loc = s_arr
+l_loc = lam_arr
+DO i = 2, npts
+  k = i
+  DO WHILE(k > 1)
+    IF(s_loc(k) >= s_loc(k - 1))EXIT
+    tmp = s_loc(k); s_loc(k) = s_loc(k - 1); s_loc(k - 1) = tmp
+    tmp = l_loc(k); l_loc(k) = l_loc(k - 1); l_loc(k - 1) = tmp
+    k = k - 1
+  END DO
+END DO
+DO j = 0, state%ns
+  s = state%s_grid(j)
+  IF(s <= s_loc(1))THEN
+    state%lam_bs(j) = l_loc(1)
+  ELSE IF(s >= s_loc(npts))THEN
+    state%lam_bs(j) = l_loc(npts)
+  ELSE
+    lv = l_loc(npts)
+    DO k = 1, npts - 1
+      IF(s >= s_loc(k) .AND. s <= s_loc(k + 1))THEN
+        frac = (s - s_loc(k)) / MAX(s_loc(k + 1) - s_loc(k), 1.0d-30)
+        lv = (1.0_r8 - frac) * l_loc(k) + frac * l_loc(k + 1)
+        EXIT
+      END IF
+    END DO
+    state%lam_bs(j) = lv
+  END IF
+END DO
+DEALLOCATE(s_loc, l_loc)
+DEBUG_STACK_POP
+END SUBROUTINE equil_set_ext_lam
+!------------------------------------------------------------------------------
+!> Interpolate caller-provided 1D pressure p(s) [Pa] array onto state%s_grid(0:ns)
+!------------------------------------------------------------------------------
+SUBROUTINE equil_set_ext_p(npts, s_arr, p_arr, state)
+INTEGER(i4), INTENT(in) :: npts !< Number of input points
+REAL(r8), INTENT(in) :: s_arr(npts) !< Input normalized flux coordinate array
+REAL(r8), INTENT(in) :: p_arr(npts) !< Input pressure [Pa] array
+TYPE(equil_bs_state), INTENT(inout) :: state !< Equilibrium state receiving interpolated state%p_ext
+INTEGER(i4) :: i, j, k
+REAL(r8) :: s, frac, pv, tmp
+REAL(r8), ALLOCATABLE :: s_loc(:), p_loc(:)
+DEBUG_STACK_PUSH
+IF(npts <= 0_i4)THEN
+  state%p_ext = 0.0_r8
+  DEBUG_STACK_POP
+  RETURN
+END IF
+ALLOCATE(s_loc(npts), p_loc(npts))
+s_loc = s_arr
+p_loc = p_arr
+DO i = 2, npts
+  k = i
+  DO WHILE(k > 1)
+    IF(s_loc(k) >= s_loc(k - 1))EXIT
+    tmp = s_loc(k); s_loc(k) = s_loc(k - 1); s_loc(k - 1) = tmp
+    tmp = p_loc(k); p_loc(k) = p_loc(k - 1); p_loc(k - 1) = tmp
+    k = k - 1
+  END DO
+END DO
+DO j = 0, state%ns
+  s = state%s_grid(j)
+  IF(s <= s_loc(1))THEN
+    state%p_ext(j) = p_loc(1)
+  ELSE IF(s >= s_loc(npts))THEN
+    state%p_ext(j) = p_loc(npts)
+  ELSE
+    pv = p_loc(npts)
+    DO k = 1, npts - 1
+      IF(s >= s_loc(k) .AND. s <= s_loc(k + 1))THEN
+        frac = (s - s_loc(k)) / MAX(s_loc(k + 1) - s_loc(k), 1.0d-30)
+        pv = (1.0_r8 - frac) * p_loc(k) + frac * p_loc(k + 1)
+        EXIT
+      END IF
+    END DO
+    state%p_ext(j) = pv
+  END IF
+END DO
+DEALLOCATE(s_loc, p_loc)
+DEBUG_STACK_POP
+END SUBROUTINE equil_set_ext_p
+!------------------------------------------------------------------------------
 !> Initialize Type-II Anderson Acceleration buffer for 1D bootstrap profile
 !------------------------------------------------------------------------------
 SUBROUTINE equil_aa_init(aa, n, m_max, beta)
@@ -3487,21 +3691,34 @@ END SUBROUTINE solve_small_linear
 !------------------------------------------------------------------------------
 !> Evaluate exact FE cylindrical field (B_R, B_phi, B_Z), pressure p, and marker T
 !! on a uniform 2D poloidal (R, Z) grid (or 1D midplane chord when nz == 1) at phi_plane
+!! into caller-provided arrays.
 !------------------------------------------------------------------------------
-SUBROUTINE equil_dump_poloidal_grid(ml_mesh, B_interp, p_interp, T_interp, taxis, &
-    phi_plane, nr, nz, filename, z_chord)
-TYPE(multigrid_mesh), TARGET, INTENT(inout) :: ml_mesh
-CLASS(fem_interp), INTENT(inout) :: B_interp, p_interp, T_interp
-INTEGER(i4), INTENT(in) :: taxis, nr, nz
-REAL(r8), INTENT(in) :: phi_plane
-CHARACTER(LEN=*), INTENT(in) :: filename
-REAL(r8), OPTIONAL, INTENT(in) :: z_chord
+SUBROUTINE equil_eval_poloidal_grid(ml_mesh, B_interp, p_interp, T_interp, taxis, &
+    phi_plane, nr, nz, z_chord, R_out, Z_out, inside_out, BR_out, Bphi_out, BZ_out, p_out, T_out)
+TYPE(multigrid_mesh), TARGET, INTENT(inout) :: ml_mesh !< Multigrid mesh container
+CLASS(fem_interp), INTENT(inout) :: B_interp !< Magnetic field interpolator
+CLASS(fem_interp), INTENT(inout) :: p_interp !< Pressure interpolator
+CLASS(fem_interp), INTENT(inout) :: T_interp !< Marker temperature interpolator
+INTEGER(i4), INTENT(in) :: taxis !< Toroidal symmetry axis
+REAL(r8), INTENT(in) :: phi_plane !< Toroidal evaluation plane [rad]
+INTEGER(i4), INTENT(in) :: nr !< Number of R grid points
+INTEGER(i4), INTENT(in) :: nz !< Number of Z grid points (1 for 1D chord at z_chord)
+REAL(r8), INTENT(in) :: z_chord !< Z coordinate [m] used when nz == 1
+REAL(r8), INTENT(out) :: R_out(nr) !< Radial grid coordinates [m]
+REAL(r8), INTENT(out) :: Z_out(nz) !< Vertical grid coordinates [m]
+INTEGER(i4), INTENT(out) :: inside_out(nr, nz) !< 1 if point lies inside mesh, 0 otherwise
+REAL(r8), INTENT(out) :: BR_out(nr, nz) !< Cylindrical B_R [T]
+REAL(r8), INTENT(out) :: Bphi_out(nr, nz) !< Cylindrical B_phi [T]
+REAL(r8), INTENT(out) :: BZ_out(nr, nz) !< Cylindrical B_Z [T]
+REAL(r8), INTENT(out) :: p_out(nr, nz) !< Pressure p [Pa]
+REAL(r8), INTENT(out) :: T_out(nr, nz) !< Marker T
 CLASS(oft_mesh), POINTER :: mesh
-INTEGER(i4) :: i, j, k, cell, io_unit, ierr
+INTEGER(i4) :: i, j, cell, ierr
 REAL(r8) :: r_min, r_max, z_min, z_max, R_pt, Z_pt, phi_pt, pt(3)
 REAL(r8) :: f(4), fmin, fmax, gop_tmp(3,4), vol_tmp, Bv(3), pv(1), Tv(1)
-REAL(r8) :: cp, sp, B_R, B_phi, B_Z, z_mid
+REAL(r8) :: cp, sp, B_R, B_phi, B_Z, inv_w
 REAL(r8), ALLOCATABLE :: out_loc(:,:,:), out_glob(:,:,:)
+DEBUG_STACK_PUSH
 mesh => ml_mesh%mesh
 r_min = 1.0d30; r_max = -1.0d30
 z_min = 1.0d30; z_max = -1.0d30
@@ -3516,21 +3733,25 @@ CALL MPI_ALLREDUCE(MPI_IN_PLACE, r_max, 1, OFT_MPI_R8, MPI_MAX, oft_env%COMM, ie
 CALL MPI_ALLREDUCE(MPI_IN_PLACE, z_min, 1, OFT_MPI_R8, MPI_MIN, oft_env%COMM, ierr)
 CALL MPI_ALLREDUCE(MPI_IN_PLACE, z_max, 1, OFT_MPI_R8, MPI_MAX, oft_env%COMM, ierr)
 #endif
-z_mid = 0.0_r8
-IF(PRESENT(z_chord))z_mid = z_chord
+DO i = 1, nr
+  R_out(i) = r_min + (r_max - r_min) * REAL(i - 1, r8) / REAL(MAX(nr - 1, 1), r8)
+END DO
+DO j = 1, nz
+  IF(nz == 1)THEN
+    Z_out(j) = z_chord
+  ELSE
+    Z_out(j) = z_min + (z_max - z_min) * REAL(j - 1, r8) / REAL(nz - 1, r8)
+  END IF
+END DO
 cp = COS(phi_plane); sp = SIN(phi_plane)
 ALLOCATE(out_loc(6, nr, nz), out_glob(6, nr, nz))
 out_loc = 0.0_r8
 !$omp parallel do default(shared) private(i,j,R_pt,Z_pt,pt,cell,f,fmin,fmax,gop_tmp,vol_tmp,Bv,pv,Tv,B_R,B_phi,B_Z) schedule(dynamic,1)
 DO j = 1, nz
-  IF(nz == 1)THEN
-    Z_pt = z_mid
-  ELSE
-    Z_pt = z_min + (z_max - z_min) * REAL(j - 1, r8) / REAL(nz - 1, r8)
-  END IF
+  Z_pt = Z_out(j)
   cell = 0
   DO i = 1, nr
-    R_pt = r_min + (r_max - r_min) * REAL(i - 1, r8) / REAL(MAX(nr - 1, 1), r8)
+    R_pt = R_out(i)
     pt = equil_mesh_pt(R_pt, phi_plane, Z_pt, taxis)
     CALL mesh_findcell(mesh, cell, pt, f)
     fmin = MINVAL(f); fmax = MAXVAL(f)
@@ -3572,30 +3793,65 @@ CALL MPI_ALLREDUCE(out_loc, out_glob, 6 * nr * nz, OFT_MPI_R8, MPI_SUM, oft_env%
 #else
 out_glob = out_loc
 #endif
+DO j = 1, nz
+  DO i = 1, nr
+    IF(out_glob(1, i, j) > 0.5_r8)THEN
+      inv_w = 1.0_r8 / out_glob(1, i, j)
+      inside_out(i, j) = 1_i4
+      BR_out(i, j)     = out_glob(2, i, j) * inv_w
+      Bphi_out(i, j)   = out_glob(3, i, j) * inv_w
+      BZ_out(i, j)     = out_glob(4, i, j) * inv_w
+      p_out(i, j)      = out_glob(5, i, j) * inv_w
+      T_out(i, j)      = out_glob(6, i, j) * inv_w
+    ELSE
+      inside_out(i, j) = 0_i4
+      BR_out(i, j)     = 0.0_r8
+      Bphi_out(i, j)   = 0.0_r8
+      BZ_out(i, j)     = 0.0_r8
+      p_out(i, j)      = 0.0_r8
+      T_out(i, j)      = 0.0_r8
+    END IF
+  END DO
+END DO
+DEALLOCATE(out_loc, out_glob)
+DEBUG_STACK_POP
+END SUBROUTINE equil_eval_poloidal_grid
+!------------------------------------------------------------------------------
+!> Evaluate exact FE cylindrical field (B_R, B_phi, B_Z), pressure p, and marker T
+!! on a uniform 2D poloidal (R, Z) grid (or 1D midplane chord when nz == 1) at phi_plane
+!------------------------------------------------------------------------------
+SUBROUTINE equil_dump_poloidal_grid(ml_mesh, B_interp, p_interp, T_interp, taxis, &
+    phi_plane, nr, nz, filename, z_chord)
+TYPE(multigrid_mesh), TARGET, INTENT(inout) :: ml_mesh
+CLASS(fem_interp), INTENT(inout) :: B_interp, p_interp, T_interp
+INTEGER(i4), INTENT(in) :: taxis, nr, nz
+REAL(r8), INTENT(in) :: phi_plane
+CHARACTER(LEN=*), INTENT(in) :: filename
+REAL(r8), OPTIONAL, INTENT(in) :: z_chord
+INTEGER(i4) :: i, j, io_unit
+REAL(r8) :: z_mid
+INTEGER(i4), ALLOCATABLE :: inside_arr(:,:)
+REAL(r8), ALLOCATABLE :: R_arr(:), Z_arr(:), BR_arr(:,:), Bphi_arr(:,:), BZ_arr(:,:), p_arr(:,:), T_arr(:,:)
+z_mid = 0.0_r8
+IF(PRESENT(z_chord))z_mid = z_chord
+ALLOCATE(R_arr(nr), Z_arr(nz), inside_arr(nr, nz))
+ALLOCATE(BR_arr(nr, nz), Bphi_arr(nr, nz), BZ_arr(nr, nz), p_arr(nr, nz), T_arr(nr, nz))
+CALL equil_eval_poloidal_grid(ml_mesh, B_interp, p_interp, T_interp, taxis, &
+  phi_plane, nr, nz, z_mid, R_arr, Z_arr, inside_arr, BR_arr, Bphi_arr, BZ_arr, p_arr, T_arr)
 IF(oft_env%head_proc)THEN
   OPEN(NEWUNIT=io_unit, FILE=TRIM(filename), STATUS='REPLACE')
-  WRITE(io_unit, '(A,2I6,4ES16.7)') '# nr nz r_min r_max z_min z_max: ', nr, nz, r_min, r_max, z_min, z_max
+  WRITE(io_unit, '(A,2I6,4ES16.7)') '# nr nz r_min r_max z_min z_max: ', &
+    nr, nz, R_arr(1), R_arr(nr), Z_arr(1), Z_arr(nz)
   WRITE(io_unit, '(A)') '# R[m]  Z[m]  inside  B_R[T]  B_phi[T]  B_Z[T]  p[Pa]  T'
   DO j = 1, nz
-    IF(nz == 1)THEN
-      Z_pt = z_mid
-    ELSE
-      Z_pt = z_min + (z_max - z_min) * REAL(j - 1, r8) / REAL(nz - 1, r8)
-    END IF
     DO i = 1, nr
-      R_pt = r_min + (r_max - r_min) * REAL(i - 1, r8) / REAL(MAX(nr - 1, 1), r8)
-      IF(out_glob(1, i, j) > 0.5_r8)THEN
-        WRITE(io_unit, '(2ES16.7,I3,5ES16.7)') R_pt, Z_pt, 1_i4, &
-          out_glob(2:6, i, j) / out_glob(1, i, j)
-      ELSE
-        WRITE(io_unit, '(2ES16.7,I3,5ES16.7)') R_pt, Z_pt, 0_i4, &
-          0.0_r8, 0.0_r8, 0.0_r8, 0.0_r8, 0.0_r8
-      END IF
+      WRITE(io_unit, '(2ES16.7,I3,5ES16.7)') R_arr(i), Z_arr(j), inside_arr(i, j), &
+        BR_arr(i, j), Bphi_arr(i, j), BZ_arr(i, j), p_arr(i, j), T_arr(i, j)
     END DO
   END DO
   CLOSE(io_unit)
 END IF
-DEALLOCATE(out_loc, out_glob)
+DEALLOCATE(R_arr, Z_arr, inside_arr, BR_arr, Bphi_arr, BZ_arr, p_arr, T_arr)
 END SUBROUTINE equil_dump_poloidal_grid
 !------------------------------------------------------------------------------
 !> Dump cylindrical 3D magnetic field and pressure on a fixed (R, Z, phi) box
@@ -4402,6 +4658,63 @@ CALL MPI_BCAST(arr_out, nv + 1_i4, OFT_MPI_R8, 0, oft_env%COMM, ierr)
 DEBUG_STACK_POP
 END SUBROUTINE load_1d_sphi_table
 !------------------------------------------------------------------------------
+!> Interpolate an in-memory 1D profile `(s_in, v_in)` onto a uniform `s_Phi`
+!! grid `0:nv` with clamping `[val_min, val_max]`.
+!------------------------------------------------------------------------------
+SUBROUTINE equil_interp_sphi_table(npts, s_in, v_in, nv, arr_out, val_min, val_max)
+INTEGER(i4), INTENT(in) :: npts !< Number of input points (>= 2)
+REAL(r8), INTENT(in) :: s_in(npts) !< Input s_Phi coordinates
+REAL(r8), INTENT(in) :: v_in(npts) !< Input profile values
+INTEGER(i4), INTENT(in) :: nv !< Uniform output grid resolution (output size 0:nv)
+REAL(r8), INTENT(out) :: arr_out(0:nv) !< Interpolated uniform s_Phi table
+REAL(r8), INTENT(in) :: val_min !< Lower clamp
+REAL(r8), INTENT(in) :: val_max !< Upper clamp
+INTEGER(i4) :: i, k, idx
+REAL(r8) :: sp_k, frac, tmp, v_val
+REAL(r8), ALLOCATABLE :: s_loc(:), v_loc(:)
+DEBUG_STACK_PUSH
+arr_out = val_min
+IF(npts < 2_i4)THEN
+  IF(npts == 1_i4)arr_out = MIN(MAX(v_in(1), val_min), val_max)
+  DEBUG_STACK_POP
+  RETURN
+END IF
+ALLOCATE(s_loc(npts), v_loc(npts))
+s_loc = s_in
+v_loc = v_in
+DO i = 2, npts
+  k = i
+  DO WHILE(k > 1)
+    IF(s_loc(k) >= s_loc(k - 1))EXIT
+    tmp = s_loc(k); s_loc(k) = s_loc(k - 1); s_loc(k - 1) = tmp
+    tmp = v_loc(k); v_loc(k) = v_loc(k - 1); v_loc(k - 1) = tmp
+    k = k - 1
+  END DO
+END DO
+idx = 1_i4
+DO k = 0, nv
+  sp_k = REAL(k, r8) / REAL(nv, r8)
+  IF(sp_k <= s_loc(1))THEN
+    v_val = v_loc(1)
+  ELSE IF(sp_k >= s_loc(npts))THEN
+    v_val = v_loc(npts)
+  ELSE
+    DO WHILE(idx < npts - 1 .AND. s_loc(idx + 1) < sp_k)
+      idx = idx + 1_i4
+    END DO
+    IF(s_loc(idx + 1) > s_loc(idx) + 1.0d-30)THEN
+      frac = (sp_k - s_loc(idx)) / (s_loc(idx + 1) - s_loc(idx))
+    ELSE
+      frac = 0.0_r8
+    END IF
+    v_val = (1.0_r8 - frac) * v_loc(idx) + frac * v_loc(idx + 1)
+  END IF
+  arr_out(k) = MIN(MAX(v_val, val_min), val_max)
+END DO
+DEALLOCATE(s_loc, v_loc)
+DEBUG_STACK_POP
+END SUBROUTINE equil_interp_sphi_table
+!------------------------------------------------------------------------------
 !> Apply SPD diagonally scaled preconditioner: u = S_k * (P_0^{-1} (S_k * g))
 !------------------------------------------------------------------------------
 SUBROUTINE diag_scaled_pre_apply(self, u, g)
@@ -4466,7 +4779,7 @@ SUBROUTINE equil_solve_kperp_matched_p(ml_lag, B_interp, T_vec, T_max, T_wall, s
     p_vec, perp_ratio, core_cut, quad_order, hold_p0, n_passes, k_min_fac, k_max_fac, &
     env_halfwin, diag_file, mask_sol, lcfs_clamp, mask_islands, k_mask_max, kperp_persist, kperp_omega, &
     uniform_q, direct_transport, kperp_prof_file, q_prof_file, s_stoch_persist, freeze_topo, fixed_aniso, &
-    w_nested_persist)
+    w_nested_persist, kperp_arr, q_arr)
 TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ml_lag
 CLASS(fem_interp), INTENT(inout) :: B_interp
 CLASS(oft_vector), TARGET, INTENT(inout) :: T_vec
@@ -4481,6 +4794,8 @@ LOGICAL, OPTIONAL, INTENT(in) :: hold_p0, mask_sol, lcfs_clamp, mask_islands, un
 LOGICAL, OPTIONAL, INTENT(in) :: direct_transport, freeze_topo, fixed_aniso
 CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: diag_file, kperp_prof_file, q_prof_file
 REAL(r8), OPTIONAL, INTENT(inout) :: kperp_persist(0:300), s_stoch_persist, w_nested_persist(0:300)
+REAL(r8), OPTIONAL, INTENT(in) :: kperp_arr(0:300) !< Optional in-memory kperp/kpar(s_Phi) table on uniform 0:300 grid
+REAL(r8), OPTIONAL, INTENT(in) :: q_arr(0:300) !< Optional in-memory heating source Q(s_Phi) table on uniform 0:300 grid
 INTEGER(i4), PARAMETER :: nhist = 4096_i4, nv = 300_i4
 INTEGER(i4) :: i, k, ipass, npass_eff, qord, ierr, idx_lo, hw, k_lo, k_hi, io_u, cg_its_tot
 INTEGER(i4) :: n_anch, isl_cnt, n_sol_tr, k_anch_lo, k_anch_hi, k_sl_hi, n_fac_p
@@ -4508,7 +4823,8 @@ TYPE(oft_timer) :: sub_t
 TYPE(oft_lag_rinterp) :: T0_rloc
 TYPE(s_table_interp) :: Q_interp
 LOGICAL :: do_hold_p0, do_mask_sol, do_lcfs_clamp, do_mask_islands, do_uniform_q
-LOGICAL :: do_direct, has_kperp_file, has_q_file, has_persist, do_freeze_topo, do_fixed_aniso, in_isl
+LOGICAL :: do_direct, has_kperp_file, has_q_file, has_kperp_arr, has_q_arr
+LOGICAL :: has_persist, do_freeze_topo, do_fixed_aniso, in_isl
 LOGICAL :: qcache_ready
 REAL(r8) :: aniso_eps_arg
 DEBUG_STACK_PUSH
@@ -4533,7 +4849,15 @@ has_q_file = .FALSE.
 IF(PRESENT(q_prof_file))THEN
   IF(LEN_TRIM(q_prof_file) > 0)has_q_file = .TRUE.
 END IF
-do_direct = has_kperp_file
+has_kperp_arr = .FALSE.
+IF(PRESENT(kperp_arr))THEN
+  IF(ANY(kperp_arr > 0.0_r8))has_kperp_arr = .TRUE.
+END IF
+has_q_arr = .FALSE.
+IF(PRESENT(q_arr))THEN
+  IF(ANY(q_arr > 0.0_r8))has_q_arr = .TRUE.
+END IF
+do_direct = has_kperp_file .OR. has_kperp_arr
 IF(PRESENT(direct_transport))do_direct = do_direct .OR. direct_transport
 do_mask_sol = .FALSE.
 IF(PRESENT(mask_sol))do_mask_sol = mask_sol
@@ -4723,8 +5047,12 @@ NULLIFY(src_vec, rhs_Q, rhs_work, scale_vec, mop, pdop, pdop0, cg_sol, bj_pre0, 
 t_asm = 0.0_r8; t_p0 = 0.0_r8; t_cg = 0.0_r8; t_cdf = 0.0_r8; n_fac_p = 1_i4
 CALL ml_lag%vec_create(rhs_Q)
 CALL ml_lag%vec_create(rhs_work)
-IF(has_q_file)THEN
-  CALL load_1d_sphi_table(q_prof_file, nv, q_tab, 0.0_r8, 1.0d30)
+IF(has_q_arr .OR. has_q_file)THEN
+  IF(has_q_arr)THEN
+    q_tab = MAX(q_arr, 0.0_r8)
+  ELSE
+    CALL load_1d_sphi_table(q_prof_file, nv, q_tab, 0.0_r8, 1.0d30)
+  END IF
   q_max_tab = MAX(MAXVAL(q_tab), 1.0d-30)
   q_tab = q_tab / q_max_tab
   DO k = 0, nhist
@@ -4782,8 +5110,12 @@ DO k = 1, nv - 1
 END DO
 dp_ref_abs(nv) = ABS(p_ref(nv) - p_ref(nv - 1)) / (ds_p * MAX(p_ref(0), 1.0d-30))
 !--- 4. Pass 0: Initial solve (prescribed profile, warm-started kperp_persist, or uniform perp_ratio)
-IF(has_kperp_file)THEN
-  CALL load_1d_sphi_table(kperp_prof_file, nv, kperp_of_sPhi, 1.0d-10, 0.5_r8)
+IF(has_kperp_arr .OR. has_kperp_file)THEN
+  IF(has_kperp_arr)THEN
+    kperp_of_sPhi = MIN(MAX(kperp_arr, 1.0d-10), 0.5_r8)
+  ELSE
+    CALL load_1d_sphi_table(kperp_prof_file, nv, kperp_of_sPhi, 1.0d-10, 0.5_r8)
+  END IF
   IF(do_mask_islands)THEN
     DO k = 0, nv
       sp_k = REAL(k, r8) * ds_p
@@ -4792,9 +5124,16 @@ IF(has_kperp_file)THEN
       END IF
     END DO
   END IF
-  IF(oft_env%head_proc)WRITE(*,'(4X,A,A,A,2ES9.2,A)') &
-    'KperpDirect: loaded ', TRIM(kperp_prof_file), '  kperp/kpar=[', &
-    MINVAL(kperp_of_sPhi), MAXVAL(kperp_of_sPhi), ']'
+  IF(oft_env%head_proc)THEN
+    IF(has_kperp_arr)THEN
+      WRITE(*,'(4X,A,2ES9.2,A)') 'KperpDirect: using in-memory kperp_arr  kperp/kpar=[', &
+        MINVAL(kperp_of_sPhi), MAXVAL(kperp_of_sPhi), ']'
+    ELSE
+      WRITE(*,'(4X,A,A,A,2ES9.2,A)') &
+        'KperpDirect: loaded ', TRIM(kperp_prof_file), '  kperp/kpar=[', &
+        MINVAL(kperp_of_sPhi), MAXVAL(kperp_of_sPhi), ']'
+    END IF
+  END IF
 ELSE IF(has_persist)THEN
   kperp_of_sPhi = kperp_persist
 ELSE
@@ -4817,7 +5156,7 @@ IF(npass_eff > 0_i4)THEN
   ALLOCATE(qcache_det(slag_rep%quad%np, mesh%nc), qcache_goptmp(3, 4, slag_rep%quad%np, mesh%nc))
 END IF
 CALL sub_t%tick()
-IF(do_lcfs_clamp .OR. has_persist .OR. has_kperp_file .OR. (do_direct .AND. do_mask_islands) .OR. do_fixed_aniso)THEN
+IF(do_lcfs_clamp .OR. has_persist .OR. has_kperp_file .OR. has_kperp_arr .OR. (do_direct .AND. do_mask_islands) .OR. do_fixed_aniso)THEN
   IF(npass_eff > 0_i4)THEN
     IF(do_lcfs_clamp .AND. s_stoch < 0.97_r8)THEN
       CALL assemble_kperp_pdop(lag_rep, pdop0, B_interp, T0_rloc, T_max, T_wall, &

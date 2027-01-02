@@ -146,7 +146,7 @@ CONTAINS
   PROCEDURE :: interp => vmec3d_field_interp_apply
 END TYPE vmec3d_field_interp
 !---
-PUBLIC :: freeb_load_coils, freeb_eval_Bcoil, freeb_init_vacuum, freeb_level2_update, &
+PUBLIC :: freeb_load_coils, freeb_set_coils, freeb_eval_Bcoil, freeb_init_vacuum, freeb_level2_update, &
   freeb_project_to_vlag, freeb_level2_update_vlag, freeb_project_eta, freeb_add_tokamak_seed, &
   freeb_add_tok2d, freeb_init_vmec3d, freeb_delete
 CONTAINS
@@ -287,6 +287,50 @@ IF(LEN_TRIM(filename) > 0)THEN
 END IF
 DEBUG_STACK_POP
 END SUBROUTINE freeb_load_coils
+!------------------------------------------------------------------------------
+!> Populate 3D filament coil segments directly from caller-provided arrays
+!!
+!! Segment endpoints `r1(:,k)` and `r2(:,k)` are in device `(X, Y, Z)` coordinates
+!! [m] (unless `in_mesh_coords=.TRUE.`), transformed via @ref dev_to_mesh into
+!! OFT mesh coordinates to match @ref freeb_load_coils.
+!------------------------------------------------------------------------------
+SUBROUTINE freeb_set_coils(coils, nseg, r1, r2, cur, R0_B0_tf, taxis, in_mesh_coords)
+TYPE(freeb_coil_set), INTENT(inout) :: coils !< Coil set container
+INTEGER(i4), INTENT(in) :: nseg !< Number of straight current segments
+REAL(r8), INTENT(in) :: r1(3, *) !< Segment start coordinates [3, nseg]
+REAL(r8), INTENT(in) :: r2(3, *) !< Segment end coordinates [3, nseg]
+REAL(r8), INTENT(in) :: cur(*) !< Segment currents [A] [nseg]
+REAL(r8), OPTIONAL, INTENT(in) :: R0_B0_tf !< Optional axisymmetric R0*B0 [T*m]
+INTEGER(i4), OPTIONAL, INTENT(in) :: taxis !< Toroidal symmetry axis (default 1)
+LOGICAL, OPTIONAL, INTENT(in) :: in_mesh_coords !< If .TRUE., r1/r2 are already in OFT mesh coords
+INTEGER(i4) :: k, cap
+LOGICAL :: mesh_coords
+DEBUG_STACK_PUSH
+IF(ALLOCATED(coils%r1))DEALLOCATE(coils%r1)
+IF(ALLOCATED(coils%r2))DEALLOCATE(coils%r2)
+IF(ALLOCATED(coils%cur))DEALLOCATE(coils%cur)
+coils%nseg = MAX(nseg, 0_i4)
+IF(PRESENT(taxis))coils%taxis = taxis
+IF(PRESENT(R0_B0_tf))coils%R0_B0_tf = R0_B0_tf
+mesh_coords = .FALSE.
+IF(PRESENT(in_mesh_coords))mesh_coords = in_mesh_coords
+cap = MAX(coils%nseg, 1_i4)
+ALLOCATE(coils%r1(3, cap), coils%r2(3, cap), coils%cur(cap))
+coils%r1 = 0.0_r8
+coils%r2 = 0.0_r8
+coils%cur = 0.0_r8
+DO k = 1, coils%nseg
+  IF(mesh_coords)THEN
+    coils%r1(:, k) = r1(:, k)
+    coils%r2(:, k) = r2(:, k)
+  ELSE
+    coils%r1(:, k) = dev_to_mesh(r1(:, k), coils%taxis)
+    coils%r2(:, k) = dev_to_mesh(r2(:, k), coils%taxis)
+  END IF
+  coils%cur(k) = cur(k)
+END DO
+DEBUG_STACK_POP
+END SUBROUTINE freeb_set_coils
 !------------------------------------------------------------------------------
 !> Evaluate exact vacuum coil field B_coil(pt) [T] in OFT mesh coordinates
 !!
@@ -492,7 +536,7 @@ END FUNCTION eval_loop_circulation
 !! \f$ \nabla\cdot\mathbf{B}_0 = 0 \f$, and \f$ \mathbf{B}_0\cdot\hat{\mathbf{n}} = \mathbf{B}_{\mathrm{coil}}\cdot\hat{\mathbf{n}} \f$.
 !------------------------------------------------------------------------------
 SUBROUTINE freeb_init_vacuum(fb, ml_mesh, ml_hcurl, ml_h1, ml_hcurl_grad, ml_h1grad, ml_lag, &
-    B_vec, nfp, vac_R0, vac_Z0, coils_file, R0_B0_tf, populate_B, taxis)
+    B_vec, nfp, vac_R0, vac_Z0, coils_file, R0_B0_tf, populate_B, taxis, use_existing_coils)
 TYPE(freeb_state), INTENT(inout) :: fb
 TYPE(multigrid_mesh), INTENT(inout) :: ml_mesh
 TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ml_hcurl, ml_h1, ml_h1grad, ml_lag
@@ -504,12 +548,13 @@ CHARACTER(LEN=*), INTENT(in) :: coils_file
 REAL(r8), INTENT(in) :: R0_B0_tf
 LOGICAL, OPTIONAL, INTENT(in) :: populate_B !< If .FALSE., only cache B_harm/coils/bmesh (for restart)
 INTEGER(i4), OPTIONAL, INTENT(in) :: taxis
+LOGICAL, OPTIONAL, INTENT(in) :: use_existing_coils !< If .TRUE., keep preloaded fb%coils instead of reading coils_file
 INTEGER(i4) :: i, m, q, cell, ptmap(3), qord, ierr, k
 REAL(r8) :: hcpc(3,1), hcpv(3,1), sgop(3,4), svol, snorm(3), flog(4), pt_b(3), cell_ctr(3)
 REAL(r8) :: area_loc, det, vol, goptmp(3,4), pt(3), Bh_val(3), Bc_val(3), Bv_val(3), Jv_val(3)
 REAL(r8) :: num_loc, den_loc, num_glob, den_glob, alpha_tor
 REAL(r8) :: err_loc(4), err_glob(4), b_rel_err, j_rel_err
-LOGICAL :: do_pop, curved
+LOGICAL :: do_pop, curved, keep_coils
 CLASS(oft_mesh), POINTER :: mesh
 CLASS(oft_bmesh), POINTER :: smesh
 TYPE(oft_quad_type) :: squad, vquad
@@ -518,14 +563,40 @@ TYPE(oft_hcurl_grad_divout) :: init_divout
 TYPE(oft_hcurl_grad_rinterp) :: B_fe
 TYPE(oft_hcurl_grad_cinterp) :: J_fe
 DEBUG_STACK_PUSH
-IF(fb%initialized)CALL freeb_delete(fb)
+keep_coils = .FALSE.
+IF(PRESENT(use_existing_coils))keep_coils = use_existing_coils
+IF(fb%initialized)THEN
+  IF(keep_coils)THEN
+    IF(ALLOCATED(fb%pt_b))DEALLOCATE(fb%pt_b)
+    IF(ALLOCATED(fb%norm_b))DEALLOCATE(fb%norm_b)
+    IF(ALLOCATED(fb%det_b))DEALLOCATE(fb%det_b)
+    IF(ALLOCATED(fb%bq_face))DEALLOCATE(fb%bq_face)
+    IF(ALLOCATED(fb%bq_cell))DEALLOCATE(fb%bq_cell)
+    IF(ALLOCATED(fb%bq_flog))DEALLOCATE(fb%bq_flog)
+    IF(ALLOCATED(fb%Bcoil_b))DEALLOCATE(fb%Bcoil_b)
+    IF(ALLOCATED(fb%Bn_target))DEALLOCATE(fb%Bn_target)
+    IF(ALLOCATED(fb%loop_pt))DEALLOCATE(fb%loop_pt)
+    IF(ALLOCATED(fb%loop_dl))DEALLOCATE(fb%loop_dl)
+    IF(ASSOCIATED(fb%B_harm))THEN
+      CALL fb%B_harm%delete(); DEALLOCATE(fb%B_harm)
+    END IF
+    IF(ASSOCIATED(fb%bnorm_coil))THEN
+      CALL fb%bnorm_coil%delete(); DEALLOCATE(fb%bnorm_coil)
+    END IF
+    fb%initialized = .FALSE.
+  ELSE
+    CALL freeb_delete(fb)
+  END IF
+END IF
 fb%nfp = nfp
 fb%taxis = 1
 IF(PRESENT(taxis))fb%taxis = taxis
 do_pop = .TRUE.
 IF(PRESENT(populate_B))do_pop = populate_B
-!--- 1. Load external coils
-CALL freeb_load_coils(fb%coils, coils_file, R0_B0_tf=R0_B0_tf, taxis=fb%taxis)
+!--- 1. Load external coils (unless already populated via freeb_load_coils / freeb_set_coils)
+IF(.NOT.keep_coils)THEN
+  CALL freeb_load_coils(fb%coils, coils_file, R0_B0_tf=R0_B0_tf, taxis=fb%taxis)
+END IF
 !--- 2. Compute unit-flux harmonic mode B_harm via taylor_vacuum
 CALL ml_hcurl_grad%vec_create(fb%B_harm)
 hcpc(:,1) = (/ vac_Z0, vac_R0, 0.0_r8 /)

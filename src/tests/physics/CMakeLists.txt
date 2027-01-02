@@ -5,6 +5,7 @@ if( OFT_BUILD_TESTS )
   add_subdirectory( ThinCurr )
   add_subdirectory( Marklin )
   add_subdirectory( MUG )
+  add_subdirectory( StellaMaker )
 
   # Axisymmetric Green's function tests (shared by TokaMaker and ThinCurr)
   oft_add_test( test_axi_green.F90 )
