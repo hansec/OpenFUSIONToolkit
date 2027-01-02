@@ -204,9 +204,9 @@ REAL(r8) :: t_setup_tot, t_topo_tr_tot, t_p_solve_tot, t_boot_bin_tot
 REAL(r8) :: t_loop_diag_tot, t_post_poinc_tot, t_post_chord_tot, t_post_eval_io_tot
 REAL(r8) :: t_prod_tot, t_nonprod_tot
 REAL(r8) :: tr_T_scale, tr_s_edge, tr_q_coef(4), tr_fit_err, tr_p_res
-REAL(r8) :: kperp_persist(0:300), s_stoch_persist
+REAL(r8) :: kperp_persist(0:300), w_nested_persist(0:300), s_stoch_persist
 REAL(r8), ALLOCATABLE :: lam_in(:), lam_prev(:), lam_ext_orig(:), p_ext_orig(:), aa_wts(:)
-LOGICAL :: do_clean, do_force_pre, converged, loaded_rst, do_prolong, used_aa, use_eta_vec, has_cd, use_transport_target, use_fixed_cond, use_kperp_matched, use_decoupled_T, use_kperp_hybrid
+LOGICAL :: do_clean, do_force_pre, converged, loaded_rst, do_prolong, used_aa, use_eta_vec, has_cd, use_transport_target, use_fixed_cond, use_kperp_matched, use_decoupled_T, use_kperp_hybrid, topo_fresh
 LOGICAL :: user_mask_isl_t, user_mask_isl_f, user_lcfs_t, user_lcfs_f
 TYPE(multigrid_mesh), TARGET :: mg_mesh
 TYPE(oft_ml_fem_type), POINTER :: ML_lag_T
@@ -263,6 +263,7 @@ t_setup_tot = 0.0_r8; t_tracer_tot = 0.0_r8; t_topo_tr_tot = 0.0_r8
 t_p_solve_tot = 0.0_r8; t_boot_bin_tot = 0.0_r8; t_relax_tot = 0.0_r8; t_freeb_tot = 0.0_r8
 t_loop_diag_tot = 0.0_r8; t_post_poinc_tot = 0.0_r8; t_post_chord_tot = 0.0_r8; t_post_eval_io_tot = 0.0_r8
 t_trace_tot = 0.0_r8; t_diag_tot = 0.0_r8
+topo_fresh = .FALSE.
 !--- Setup mesh and FE spaces
 CALL multigrid_construct(mg_mesh)
 IF(.NOT.mg_mesh%mesh%periodic%revolved)CALL oft_abort('Mesh is not rotationally periodic', &
@@ -517,6 +518,7 @@ ELSE IF(use_transport_target .AND. LEN_TRIM(transport_src_file) > 0)THEN
   IF(oft_env%head_proc)WRITE(*,'(A,ES11.4,A,F7.4,A,4ES11.3)') &
     'Loaded SP-5 transport_target: T_scale=', tr_T_scale, '  s_edge=', tr_s_edge, '  q_coef=', tr_q_coef
 ELSE
+  topo_fresh = .FALSE.
   IF(freeb_mode > 0)THEN
     IF(freeb_fix_lcfs_s > 0.0_r8)THEN
       state%s_lcfs = freeb_fix_lcfs_s
@@ -524,6 +526,7 @@ ELSE
       CALL stage_timer%tick()
       CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=nfp_trace, &
         phi_launch=phi_launch_rad)
+      topo_fresh = .TRUE.
       t_topo_tr_tot = t_topo_tr_tot + stage_timer%tock()
       CALL stage_timer%tick()
       CALL equil_detect_lcfs(state, s_lcfs_val, omega_lcfs=1.0_r8, s_lcfs_fallback=freeb_init_lcfs_s)
@@ -536,14 +539,20 @@ ELSE
   CALL equil_volume_binning(mg_mesh%mesh, B_fe, J_fe, T_fe, T_max, 0.0_r8, state, t_qord)
   t_boot_bin_tot = t_boot_bin_tot + stage_timer%tock()
   kperp_persist = -1.0_r8
+  w_nested_persist = -1.0_r8
   s_stoch_persist = -1.0_r8
   use_kperp_hybrid = kperp_mask_sol .OR. kperp_lcfs_clamp .OR. kperp_mask_islands .OR. kperp_uniform_q
   IF(use_kperp_matched)THEN
-    IF(use_kperp_hybrid)THEN
+    IF(use_kperp_hybrid .AND. (.NOT. topo_fresh))THEN
       CALL stage_timer%tick()
-      nfp_tr_k = MERGE(MIN(nfp_trace, 160_i4), MIN(nfp_trace, 360_i4), n_outer >= 3_i4)
+      IF(enable_bootstrap .AND. (.NOT. freeze_lam_bs))THEN
+        nfp_tr_k = MIN(nfp_trace, 240_i4)
+      ELSE
+        nfp_tr_k = MERGE(MIN(nfp_trace, 240_i4), MIN(nfp_trace, 360_i4), n_outer >= 3_i4)
+      END IF
       CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=nfp_tr_k, &
         phi_launch=phi_launch_rad)
+      topo_fresh = .TRUE.
       t_topo_tr_tot = t_topo_tr_tot + stage_timer%tock()
     END IF
     CALL stage_timer%tick()
@@ -556,7 +565,8 @@ ELSE
       k_mask_max=kperp_mask_max, kperp_persist=kperp_persist, kperp_omega=kperp_omega, &
       uniform_q=kperp_uniform_q, direct_transport=kperp_direct_transport, &
       kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file, &
-      s_stoch_persist=s_stoch_persist, freeze_topo=.FALSE., fixed_aniso=kperp_fixed_aniso)
+      s_stoch_persist=s_stoch_persist, freeze_topo=.FALSE., fixed_aniso=kperp_fixed_aniso, &
+      w_nested_persist=w_nested_persist)
     IF(use_decoupled_T)THEN
       p_T_fe%u => p_T_vec; CALL p_T_fe%setup(ML_lag_T%current_level)
       CALL equil_l2_project(xmhd_ML_lagrange%current_level, p_T_fe, p_vec)
@@ -653,17 +663,20 @@ DO k = 1, n_outer
   J_fe%u => B_vec; CALL J_fe%setup(xmhd_ML_hcurl_grad%current_level)
   T_fe%u => T_vec; CALL T_fe%setup(ML_lag_T%current_level)
   IF((.NOT.use_transport_target) .AND. (.NOT.use_fixed_cond) .AND. ((enable_bootstrap .AND. (.NOT.freeze_lam_bs)) .OR. (freeb_mode > 0 .AND. k > 1)))THEN
-    CALL sub_timer%tick()
-    IF(s_stoch_persist > 0.0_r8 .AND. s_stoch_persist < 0.90_r8)THEN
-      nfp_tr_k = nfp_trace
-    ELSE
-      nfp_tr_k = MERGE(MIN(nfp_trace, 240_i4), nfp_trace, (k <= n_outer - 3_i4 .AND. dB_rel > 2.0d-3))
+    IF(.NOT. topo_fresh)THEN
+      CALL sub_timer%tick()
+      IF(s_stoch_persist > 0.0_r8 .AND. s_stoch_persist < 0.90_r8)THEN
+        nfp_tr_k = nfp_trace
+      ELSE
+        nfp_tr_k = MERGE(MIN(nfp_trace, 240_i4), nfp_trace, (k <= n_outer - 3_i4 .AND. dB_rel > 2.0d-3))
+      END IF
+      CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=nfp_tr_k, &
+        phi_launch=phi_launch_rad)
+      topo_fresh = .TRUE.
+      t_tr_one = sub_timer%tock()
+      t_trace_tot = t_trace_tot + t_tr_one
+      t_topo_tr_tot = t_topo_tr_tot + t_tr_one
     END IF
-    CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=nfp_tr_k, &
-      phi_launch=phi_launch_rad)
-    t_tr_one = sub_timer%tock()
-    t_trace_tot = t_trace_tot + t_tr_one
-    t_topo_tr_tot = t_topo_tr_tot + t_tr_one
 IF(oft_env%head_proc .AND. state%ntr > 0)THEN
   OPEN(NEWUNIT=io_unit, FILE=TRIM(out_prefix)//'_traced_topo.dat', STATUS='REPLACE')
   WRITE(io_unit, '(A)') '# line  good  s_bar  s_std  iota'
@@ -984,6 +997,7 @@ END IF
     END IF
   END IF
   t_relax_tot = t_relax_tot + sub_timer%tock()
+  topo_fresh = .FALSE.
   !--- Level-2 open free-boundary Biot-Savart + harmonic lift update
   IF(freeb_mode == 2 .AND. k >= freeb_start_iter)THEN
     CALL sub_timer%tick()
@@ -1057,6 +1071,7 @@ END IF
         END IF
         CALL equil_trace_surfaces(mg_mesh, B_fe, T_fe, T_max, 0.0_r8, state, nfp_trace=nfp_tr_k, &
           phi_launch=phi_launch_rad)
+        topo_fresh = .TRUE.
         t_topo_tr_tot = t_topo_tr_tot + stage_timer%tock()
       END IF
       CALL stage_timer%tick()
@@ -1069,7 +1084,8 @@ END IF
         k_mask_max=kperp_mask_max, kperp_persist=kperp_persist, kperp_omega=kperp_omega, &
         uniform_q=kperp_uniform_q, direct_transport=kperp_direct_transport, &
         kperp_prof_file=kperp_prof_file, q_prof_file=q_prof_file, &
-        s_stoch_persist=s_stoch_persist, freeze_topo=(k > n_outer - 2_i4), fixed_aniso=kperp_fixed_aniso)
+        s_stoch_persist=s_stoch_persist, freeze_topo=(k > n_outer - 2_i4), fixed_aniso=kperp_fixed_aniso, &
+        w_nested_persist=w_nested_persist)
       IF(use_decoupled_T)THEN
         p_T_fe%u => p_T_vec; CALL p_T_fe%setup(ML_lag_T%current_level)
         CALL equil_l2_project(xmhd_ML_lagrange%current_level, p_T_fe, p_vec)

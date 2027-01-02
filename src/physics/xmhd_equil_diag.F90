@@ -809,9 +809,10 @@ IF(do_mg)THEN
   NULLIFY(pdop)
 ELSE
   CALL assemble_const_pdop(lag_rep, pdop, B_interp, perp_ratio, lag_rep%global%gbe)
-  !--- Solve SPD anisotropic heat system with Block-Jacobi LU preconditioned CG
+  !--- Solve SPD anisotropic heat system with FP32 Mono Block-Jacobi LU (row_perm=F) inside FP64 PCG
   CALL create_cg_solver(cg_sol)
   CALL create_bjacobi_pre(bj_pre, 1)
+  CALL set_bjacobi_fp32_lu(bj_pre)
   cg_sol%A => pdop
   bj_pre%A => pdop
   cg_sol%pre => bj_pre
@@ -1441,13 +1442,16 @@ CLASS(fem_interp), TARGET, INTENT(inout) :: B_interp
 CLASS(fem_interp), INTENT(inout) :: T_interp
 REAL(r8), INTENT(in) :: T_max, T_wall
 TYPE(equil_bs_state), INTENT(inout) :: state
-INTEGER(i4) :: i, m, k, nphi, ierr, cell, cell_loc, owner, round, max_rounds, nclip, max_tr_steps
+INTEGER(i4) :: i, j, m, k, nphi, ierr, cell, cell_loc, cell_old, owner, round, max_rounds, nclip, max_tr_steps
 INTEGER(i4), ALLOCATABLE :: base_to_loc(:)
-REAL(r8) :: goptmp(3,4), vol, pt(3), pt_old(3), R, phi, Z, Tval(1), best_loc(4), best_glob(4)
-REAL(r8) :: dphi_per, phi_lo, phi_w, frac, pt_start(3), f(4), fmin, fmax, amap(3,4), t_old, bm0
-REAL(r8) :: send_buf(7), glob_buf(7), Bval(3)
+REAL(r8) :: goptmp(3,4), vol, pt(3), pt_old(3), pt_unmap(3), pt_cent(3), R, phi, Z, Tval(1)
+REAL(r8) :: best_loc(4), best_glob(4), best_thr(4)
+REAL(r8) :: dphi_per, phi_lo, phi_w, frac, pt_start(3), f(4), f_old(4), fmin, fmax, amap(3,4), inv_map(3,4), t_old, bm0
+REAL(r8) :: send_buf(8), glob_buf(8), Bval(3)
+REAL(r8) :: R_ax_prev, Z_ax_prev, R_pk, Z_pk, R_ax_in, Z_ax_in
+REAL(r8) :: R0_ax, phi0_ax, Z0_ax, R_un, phi_un, Z_un, dphi_ax, phi_ax_acc, phi_ax_tgt
 REAL(r8), ALLOCATABLE :: r_sum(:), z_sum(:), w_sum(:), r_glob(:), z_glob(:), w_glob(:)
-LOGICAL :: found_phi0, active, wrapped
+LOGICAL :: active, wrapped, warm_ax
 CLASS(oft_mesh), POINTER :: mesh, base_mesh
 TYPE(oft_tracer_rk), TARGET :: tr
 TYPE(oft_quad_type) :: quad
@@ -1469,24 +1473,42 @@ END IF
 nphi = state%nphi_ax
 dphi_per = 2.0_r8 * pi / REAL(state%nfp, r8)
 phi_lo = -0.5_r8 * dphi_per
-!--- Step A: Find quadrature point with maximum T near phi = 0 (within 0.08 rad)
+R_ax_prev = state%R_ax0
+Z_ax_prev = state%Z_ax0
+!--- Step A: Find quadrature point with maximum T near phi = 0 (within 0.08 rad),
+!--- OpenMP-parallelized with fast cell-centroid angle pre-filtering.
 CALL mesh%quad_rule(4, quad)
 best_loc = (/ -1.0d30, 0.0_r8, 0.0_r8, 0.0_r8 /)
+!$omp parallel default(shared) private(i,j,m,pt_cent,pt,R,phi,Z,goptmp,vol,Tval,best_thr)
+best_thr = (/ -1.0d30, 0.0_r8, 0.0_r8, 0.0_r8 /)
+!$omp do schedule(dynamic,16)
 DO i = 1, mesh%nc
+  pt_cent = 0.0_r8
+  DO j = 1, mesh%cell_np
+    pt_cent = pt_cent + mesh%r(:, mesh%lc(j, i))
+  END DO
+  pt_cent = pt_cent / REAL(MAX(mesh%cell_np, 1_i4), r8)
+  CALL equil_cyl_coords(pt_cent, state%taxis, R, phi, Z)
+  IF(ABS(phi) > 0.25_r8)CYCLE
   CALL mesh%jacobian(i, quad%pts(:,1), goptmp, vol)
   DO m = 1, quad%np
     pt = mesh%log2phys(i, quad%pts(:,m))
     CALL equil_cyl_coords(pt, state%taxis, R, phi, Z)
     IF(ABS(phi) > 0.08_r8)CYCLE
     CALL T_interp%interp(i, quad%pts(:,m), goptmp, Tval)
-    IF(Tval(1) > best_loc(1))THEN
-      best_loc(1) = Tval(1)
-      best_loc(2) = R
-      best_loc(3) = Z
-      best_loc(4) = phi
+    IF(Tval(1) > best_thr(1))THEN
+      best_thr(1) = Tval(1)
+      best_thr(2) = R
+      best_thr(3) = Z
+      best_thr(4) = phi
     END IF
   END DO
 END DO
+!$omp end do
+!$omp critical(ax_peak_reduce)
+IF(best_thr(1) > best_loc(1))best_loc = best_thr
+!$omp end critical(ax_peak_reduce)
+!$omp end parallel
 CALL quad%delete()
 #ifdef HAVE_MPI
 CALL MPI_ALLREDUCE(best_loc(1), best_glob(1), 1, OFT_MPI_R8, MPI_MAX, oft_env%COMM, ierr)
@@ -1496,33 +1518,47 @@ ELSE
   best_loc = 0.0_r8
 END IF
 CALL MPI_ALLREDUCE(best_loc, best_glob, 4, OFT_MPI_R8, MPI_SUM, oft_env%COMM, ierr)
-state%R_ax0 = best_glob(2) / MAX(best_glob(1), 1.0_r8)
-state%Z_ax0 = best_glob(3) / MAX(best_glob(1), 1.0_r8)
+R_pk = best_glob(2) / MAX(best_glob(1), 1.0_r8)
+Z_pk = best_glob(3) / MAX(best_glob(1), 1.0_r8)
 #else
-state%R_ax0 = best_loc(2)
-state%Z_ax0 = best_loc(3)
+R_pk = best_loc(2)
+Z_pk = best_loc(3)
 #endif
-!--- Step B: 3-pass field-line trace (Passes 1-2 refine (R_ax0,Z_ax0) from phi=0 crossings;
-!--- Pass 3 traces from the converged axis to build the 3D axis curve (R_ax(phi), Z_ax(phi)))
+!--- Warm-start axis from previous outer iteration if close to peak T; else cold-start from peak T
+warm_ax = .FALSE.
+IF(R_ax_prev > 0.0_r8 .AND. state%R_out0 > R_ax_prev)THEN
+  IF(SQRT((R_ax_prev - R_pk)**2 + (Z_ax_prev - Z_pk)**2) < 0.15_r8 * (state%R_out0 - R_ax_prev))THEN
+    warm_ax = .TRUE.
+  END IF
+END IF
+IF(warm_ax)THEN
+  state%R_ax0 = R_ax_prev
+  state%Z_ax0 = Z_ax_prev
+ELSE
+  state%R_ax0 = R_pk
+  state%Z_ax0 = Z_pk
+END IF
+!--- Step B: Short angle-terminated 5-period field-line trace (1 pass on warm start if shift < 5mm,
+!--- 2 passes on cold start or shift >= 5mm) to center (R_ax0,Z_ax0) and build 3D axis curve
+phi_ax_tgt = 5.0_r8 * dphi_per
 ALLOCATE(r_sum(nphi), z_sum(nphi), w_sum(nphi), r_glob(nphi), z_glob(nphi), w_glob(nphi))
-DO m = 1, 3
+DO m = 1, 2
+  R_ax_in = state%R_ax0
+  Z_ax_in = state%Z_ax0
   r_sum = 0.0_r8; z_sum = 0.0_r8; w_sum = 0.0_r8
   pt_start = equil_mesh_pt(state%R_ax0, 0.0_r8, state%Z_ax0, state%taxis)
   tr%ml_mesh => ml_mesh
   tr%B => B_interp
   tr%neq = 3
-  tr%tol = 1.0d-7
-  tr%maxsteps = 30000
-  tr%maxtrans = 1000
+  tr%tol = 1.0d-6
+  tr%maxsteps = 4000
+  tr%maxtrans = 500
   CALL tr%setup(pt_start, init=.TRUE.)
   active = .TRUE.
   nclip = 0
-  max_rounds = 400
-  max_tr_steps = 12000
-  IF(m < 3)THEN
-    max_rounds = 250
-    max_tr_steps = 6000
-  END IF
+  phi_ax_acc = 0.0_r8
+  max_rounds = 120
+  max_tr_steps = 4000
   DO round = 1, max_rounds
     IF(.NOT.active)EXIT
     pt = tr%y(1:3)
@@ -1560,13 +1596,22 @@ DO m = 1, 3
       IF(tr%cell == 0)THEN
         active = .FALSE.
       ELSE
-        DO WHILE(tr%nsteps < max_tr_steps)
+        DO WHILE(tr%nsteps < max_tr_steps .AND. ABS(phi_ax_acc) < phi_ax_tgt)
           pt_old = tr%y(1:3)
           t_old = tr%t
-          CALL mesh%jacobian(tr%cell, tr%f, goptmp, vol)
-          CALL B_interp%interp(tr%cell, tr%f, goptmp, Bval)
-          bm0 = MAX(SQRT(SUM(Bval**2)), 1.0d-12)
+          cell_old = tr%cell
+          f_old = tr%f
+          CALL equil_cyl_coords(pt_old, state%taxis, R0_ax, phi0_ax, Z0_ax)
           CALL tr%step()
+          IF(tr%mapped)THEN
+            inv_map = periodic_map_inverse(tr%pmap)
+            pt_unmap = MATMUL(inv_map(:, 1:3), tr%y(1:3)) + inv_map(:, 4)
+          ELSE
+            pt_unmap = tr%y(1:3)
+          END IF
+          CALL equil_cyl_coords(pt_unmap, state%taxis, R_un, phi_un, Z_un)
+          dphi_ax = ATAN2(SIN(phi_un - phi0_ax), COS(phi_un - phi0_ax))
+          phi_ax_acc = phi_ax_acc + dphi_ax
           IF(tr%cell /= 0 .AND. tr%estatus == 0)THEN
             CALL equil_cyl_coords(tr%y(1:3), state%taxis, R, phi, Z)
             phi_w = MODULO(phi - phi_lo, dphi_per)
@@ -1576,12 +1621,17 @@ DO m = 1, 3
             w_sum(k) = w_sum(k) + 1.0_r8
           END IF
           IF(tr%cell == 0 .OR. tr%estatus /= 0)THEN
-            IF(tr%estatus == -6 .AND. nclip < 200 .AND. bm0 > 1.0d-12)THEN
-              nclip = nclip + 1
-              tr%y(1:3) = pt_old + (5.0d-4 / bm0) * Bval
-              tr%t = t_old + (5.0d-4 / bm0)
-              tr%h = 0.0_r8
-              tr%estatus = 0
+            IF(tr%estatus == -6 .AND. nclip < 200 .AND. cell_old > 0)THEN
+              CALL mesh%jacobian(cell_old, f_old, goptmp, vol)
+              CALL B_interp%interp(cell_old, f_old, goptmp, Bval)
+              bm0 = MAX(SQRT(SUM(Bval**2)), 1.0d-12)
+              IF(bm0 > 1.0d-12)THEN
+                nclip = nclip + 1
+                tr%y(1:3) = pt_old + (5.0d-4 / bm0) * Bval
+                tr%t = t_old + (5.0d-4 / bm0)
+                tr%h = 0.0_r8
+                tr%estatus = 0
+              END IF
             END IF
             EXIT
           END IF
@@ -1592,10 +1642,13 @@ DO m = 1, 3
       send_buf(5) = tr%h
       send_buf(6) = REAL(tr%nsteps, r8)
       send_buf(7) = REAL(nclip, r8)
-      IF(tr%estatus /= 0 .OR. tr%nsteps >= max_tr_steps .OR. .NOT.active)send_buf(6) = -1.0_r8
+      send_buf(8) = phi_ax_acc
+      IF(tr%estatus /= 0 .OR. tr%nsteps >= max_tr_steps .OR. ABS(phi_ax_acc) >= phi_ax_tgt .OR. .NOT.active)THEN
+        send_buf(6) = -1.0_r8
+      END IF
     END IF
 #ifdef HAVE_MPI
-    CALL MPI_ALLREDUCE(send_buf, glob_buf, 7, OFT_MPI_R8, MPI_SUM, oft_env%COMM, ierr)
+    CALL MPI_ALLREDUCE(send_buf, glob_buf, 8, OFT_MPI_R8, MPI_SUM, oft_env%COMM, ierr)
 #else
     glob_buf = send_buf
 #endif
@@ -1607,6 +1660,7 @@ DO m = 1, 3
       tr%h = glob_buf(5)
       tr%nsteps = NINT(glob_buf(6), i4)
       nclip = NINT(glob_buf(7), i4)
+      phi_ax_acc = glob_buf(8)
     END IF
   END DO
   CALL tr%delete()
@@ -1645,6 +1699,9 @@ DO m = 1, 3
   IF(w_glob(k) > 0.5_r8 .AND. w_glob(k + 1) > 0.5_r8)THEN
     state%R_ax0 = 0.5_r8 * (state%r_ax_phi(k) + state%r_ax_phi(k + 1))
     state%Z_ax0 = 0.5_r8 * (state%z_ax_phi(k) + state%z_ax_phi(k + 1))
+  END IF
+  IF(m == 1 .AND. warm_ax)THEN
+    IF(SQRT((state%R_ax0 - R_ax_in)**2 + (state%Z_ax0 - Z_ax_in)**2) < 5.0d-3)EXIT
   END IF
 END DO
 !--- Find outboard boundary R_out0 along (R, phi=0, Z_ax0) on finest curved mesh (MPI-invariant)
@@ -1754,11 +1811,12 @@ REAL(r8), ALLOCATABLE :: A_loc(:,:,:), A_glob(:,:,:), b_loc(:,:), b_glob(:,:), b
 REAL(r8), ALLOCATABLE :: A_reg(:,:), coef_b(:), c0_line(:), iota_line(:)
 !--- Poincare puncture buffer (3 planes: phi = 0, pi/(2*nfp), pi/nfp)
 INTEGER(i4), PARAMETER :: max_poinc = 2000000
-INTEGER(i4) :: npoinc_loc
+INTEGER(i4) :: npoinc_loc, nstep_since_T
 INTEGER(i4), ALLOCATABLE :: poinc_line(:), poinc_plane(:)
 REAL(r8), ALLOCATABLE :: poinc_RZ(:,:), poinc_P(:), poinc_T(:)
-REAL(r8) :: phi_planes(3), phi_p, s0, s1_p
+REAL(r8) :: phi_planes(3), phi_p, s0, s1_p, dphi_since_T
 LOGICAL :: wrapped, write_poinc, write_poinc_p, write_poinc_T, crossed, do_booz, do_stelsym, do_hanning
+LOGICAL :: subsample_T, eval_T_now
 CLASS(oft_mesh), POINTER :: mesh, base_mesh
 TYPE(oft_tracer_rk), ALLOCATABLE, TARGET :: tracers(:)
 EXTERNAL :: DSYRK, DGEMV
@@ -1889,15 +1947,17 @@ DO i = 1, ntr
   CALL tracers(i)%setup(pt, init=.TRUE.)
 END DO
 !--- Synchronous round-based parallel tracing across all MPI ranks
+subsample_T = (.NOT. write_poinc_T) .AND. (.NOT. write_poinc_p)
 max_rounds = MAX(2000, nfpt * 40)
 DO round = 1, max_rounds
   n_active = COUNT(status_tr == 1)
   IF(n_active == 0)EXIT
   st_send = 0.0_r8
   !$omp parallel do default(shared) private(i,pt,pt_old,pt_unmap,wrapped,amap,inv_map, &
-  !$omp cell,cell_loc,owner,f,fmin,fmax,gop_tmp,vol_tmp,B0,B1,T0,T1,P0,P1,P_c,bm0,bm1,bmid,smid, &
+  !$omp cell,cell_loc,owner,f,fmin,fmax,gop_tmp,vol_tmp,B0,B1,T0,T1,P0,P1,P_c,T_c,bm0,bm1,bmid,smid, &
   !$omp t_old,ds_step,R0,phi0,Z0,R1,phi1,Z1,R_un,phi_un,Z_un,rax0,zax0,rax1,zax1, &
-  !$omp th0,th1,dphi,dth,zraw_old,dzraw,ip,phi_p,s0,s1_p,crossed,frac,R_c,Z_c) schedule(dynamic,1)
+  !$omp th0,th1,dphi,dth,zraw_old,dzraw,ip,phi_p,s0,s1_p,crossed,frac,R_c,Z_c, &
+  !$omp dphi_since_T,nstep_since_T,eval_T_now) schedule(dynamic,1)
   DO i = 1, ntr
     IF(status_tr(i) /= 1)CYCLE
     pt = tracers(i)%y(1:3)
@@ -1945,6 +2005,8 @@ DO round = 1, max_rounds
       state%tr_s0(i) = MIN(MAX(1.0_r8 - (T0(1) - T_wall) / MAX(T_max - T_wall, 1.0d-30), 0.0_r8), 1.0_r8)
     END IF
     bm0 = MAX(SQRT(SUM(B0**2)), 1.0d-12)
+    dphi_since_T = 0.0_r8
+    nstep_since_T = 0_i4
     DO WHILE(tracers(i)%nsteps < tracers(i)%maxsteps)
       pt_old = tracers(i)%y(1:3)
       t_old  = tracers(i)%t
@@ -1968,11 +2030,21 @@ DO round = 1, max_rounds
       dth  = ATAN2(SIN(th1 - th0), COS(th1 - th0))
       phi_tot(i) = phi_tot(i) + dphi
       th_tot(i)  = th_tot(i)  + dth
-      !--- Evaluate B and T at new point if still inside local domain
+      dphi_since_T = dphi_since_T + ABS(dphi)
+      nstep_since_T = nstep_since_T + 1_i4
+      eval_T_now = (.NOT. subsample_T) .OR. (dphi_since_T >= 0.05_r8 * dphi_per) .OR. &
+                   (nstep_since_T >= 8_i4) .OR. (ABS(phi_tot(i)) >= dphi_target)
+      !--- Evaluate B (every step) and T (subsampled on in-loop topology traces)
       IF(tracers(i)%cell /= 0 .AND. tracers(i)%estatus == 0)THEN
         CALL mesh%jacobian(tracers(i)%cell, tracers(i)%f, gop_tmp, vol_tmp)
         CALL B_interp%interp(tracers(i)%cell, tracers(i)%f, gop_tmp, B1)
-        CALL T_interp%interp(tracers(i)%cell, tracers(i)%f, gop_tmp, T1)
+        IF(eval_T_now)THEN
+          CALL T_interp%interp(tracers(i)%cell, tracers(i)%f, gop_tmp, T1)
+          dphi_since_T = 0.0_r8
+          nstep_since_T = 0_i4
+        ELSE
+          T1 = T0
+        END IF
         IF(write_poinc_p)THEN
           CALL p_interp%interp(tracers(i)%cell, tracers(i)%f, gop_tmp, P1)
         ELSE
@@ -4393,7 +4465,8 @@ END SUBROUTINE diag_scaled_pre_delete
 SUBROUTINE equil_solve_kperp_matched_p(ml_lag, B_interp, T_vec, T_max, T_wall, spec, state, &
     p_vec, perp_ratio, core_cut, quad_order, hold_p0, n_passes, k_min_fac, k_max_fac, &
     env_halfwin, diag_file, mask_sol, lcfs_clamp, mask_islands, k_mask_max, kperp_persist, kperp_omega, &
-    uniform_q, direct_transport, kperp_prof_file, q_prof_file, s_stoch_persist, freeze_topo, fixed_aniso)
+    uniform_q, direct_transport, kperp_prof_file, q_prof_file, s_stoch_persist, freeze_topo, fixed_aniso, &
+    w_nested_persist)
 TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ml_lag
 CLASS(fem_interp), INTENT(inout) :: B_interp
 CLASS(oft_vector), TARGET, INTENT(inout) :: T_vec
@@ -4407,7 +4480,7 @@ INTEGER(i4), OPTIONAL, INTENT(in) :: quad_order, n_passes
 LOGICAL, OPTIONAL, INTENT(in) :: hold_p0, mask_sol, lcfs_clamp, mask_islands, uniform_q
 LOGICAL, OPTIONAL, INTENT(in) :: direct_transport, freeze_topo, fixed_aniso
 CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: diag_file, kperp_prof_file, q_prof_file
-REAL(r8), OPTIONAL, INTENT(inout) :: kperp_persist(0:300), s_stoch_persist
+REAL(r8), OPTIONAL, INTENT(inout) :: kperp_persist(0:300), s_stoch_persist, w_nested_persist(0:300)
 INTEGER(i4), PARAMETER :: nhist = 4096_i4, nv = 300_i4
 INTEGER(i4) :: i, k, ipass, npass_eff, qord, ierr, idx_lo, hw, k_lo, k_hi, io_u, cg_its_tot
 INTEGER(i4) :: n_anch, isl_cnt, n_sol_tr, k_anch_lo, k_anch_hi, k_sl_hi, n_fac_p
@@ -4588,8 +4661,12 @@ IF((do_mask_sol .OR. do_lcfs_clamp .OR. do_mask_islands .OR. do_uniform_q) .AND.
       IF(sp_k >= s_stoch)w_nested(k) = 0.0_r8
     END IF
   END DO
-  ! Detect traced interior rational-island bands (contiguous locked-iota plateaus inside s_stoch)
-  IF(do_mask_islands .AND. state%ntr > 6)THEN
+  ! Detect traced interior rational-island bands (contiguous locked-iota plateaus inside s_stoch).
+  ! When freeze_topo is active, freeze the interior island mask alongside s_stoch to eliminate
+  ! discrete hairline island jitter on the final relaxation iterations.
+  IF(do_freeze_topo .AND. PRESENT(w_nested_persist))THEN
+    IF(w_nested_persist(0) >= 0.0_r8)w_nested = w_nested_persist
+  ELSE IF(do_mask_islands .AND. (.NOT. do_freeze_topo) .AND. state%ntr > 6)THEN
     in_isl = .FALSE.; isl_cnt = 0; isl_dsp_max = 0.0_r8
     sp_isl_lo = 1.0_r8; sp_isl_hi = 0.0_r8
     DO i = 2, state%ntr
@@ -4634,6 +4711,7 @@ IF((do_mask_sol .OR. do_lcfs_clamp .OR. do_mask_islands .OR. do_uniform_q) .AND.
       END IF
     END DO
   END IF
+  IF(PRESENT(w_nested_persist) .AND. (.NOT. do_freeze_topo))w_nested_persist = w_nested
   IF(oft_env%head_proc)WRITE(*,'(4X,A,F6.3,A,F6.3,A,F7.5,A,ES9.2,A,L1,A,L1,A,L1)') &
     'KperpHybrid Topo: s_stoch=', s_stoch, '  s_open=', s_open, &
     '  sT_lcfs=', sT_lcfs, '  T_lcfs/T0=', 1.0_r8 - sT_lcfs, &
@@ -4768,6 +4846,7 @@ t_asm = t_asm + sub_t%tock()
 CALL sub_t%tick()
 CALL create_cg_solver(cg_sol)
 CALL create_bjacobi_pre(bj_pre0, 1)
+CALL set_bjacobi_fp32_lu(bj_pre0)
 cg_sol%A => pdop0
 bj_pre0%A => pdop0
 cg_sol%pre => bj_pre0
@@ -4969,6 +5048,7 @@ DO ipass = 1, npass_eff
     CALL pdop0%delete(); DEALLOCATE(pdop0)
     pdop0 => pdop; NULLIFY(pdop)
     CALL create_bjacobi_pre(bj_pre0, 1)
+    CALL set_bjacobi_fp32_lu(bj_pre0)
     bj_pre0%A => pdop0
     ds_pre%base_pre => bj_pre0
     kperp_pre0 = kperp_of_sPhi
@@ -5019,6 +5099,7 @@ DO ipass = 1, npass_eff
       CALL pdop0%delete(); DEALLOCATE(pdop0)
       pdop0 => pdop; NULLIFY(pdop)
       CALL create_bjacobi_pre(bj_pre0, 1)
+      CALL set_bjacobi_fp32_lu(bj_pre0)
       bj_pre0%A => pdop0
       ds_pre%base_pre => bj_pre0
       kperp_pre0 = kperp_of_sPhi
@@ -5146,4 +5227,18 @@ END IF
 DEALLOCATE(sPhi_T0, sPhi_curr, p0_of_sPhi, p_of_sPhi, Q_of_sT, g_raw, g_med3, g_env, p_ref, dp_ref_abs, kperp_of_sPhi, kperp_pre0, log_kp, w_nested, gamma_sol, q_tab)
 DEBUG_STACK_POP
 END SUBROUTINE equil_solve_kperp_matched_p
+!------------------------------------------------------------------------------
+!> Configure single-block Block-Jacobi LU sub-solver to use FP32 STRUMPACK LU
+!! with row_perm = .FALSE. inside FP64 outer PCG (faster factorization, ~32% less RAM).
+!------------------------------------------------------------------------------
+SUBROUTINE set_bjacobi_fp32_lu(bj_pre)
+CLASS(oft_solver), INTENT(inout) :: bj_pre
+IF(ASSOCIATED(bj_pre%pre))THEN
+  SELECT TYPE(lu_sub => bj_pre%pre)
+    CLASS IS(oft_lusolver)
+      lu_sub%single_prec = .TRUE.
+      lu_sub%row_perm = .FALSE.
+  END SELECT
+END IF
+END SUBROUTINE set_bjacobi_fp32_lu
 END MODULE xmhd_equil_diag
