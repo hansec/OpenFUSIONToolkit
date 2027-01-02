@@ -4,7 +4,7 @@
 ! SPDX-License-Identifier: LGPL-3.0-only
 !---------------------------------------------------------------------------------
 ! Self-consistent 3D MHD fixed-point equilibrium solver using Lagrange-only B
-! (xmhd_equil_lag, continuous C^0 vector Lagrange magnetic field with local
+! (mhd_eq3_lag, continuous C^0 vector Lagrange magnetic field with local
 ! k_db = MAX(k_db, eta) divergence cleaning) for direct apples-to-apples
 ! benchmarking against the H(curl)+Grad(H^1) solver (MUG_ncsx_equil).
 !---------------------------------------------------------------------------------
@@ -26,16 +26,16 @@ USE oft_hcurl_operators, ONLY: hcurl_setup_interp
 USE oft_hcurl_grad_operators, ONLY: hcurl_grad_setup_interp, oft_hcurl_grad_rinterp
 USE taylor, ONLY: taylor_vacuum, oft_taylor_ifield
 USE mhd_utils, ONLY: mu0
-USE xmhd_equil_lag, ONLY: xmhd_sub_fields, xmhd_ML_lagrange, xmhd_ML_vlagrange, &
+USE mhd_eq3_lag, ONLY: xmhd_sub_fields, xmhd_ML_lagrange, xmhd_ML_vlagrange, &
   xmhd_ML_hcurl, xmhd_taxis, xmhd_minlev, den_scale, xmhd_si_pre_only, &
-  xmhd_equil_lag_setup, xmhd_equil_lag_relax, xmhd_equil_lag_cleanup, &
-  xmhd_equil_lag_get_eta, xmhd_equil_lag_sync_B, xmhd_equil_lag_get_derr
-USE xmhd_equil_diag, ONLY: equil_profile_spec, equil_bs_state, equil_bs_init, &
+  mhd_eq3_lag_setup, mhd_eq3_lag_relax, mhd_eq3_lag_cleanup, &
+  mhd_eq3_lag_get_eta, mhd_eq3_lag_sync_B, mhd_eq3_lag_get_derr
+USE mhd_eq3_diag, ONLY: equil_profile_spec, equil_bs_state, equil_bs_init, &
   equil_bs_delete, equil_solve_marker_T, equil_project_profiles, equil_volume_binning, &
   equil_trace_surfaces, equil_detect_lcfs, equil_compute_bootstrap, equil_eval_diagnostics, &
   equil_write_profile_table, equil_write_boozer_bc, equil_load_ext_lam, equil_load_ext_p, &
   equil_aa_state, equil_aa_init, equil_aa_step, equil_aa_delete
-USE xmhd_freeb, ONLY: freeb_state, freeb_init_vacuum, freeb_project_to_vlag, &
+USE mhd_eq3_freeb, ONLY: freeb_state, freeb_init_vacuum, freeb_project_to_vlag, &
   freeb_level2_update_vlag, freeb_project_eta, freeb_add_tokamak_seed, freeb_delete
 IMPLICIT NONE
 !--- Runtime options (identical namelist to MUG_ncsx_equil for exact apples-to-apples runs)
@@ -275,7 +275,7 @@ ELSE IF(.NOT.loaded_rst)THEN
   CALL Bhg_fe%delete()
 END IF
 CALL B_hg%delete(); DEALLOCATE(B_hg)
-!--- Setup persistent Lagrange-B (B, V) xmhd_equil_lag relaxation solver
+!--- Setup persistent Lagrange-B (B, V) mhd_eq3_lag relaxation solver
 IF(n_outer > 0)THEN
   CALL xmhd_ML_vlagrange%vec_create(ic_fields%B)
   CALL ic_fields%B%add(0.0_r8, 1.0_r8, B_vec)
@@ -289,7 +289,7 @@ IF(n_outer > 0)THEN
   xmhd_taxis = 1
   xmhd_minlev = minlev
   xmhd_si_pre_only = si_pre_only
-  CALL xmhd_equil_lag_setup(ic_fields)
+  CALL mhd_eq3_lag_setup(ic_fields)
   CALL ic_fields%B%delete(); DEALLOCATE(ic_fields%B)
   CALL ic_fields%V%delete(); DEALLOCATE(ic_fields%V)
   CALL ic_fields%Ne%delete(); DEALLOCATE(ic_fields%Ne)
@@ -431,7 +431,7 @@ DO k = 1, n_outer
   END IF
   IF(use_eta_vec)THEN
     CALL freeb_project_eta(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
-      state%s_lcfs, xmhd_equil_lag_get_eta(), eta_vac_ratio, eta_vec)
+      state%s_lcfs, mhd_eq3_lag_get_eta(), eta_vac_ratio, eta_vec)
   END IF
   CALL B_fe%delete(); CALL J_fe%delete(); CALL T_fe%delete()
   IF(inexact_nl)THEN
@@ -449,37 +449,37 @@ DO k = 1, n_outer
   do_force_pre = (k == 1) .OR. (enable_bootstrap .AND. k <= 3) .OR. use_eta_vec
   IF(enable_bootstrap .OR. freeze_lam_bs .OR. (LEN_TRIM(ext_lam_file) > 0))THEN
     IF(use_eta_vec)THEN
-      CALL xmhd_equil_lag_relax(nst, dt_curr, reset_V, B_vec, V_vec, &
+      CALL mhd_eq3_lag_relax(nst, dt_curr, reset_V, B_vec, V_vec, &
         ekin, dB_rel, lits, nlits, p_vec=p_vec, lam_mu_vec=lam_mu_vec, &
         force_pre_update=do_force_pre, verbose=verbose_inner, &
         nl_tol_in=nl_tol_stage, dt_end_out=dt_end, si_in=si_min, eta_vec=eta_vec)
     ELSE
-      CALL xmhd_equil_lag_relax(nst, dt_curr, reset_V, B_vec, V_vec, &
+      CALL mhd_eq3_lag_relax(nst, dt_curr, reset_V, B_vec, V_vec, &
         ekin, dB_rel, lits, nlits, p_vec=p_vec, lam_mu_vec=lam_mu_vec, &
         force_pre_update=do_force_pre, verbose=verbose_inner, &
         nl_tol_in=nl_tol_stage, dt_end_out=dt_end, si_in=si_min)
     END IF
   ELSE
     IF(use_eta_vec)THEN
-      CALL xmhd_equil_lag_relax(nst, dt_curr, reset_V, B_vec, V_vec, &
+      CALL mhd_eq3_lag_relax(nst, dt_curr, reset_V, B_vec, V_vec, &
         ekin, dB_rel, lits, nlits, p_vec=p_vec, &
         force_pre_update=do_force_pre, verbose=verbose_inner, &
         nl_tol_in=nl_tol_stage, dt_end_out=dt_end, si_in=si_min, eta_vec=eta_vec)
     ELSE
-      CALL xmhd_equil_lag_relax(nst, dt_curr, reset_V, B_vec, V_vec, &
+      CALL mhd_eq3_lag_relax(nst, dt_curr, reset_V, B_vec, V_vec, &
         ekin, dB_rel, lits, nlits, p_vec=p_vec, &
         force_pre_update=do_force_pre, verbose=verbose_inner, &
         nl_tol_in=nl_tol_stage, dt_end_out=dt_end, si_in=si_min)
     END IF
   END IF
-  derr_val = xmhd_equil_lag_get_derr()
+  derr_val = mhd_eq3_lag_get_derr()
   !--- Level-2 open free-boundary Biot-Savart + harmonic lift update for Lagrange-B
   IF(freeb_mode == 2 .AND. k >= freeb_start_iter)THEN
     B_fe%u => B_vec; CALL B_fe%setup(xmhd_ML_lagrange%current_level)
     J_fe%u => B_vec; CALL J_fe%setup(xmhd_ML_lagrange%current_level)
     CALL freeb_level2_update_vlag(fb_state, mg_mesh, ml_H1grad, xmhd_ML_lagrange, xmhd_ML_vlagrange, &
       B_fe, J_fe, B_vec, B_harm_vlag, freeb_omega, dBn_rel, alpha_img)
-    CALL xmhd_equil_lag_sync_B(B_vec)
+    CALL mhd_eq3_lag_sync_B(B_vec)
     CALL B_fe%delete(); CALL J_fe%delete()
   END IF
   IF(dt_max > dt_relax)THEN
@@ -598,7 +598,7 @@ END IF
 IF(freeb_mode > 0)CALL freeb_delete(fb_state)
 CALL equil_aa_delete(aa_state)
 DEALLOCATE(lam_prev, lam_ext_orig, p_ext_orig, aa_wts)
-IF(n_outer > 0)CALL xmhd_equil_lag_cleanup()
+IF(n_outer > 0)CALL mhd_eq3_lag_cleanup()
 CALL B_vec%delete(); DEALLOCATE(B_vec)
 CALL B_harm_vlag%delete(); DEALLOCATE(B_harm_vlag)
 CALL V_vec%delete(); DEALLOCATE(V_vec)

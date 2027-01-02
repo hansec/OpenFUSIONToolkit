@@ -11,8 +11,8 @@
 !! This example demonstrates how to compute three-dimensional magnetohydrodynamic
 !! (MHD) equilibria in stellarator geometries using **StellaMaker**
 !! (\ref doc_stellamaker_main), built on the 5-field \f$ (\mathbf{B}, \mathbf{V}) \f$
-!! visco-resistive Stokes-MHD relaxation module (\ref xmhd_equil) and finite-element
-!! flux-surface diagnostics (\ref xmhd_equil_diag).
+!! visco-resistive Stokes-MHD relaxation module (\ref mhd_eq3) and finite-element
+!! flux-surface diagnostics (\ref mhd_eq3_diag).
 !!
 !! Two canonical benchmark configurations on single-field-period curved quadratic
 !! (\f$ Q_2 \f$) hexahedral meshes are included:
@@ -74,17 +74,17 @@ USE oft_hcurl_grad_operators, ONLY: hcurl_grad_setup_interp, oft_hcurl_grad_rint
   oft_hcurl_grad_cinterp, hcurl_grad_getmop
 !---Physics
 USE taylor, ONLY: taylor_vacuum, oft_taylor_ifield
-USE xmhd_equil, ONLY: xmhd_sub_fields, xmhd_ML_lagrange, xmhd_ML_vlagrange, &
+USE mhd_eq3, ONLY: xmhd_sub_fields, xmhd_ML_lagrange, xmhd_ML_vlagrange, &
   xmhd_ML_H1, xmhd_ML_H1grad, xmhd_ML_hcurl, xmhd_ML_hcurl_grad, &
-  xmhd_taxis, xmhd_minlev, den_scale, xmhd_equil_setup, xmhd_equil_relax, &
-  xmhd_equil_cleanup
-USE xmhd_equil_diag, ONLY: equil_profile_spec, equil_bs_state, equil_bs_init, &
+  xmhd_taxis, xmhd_minlev, den_scale, mhd_eq3_setup, mhd_eq3_relax, &
+  mhd_eq3_cleanup
+USE mhd_eq3_diag, ONLY: equil_profile_spec, equil_bs_state, equil_bs_init, &
   equil_bs_delete, equil_solve_marker_T, equil_calibrate_transport_p, &
   equil_solve_transport_p, equil_project_profiles, equil_l2_project, &
   equil_solve_kperp_matched_p, equil_volume_binning, equil_trace_surfaces, &
   equil_eval_diagnostics, equil_write_profile_table, equil_dump_poloidal_grid, &
   equil_load_ext_lam, equil_load_ext_p, equil_compute_bootstrap
-USE xmhd_freeb, ONLY: freeb_init_vmec3d
+USE mhd_eq3_freeb, ONLY: freeb_init_vmec3d
 IMPLICIT NONE
 !---Runtime options (namelist stellamaker_options)
 INTEGER(i4) :: order = 2
@@ -316,8 +316,8 @@ END IF
 !!    (`profile_mode='transport_target'`). Topology tracing runs at startup and
 !!    every second outer step, then freezes (`freeze_topo`) over the final two
 !!    iterations for monotone terminal convergence.
-!! 3. Advance the 5-field visco-resistive MHD equations (\ref xmhd_equil::xmhd_equil_relax
-!!    "xmhd_equil_relax") with implicit Backward Euler pseudo-transient continuation,
+!! 3. Advance the 5-field visco-resistive MHD equations (\ref mhd_eq3::mhd_eq3_relax
+!!    "mhd_eq3_relax") with implicit Backward Euler pseudo-transient continuation,
 !!    adaptive inner Newton tolerances (`adaptive_nl_tol`), and adaptive LU reuse.
 ! START SOURCE
 !---Initialize 5-field (B, V) relaxation solver
@@ -332,7 +332,7 @@ IF(n_outer > 0)THEN
   den_scale = n0
   xmhd_taxis = 1
   xmhd_minlev = minlev
-  CALL xmhd_equil_setup(ic_fields)
+  CALL mhd_eq3_setup(ic_fields)
   CALL ic_fields%B%delete(); DEALLOCATE(ic_fields%B)
   CALL ic_fields%V%delete(); DEALLOCATE(ic_fields%V)
   CALL ic_fields%Ne%delete(); DEALLOCATE(ic_fields%Ne)
@@ -471,7 +471,7 @@ DO k = 1, n_outer
   IF(k == 1)nsteps_k = nsteps_first
   do_clean = (divclean_freq > 0 .AND. MOD(k, MAX(divclean_freq, 1)) == 0)
   CALL stage_timer%tick()
-  CALL xmhd_equil_relax(nsteps_k, dt_cur, .FALSE., do_clean, B_vec, V_vec, &
+  CALL mhd_eq3_relax(nsteps_k, dt_cur, .FALSE., do_clean, B_vec, V_vec, &
     ekin_eth, dB_rel, lits_k, nlits_k, p_vec=p_vec, lam_mu_vec=lam_mu_vec, &
     force_pre_update=do_force_pre, nl_tol_in=nl_tol_stage)
   t_mhd_tot = t_mhd_tot + stage_timer%tock()
@@ -593,7 +593,7 @@ IF(oft_env%head_proc)THEN
 END IF
 !---Clean up
 DEALLOCATE(lam_ext_orig)
-IF(n_outer > 0)CALL xmhd_equil_cleanup()
+IF(n_outer > 0)CALL mhd_eq3_cleanup()
 CALL B_vec%delete(); DEALLOCATE(B_vec)
 CALL V_vec%delete(); DEALLOCATE(V_vec)
 CALL T_vec%delete(); DEALLOCATE(T_vec)

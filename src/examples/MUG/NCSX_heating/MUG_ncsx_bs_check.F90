@@ -11,7 +11,7 @@
 MODULE bs_check_helpers
 USE oft_base
 USE fem_utils, ONLY: fem_interp
-USE xmhd_equil_diag, ONLY: equil_cyl_coords, equil_grad_phi
+USE mhd_eq3_diag, ONLY: equil_cyl_coords, equil_grad_phi
 IMPLICIT NONE
 REAL(r8) :: tok_R0 = 1.5_r8
 REAL(r8) :: tok_a  = 0.35_r8
@@ -109,7 +109,7 @@ USE oft_hcurl_operators, ONLY: hcurl_setup_interp
 USE oft_hcurl_grad_operators, ONLY: hcurl_grad_setup_interp, oft_hcurl_grad_rinterp, &
   oft_hcurl_grad_cinterp
 USE taylor, ONLY: taylor_vacuum, oft_taylor_ifield
-USE xmhd_equil_diag, ONLY: equil_profile_spec, equil_bs_state, equil_bs_init, &
+USE mhd_eq3_diag, ONLY: equil_profile_spec, equil_bs_state, equil_bs_init, &
   equil_bs_delete, equil_solve_marker_T, equil_l2_project, equil_project_profiles, &
   equil_volume_binning, equil_trace_surfaces, equil_compute_bootstrap, &
   equil_eval_diagnostics, equil_write_profile_table

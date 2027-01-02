@@ -8,9 +8,9 @@
 !> Fortran part of Python wrapper for StellaMaker 3D MHD equilibrium functionality
 !!
 !! Exposes the production 5-field (B, V) fixed-point 3D MHD equilibrium solver
-!! (\ref xmhd_equil), anisotropic flux-surface marker and pressure solvers
-!! (\ref xmhd_equil_diag), and free-boundary coil / Biot-Savart harmonic lift
-!! infrastructure (\ref xmhd_freeb) to Python via `ISO_C_BINDING`.
+!! (\ref mhd_eq3), anisotropic flux-surface marker and pressure solvers
+!! (\ref mhd_eq3_diag), and free-boundary coil / Biot-Savart harmonic lift
+!! infrastructure (\ref mhd_eq3_freeb) to Python via `ISO_C_BINDING`.
 !!
 !! @authors Chris Hansen
 !! @date January 2027
@@ -42,19 +42,19 @@ USE oft_hcurl_grad_operators, ONLY: hcurl_grad_setup_interp, oft_hcurl_grad_rint
 !---Physics
 USE taylor, ONLY: taylor_vacuum, oft_taylor_ifield
 USE mhd_utils, ONLY: mu0
-USE xmhd_equil, ONLY: xmhd_sub_fields, xmhd_ML_lagrange, xmhd_ML_vlagrange, &
+USE mhd_eq3, ONLY: xmhd_sub_fields, xmhd_ML_lagrange, xmhd_ML_vlagrange, &
   xmhd_ML_H1, xmhd_ML_H1grad, xmhd_ML_hcurl, xmhd_ML_hcurl_grad, &
   xmhd_taxis, xmhd_minlev, xmhd_bnorm_force, den_scale, xmhd_si_pre_only, &
-  xmhd_equil_setup, xmhd_equil_relax, xmhd_equil_cleanup, xmhd_equil_get_eta, &
-  xmhd_equil_sync_B
-USE xmhd_equil_diag, ONLY: equil_profile_spec, equil_bs_state, equil_bs_init, &
+  mhd_eq3_setup, mhd_eq3_relax, mhd_eq3_cleanup, mhd_eq3_get_eta, &
+  mhd_eq3_sync_B
+USE mhd_eq3_diag, ONLY: equil_profile_spec, equil_bs_state, equil_bs_init, &
   equil_bs_delete, equil_eval_profile, equil_solve_marker_T, equil_calibrate_transport_p, &
   equil_solve_transport_p, equil_l2_project, equil_project_profiles, equil_volume_binning, &
   equil_trace_surfaces, equil_detect_lcfs, equil_compute_bootstrap, equil_eval_diagnostics, &
   equil_eval_poloidal_grid, equil_set_ext_lam, equil_set_ext_p, equil_interp_sphi_table, &
   equil_aa_state, equil_aa_init, equil_aa_step, equil_aa_delete, &
   equil_eval_pdop_rhs, equil_solve_fixed_p, equil_solve_kperp_matched_p
-USE xmhd_freeb, ONLY: freeb_state, freeb_load_coils, freeb_set_coils, freeb_init_vacuum, &
+USE mhd_eq3_freeb, ONLY: freeb_state, freeb_load_coils, freeb_set_coils, freeb_init_vacuum, &
   freeb_level2_update, freeb_project_eta, freeb_add_tokamak_seed, freeb_add_tok2d, &
   freeb_init_vmec3d, freeb_delete
 !---Wrappers
@@ -167,6 +167,8 @@ TYPE, BIND(C) :: stellamaker_stats_type
   REAL(KIND=c_double) :: R_ax0 = 0.0d0 !< Magnetic axis major radius at phi=0 [m]
   REAL(KIND=c_double) :: Z_ax0 = 0.0d0 !< Magnetic axis vertical coordinate at phi=0 [m]
   REAL(KIND=c_double) :: R_out0 = 0.0d0 !< Outboard wall major radius at phi=0 [m]
+  REAL(KIND=c_double) :: R_lcfs0 = 0.0d0 !< Outboard LCFS major radius at phi=0, Z=Z_ax0 [m]
+  REAL(KIND=c_double) :: s_stoch = 1.0d0 !< Traced closed-surface toroidal flux fraction Phi_LCFS/Phi_tot
   REAL(KIND=c_double) :: a_eff = 0.0d0 !< Effective minor radius [m]
   REAL(KIND=c_double) :: iota_ax = 0.0d0 !< Rotational transform on axis
   REAL(KIND=c_double) :: iota_mid = 0.0d0 !< Rotational transform at mid-radius
@@ -225,7 +227,7 @@ TYPE :: stellamaker_obj
   INTEGER(i4) :: n_outer_done = 0 !< Outer iterations completed in last solve
   LOGICAL :: use_decoupled_T = .FALSE. !< Marker T uses separate higher-order Lagrange space?
   LOGICAL :: setup_done = .FALSE. !< FE spaces and vectors constructed?
-  LOGICAL :: xmhd_ready = .FALSE. !< Persistent 5-field xmhd_equil solver initialized?
+  LOGICAL :: xmhd_ready = .FALSE. !< Persistent 5-field mhd_eq3 solver initialized?
   LOGICAL :: coils_loaded = .FALSE. !< Free-boundary coil segments or TF loaded?
   LOGICAL :: ic_set = .FALSE. !< Initial magnetic field B populated?
   LOGICAL :: loaded_rst = .FALSE. !< Initial magnetic field loaded from checkpoint?
@@ -278,7 +280,7 @@ TYPE :: stellamaker_obj
   TYPE(stellamaker_settings_type) :: settings !< Solver and physics settings
   TYPE(xdmf_plot_file) :: xdmf_plot !< XDMF output container
 END TYPE stellamaker_obj
-!--- Enforce single active StellaMaker instance (xmhd_equil holds module-level FE/solver globals)
+!--- Enforce single active StellaMaker instance (mhd_eq3 holds module-level FE/solver globals)
 LOGICAL :: sm_active = .FALSE.
 CONTAINS
 !---------------------------------------------------------------------------------
@@ -382,10 +384,13 @@ TYPE(c_ptr), VALUE, INTENT(in) :: sm_ptr !< Pointer to StellaMaker object
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 TYPE(stellamaker_obj), POINTER :: self
 INTEGER(i4) :: i, base_max
+LOGICAL :: pm_save
 IF(.NOT.stellamaker_ccast(sm_ptr, self, error_str))RETURN
-!--- Clean up persistent xmhd_equil solver first (references FE spaces)
+pm_save = oft_env%pm
+oft_env%pm = LOGICAL(self%settings%pm)
+!--- Clean up persistent mhd_eq3 solver first (references FE spaces)
 IF(self%xmhd_ready)THEN
-  CALL xmhd_equil_cleanup()
+  CALL mhd_eq3_cleanup()
   self%xmhd_ready = .FALSE.
 END IF
 !--- Clean up free-boundary, Anderson, and equilibrium diagnostic states
@@ -468,6 +473,7 @@ IF(ASSOCIATED(self%ml_mesh))THEN
 END IF
 DEALLOCATE(self)
 sm_active = .FALSE.
+oft_env%pm = pm_save
 END SUBROUTINE stellamaker_destroy
 !---------------------------------------------------------------------------------
 !> Construct FE spaces, working vectors, and diagnostic state on a 3D periodic mesh
@@ -485,7 +491,7 @@ TYPE(c_ptr), VALUE, INTENT(in) :: xml_ptr !< Optional pointer to XML node from o
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 TYPE(stellamaker_obj), POINTER :: self
 INTEGER(i4) :: fe_minlev, h1_minlev, lag_minlev, ns_loc, ntr_loc
-LOGICAL :: do_full_interp
+LOGICAL :: do_full_interp, pm_save
 IF(.NOT.stellamaker_ccast(sm_ptr, self, error_str))RETURN
 IF(self%setup_done)THEN
   CALL copy_string('StellaMaker setup has already been called on this instance', error_str)
@@ -509,6 +515,8 @@ IF(.NOT.self%ml_mesh%mesh%periodic%revolved)THEN
   CALL copy_string('Volume mesh is not rotationally periodic', error_str)
   RETURN
 END IF
+pm_save = oft_env%pm
+oft_env%pm = LOGICAL(self%settings%pm)
 IF(C_ASSOCIATED(xml_ptr))THEN
   CALL C_F_POINTER(xml_ptr, self%xml_node)
 ELSE
@@ -587,6 +595,7 @@ self%s_stoch_persist = -1.0_r8
 self%kperp_in = -1.0_r8
 self%q_in = -1.0_r8
 self%setup_done = .TRUE.
+oft_env%pm = pm_save
 END SUBROUTINE stellamaker_setup
 !---------------------------------------------------------------------------------
 !> Update StellaMaker settings from Python
@@ -607,7 +616,6 @@ IF(settings%ns < 4_c_int .OR. settings%ntr < 4_c_int)THEN
   RETURN
 END IF
 self%settings = settings
-oft_env%pm = LOGICAL(settings%pm)
 self%spec%use_psi_profile = LOGICAL(settings%use_psi_profile)
 IF(self%setup_done)THEN
   ns_new = INT(settings%ns, i4)
@@ -651,11 +659,14 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 TYPE(stellamaker_obj), POINTER :: self
 TYPE(oft_taylor_ifield) :: vac_field
 REAL(r8) :: hcpc(3, 1), hcpv(3, 1)
+LOGICAL :: pm_save
 IF(.NOT.stellamaker_ccast(sm_ptr, self, error_str))RETURN
 IF(.NOT.self%setup_done)THEN
   CALL copy_string('Call stellamaker_setup before stellamaker_init_vacuum', error_str)
   RETURN
 END IF
+pm_save = oft_env%pm
+oft_env%pm = LOGICAL(self%settings%pm)
 hcpc(:, 1) = (/ REAL(vac_Z0, r8), REAL(vac_R0, r8), 0.0_r8 /)
 hcpv(:, 1) = (/ 0.0_r8, 0.0_r8, 0.5_r8 / MAX(REAL(vac_R0, r8), 1.0_r8) /)
 CALL vac_field%setup(1_i4, hcpc, hcpv, ML_hcurl=xmhd_ML_hcurl, ML_h1=xmhd_ML_H1, &
@@ -671,9 +682,10 @@ self%ic_set = .TRUE.
 self%loaded_rst = .FALSE.
 self%solved = .FALSE.
 IF(self%xmhd_ready)THEN
-  CALL xmhd_equil_cleanup()
+  CALL mhd_eq3_cleanup()
   self%xmhd_ready = .FALSE.
 END IF
+oft_env%pm = pm_save
 END SUBROUTINE stellamaker_init_vacuum
 !---------------------------------------------------------------------------------
 !> Load 3D MAKEGRID/SIMSOPT coil filament file for free-boundary initialization
@@ -685,6 +697,7 @@ REAL(KIND=c_double), VALUE, INTENT(in) :: R0_B0_tf !< Optional axisymmetric R0*B
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 TYPE(stellamaker_obj), POINTER :: self
 CHARACTER(LEN=OFT_PATH_SLEN) :: fname
+LOGICAL :: pm_save
 IF(.NOT.stellamaker_ccast(sm_ptr, self, error_str))RETURN
 CALL copy_string_rev(coils_file, fname)
 IF(LEN_TRIM(fname) > 0)THEN
@@ -693,8 +706,11 @@ IF(LEN_TRIM(fname) > 0)THEN
     RETURN
   END IF
 END IF
+pm_save = oft_env%pm
+oft_env%pm = LOGICAL(self%settings%pm)
 CALL freeb_load_coils(self%fb_state%coils, TRIM(fname), R0_B0_tf=REAL(R0_B0_tf, r8), taxis=1_i4)
 self%coils_loaded = .TRUE.
+oft_env%pm = pm_save
 END SUBROUTINE stellamaker_load_coils
 !---------------------------------------------------------------------------------
 !> Set 3D coil filament segments directly from NumPy arrays (in device X, Y, Z [m])
@@ -711,6 +727,7 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 TYPE(stellamaker_obj), POINTER :: self
 REAL(r8), POINTER :: r1_tmp(:,:), r2_tmp(:,:), cur_tmp(:)
 REAL(r8) :: dummy_r(3, 1), dummy_c(1)
+LOGICAL :: pm_save
 IF(.NOT.stellamaker_ccast(sm_ptr, self, error_str))RETURN
 IF(nseg < 0_c_int)THEN
   CALL copy_string('nseg must be >= 0', error_str)
@@ -721,6 +738,10 @@ IF(nseg > 0_c_int)THEN
     CALL copy_string('Coil array pointers must be associated when nseg > 0', error_str)
     RETURN
   END IF
+END IF
+pm_save = oft_env%pm
+oft_env%pm = LOGICAL(self%settings%pm)
+IF(nseg > 0_c_int)THEN
   CALL C_F_POINTER(r1_ptr, r1_tmp, [3, INT(nseg, i4)])
   CALL C_F_POINTER(r2_ptr, r2_tmp, [3, INT(nseg, i4)])
   CALL C_F_POINTER(cur_ptr, cur_tmp, [INT(nseg, i4)])
@@ -733,6 +754,7 @@ ELSE
     R0_B0_tf=REAL(R0_B0_tf, r8), taxis=1_i4)
 END IF
 self%coils_loaded = .TRUE.
+oft_env%pm = pm_save
 END SUBROUTINE stellamaker_set_coils
 !---------------------------------------------------------------------------------
 !> Initialize free-boundary vacuum field via exact Hodge decomposition of loaded coils
@@ -742,6 +764,7 @@ TYPE(c_ptr), VALUE, INTENT(in) :: sm_ptr !< Pointer to StellaMaker object
 INTEGER(KIND=c_int), VALUE, INTENT(in) :: freeb_mode !< Free-boundary mode (1=Level-1 shell, 2=Level-2 open)
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 TYPE(stellamaker_obj), POINTER :: self
+LOGICAL :: pm_save
 IF(.NOT.stellamaker_ccast(sm_ptr, self, error_str))RETURN
 IF(.NOT.self%setup_done)THEN
   CALL copy_string('Call stellamaker_setup before stellamaker_init_freeb_vacuum', error_str)
@@ -755,6 +778,8 @@ IF(.NOT.self%coils_loaded)THEN
   CALL copy_string('Load or set coils before calling stellamaker_init_freeb_vacuum', error_str)
   RETURN
 END IF
+pm_save = oft_env%pm
+oft_env%pm = LOGICAL(self%settings%pm)
 self%settings%freeb_mode = freeb_mode
 CALL freeb_init_vacuum(self%fb_state, self%ml_mesh, xmhd_ML_hcurl, xmhd_ML_H1, &
   xmhd_ML_hcurl_grad, xmhd_ML_H1grad, xmhd_ML_lagrange, self%B_vec, self%nfp, &
@@ -770,9 +795,10 @@ IF(.NOT.self%loaded_rst)CALL self%V_vec%set(0.0_r8)
 self%ic_set = .TRUE.
 self%solved = .FALSE.
 IF(self%xmhd_ready)THEN
-  CALL xmhd_equil_cleanup()
+  CALL mhd_eq3_cleanup()
   self%xmhd_ready = .FALSE.
 END IF
+oft_env%pm = pm_save
 END SUBROUTINE stellamaker_init_freeb_vacuum
 !---------------------------------------------------------------------------------
 !> Initialize fixed-boundary magnetic field from a periodic 3D VMEC binary grid
@@ -783,6 +809,7 @@ CHARACTER(KIND=c_char), INTENT(in) :: vmec_file(OFT_PATH_SLEN) !< Path to 3D VME
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 TYPE(stellamaker_obj), POINTER :: self
 CHARACTER(LEN=OFT_PATH_SLEN) :: fname
+LOGICAL :: pm_save
 IF(.NOT.stellamaker_ccast(sm_ptr, self, error_str))RETURN
 IF(.NOT.self%setup_done)THEN
   CALL copy_string('Call stellamaker_setup before stellamaker_init_vmec3d', error_str)
@@ -793,6 +820,8 @@ IF(LEN_TRIM(fname) == 0 .OR. (.NOT.oft_file_exist(TRIM(fname))))THEN
   CALL copy_string('Specified vmec_file does not exist', error_str)
   RETURN
 END IF
+pm_save = oft_env%pm
+oft_env%pm = LOGICAL(self%settings%pm)
 CALL freeb_init_vmec3d(self%ml_mesh, xmhd_ML_hcurl_grad, xmhd_ML_H1grad, &
   self%B_vec, TRIM(fname), taxis=1_i4)
 CALL self%V_vec%set(0.0_r8)
@@ -801,9 +830,10 @@ self%ic_set = .TRUE.
 self%loaded_rst = .FALSE.
 self%solved = .FALSE.
 IF(self%xmhd_ready)THEN
-  CALL xmhd_equil_cleanup()
+  CALL mhd_eq3_cleanup()
   self%xmhd_ready = .FALSE.
 END IF
+oft_env%pm = pm_save
 END SUBROUTINE stellamaker_init_vmec3d
 !---------------------------------------------------------------------------------
 !> Add a 2D axisymmetric TokaMaker plasma field onto the free-boundary vacuum field
@@ -814,6 +844,7 @@ CHARACTER(KIND=c_char), INTENT(in) :: tok2d_file(OFT_PATH_SLEN) !< Path to 2D To
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 TYPE(stellamaker_obj), POINTER :: self
 CHARACTER(LEN=OFT_PATH_SLEN) :: fname
+LOGICAL :: pm_save
 IF(.NOT.stellamaker_ccast(sm_ptr, self, error_str))RETURN
 IF(.NOT.self%fb_state%initialized)THEN
   CALL copy_string('Call stellamaker_init_freeb_vacuum before stellamaker_add_tok2d', error_str)
@@ -824,12 +855,15 @@ IF(LEN_TRIM(fname) == 0 .OR. (.NOT.oft_file_exist(TRIM(fname))))THEN
   CALL copy_string('Specified tok2d_file does not exist', error_str)
   RETURN
 END IF
+pm_save = oft_env%pm
+oft_env%pm = LOGICAL(self%settings%pm)
 CALL freeb_add_tok2d(self%fb_state, self%ml_mesh, xmhd_ML_hcurl_grad, xmhd_ML_H1grad, &
   self%B_vec, TRIM(fname), keep_coil_bn=(self%settings%freeb_mode == 1_c_int))
 IF(self%xmhd_ready)THEN
-  CALL xmhd_equil_cleanup()
+  CALL mhd_eq3_cleanup()
   self%xmhd_ready = .FALSE.
 END IF
+oft_env%pm = pm_save
 END SUBROUTINE stellamaker_add_tok2d
 !---------------------------------------------------------------------------------
 !> Load equilibrium state (B, optional V, lam_bs_1d) from an HDF5 checkpoint file
@@ -846,6 +880,7 @@ INTEGER(i4) :: rst_ord, src_lev, lev
 CLASS(oft_vector), POINTER :: B_coarse, B_next
 REAL(r8), ALLOCATABLE :: lam_in(:)
 REAL(r8) :: slcfs_in(1)
+LOGICAL :: pm_save
 IF(.NOT.stellamaker_ccast(sm_ptr, self, error_str))RETURN
 IF(.NOT.self%setup_done)THEN
   CALL copy_string('Call stellamaker_setup before stellamaker_load_checkpoint', error_str)
@@ -857,13 +892,17 @@ IF(LEN_TRIM(fname) == 0 .OR. (.NOT.oft_file_exist(TRIM(fname))))THEN
   RETURN
 END IF
 rst_ord = INT(restart_order, i4)
-CALL self%V_vec%set(0.0_r8)
 IF(rst_ord > 0_i4 .AND. rst_ord < self%order)THEN
   src_lev = self%ml_mesh%mgdim + rst_ord - 1_i4
   IF(src_lev < xmhd_ML_hcurl_grad%minlev)THEN
     CALL copy_string('Prolongation requires setup minlev <= mgdim + restart_order - 1', error_str)
     RETURN
   END IF
+END IF
+pm_save = oft_env%pm
+oft_env%pm = LOGICAL(self%settings%pm)
+CALL self%V_vec%set(0.0_r8)
+IF(rst_ord > 0_i4 .AND. rst_ord < self%order)THEN
   NULLIFY(B_coarse, B_next)
   CALL xmhd_ML_hcurl_grad%set_level(src_lev, propogate=.TRUE.)
   CALL xmhd_ML_hcurl_grad%vec_create(B_coarse)
@@ -903,9 +942,10 @@ self%ic_set = .TRUE.
 self%loaded_rst = .TRUE.
 self%solved = .FALSE.
 IF(self%xmhd_ready)THEN
-  CALL xmhd_equil_cleanup()
+  CALL mhd_eq3_cleanup()
   self%xmhd_ready = .FALSE.
 END IF
+oft_env%pm = pm_save
 END SUBROUTINE stellamaker_load_checkpoint
 !---------------------------------------------------------------------------------
 !> Save current equilibrium fields (B, V, T, p, lam_bs_1d) to an HDF5 checkpoint
@@ -917,6 +957,7 @@ CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 TYPE(stellamaker_obj), POINTER :: self
 CHARACTER(LEN=OFT_PATH_SLEN) :: fname
 INTEGER(i4) :: ierr
+LOGICAL :: pm_save
 IF(.NOT.stellamaker_ccast(sm_ptr, self, error_str))RETURN
 IF(.NOT.self%setup_done)THEN
   CALL copy_string('Call stellamaker_setup before stellamaker_save_checkpoint', error_str)
@@ -927,6 +968,8 @@ IF(LEN_TRIM(fname) == 0)THEN
   CALL copy_string('Checkpoint filename must be non-empty', error_str)
   RETURN
 END IF
+pm_save = oft_env%pm
+oft_env%pm = LOGICAL(self%settings%pm)
 CALL xmhd_ML_hcurl_grad%current_level%vec_save(self%B_vec, TRIM(fname), 'B', append=.FALSE.)
 CALL xmhd_ML_vlagrange%current_level%vec_save(self%V_vec, TRIM(fname), 'V', append=.TRUE.)
 CALL self%ML_lag_T%current_level%vec_save(self%T_vec, TRIM(fname), 'T', append=.TRUE.)
@@ -937,6 +980,7 @@ IF(oft_env%head_proc)THEN
   IF(self%settings%freeb_mode > 0_c_int)CALL hdf5_write((/ self%state%s_lcfs /), TRIM(fname), 's_lcfs')
 END IF
 CALL oft_mpi_barrier(ierr)
+oft_env%pm = pm_save
 END SUBROUTINE stellamaker_save_checkpoint
 !---------------------------------------------------------------------------------
 !> Configure analytic kinetic profile parameters (P1/P2/P3)
@@ -1108,13 +1152,13 @@ END SUBROUTINE stellamaker_set_eccd
 !> Run the production 3D MHD fixed-point equilibrium outer Picard/Anderson loop
 !!
 !! Faithfully mirrors the production pipeline of `MUG_ncsx_equil`:
-!! 1. Setup persistent 5-field `(B, V)` relaxation solver (`xmhd_equil_setup`)
+!! 1. Setup persistent 5-field `(B, V)` relaxation solver (`mhd_eq3_setup`)
 !! 2. Initial marker T solve, volume binning, initial pressure solve, and optional
 !!    `target_beta` calibration
 !! 3. Outer Picard/Anderson loop with `topo_fresh`-guarded surface tracing,
 !!    LCFS detection, Redl-Landreman bootstrap + Anderson mixing, pressure solve,
 !!    optional SOL resistivity projection, adaptive `nl_tol` + LU refactor trigger,
-!!    `xmhd_equil_relax`, optional Level-2 `freeb_level2_update`, SER dt ramping,
+!!    `mhd_eq3_relax`, optional Level-2 `freeb_level2_update`, SER dt ramping,
 !!    and `freeze_topo` on the final 2 outer iterations
 !! 4. Final profile, trace, and diagnostic evaluation
 !---------------------------------------------------------------------------------
@@ -1142,7 +1186,7 @@ REAL(r8) :: t_prod_tot, t_nonprod_tot, t_wall, t_iter
 REAL(r8), ALLOCATABLE :: lam_prev(:), aa_wts(:)
 LOGICAL :: do_clean, do_force_pre, conv_f, used_aa, use_eta_vec, has_cd
 LOGICAL :: use_kperp_matched, use_direct_transport, use_transport_target, use_fixed_cond
-LOGICAL :: use_kperp_hybrid, topo_fresh, enable_bs, freeze_lam, do_mg_T
+LOGICAL :: use_kperp_hybrid, topo_fresh, enable_bs, freeze_lam, do_mg_T, pm_save
 n_outer_done = 0_c_int
 converged = .FALSE._c_bool
 timings_prod = 0.0_c_double
@@ -1170,6 +1214,7 @@ IF(freeb_mode > 0_i4 .AND. (.NOT.self%fb_state%initialized))THEN
   RETURN
 END IF
 !--- Initialize timers and local controls
+pm_save = oft_env%pm
 oft_env%pm = LOGICAL(self%settings%pm)
 CALL tot_timer%tick()
 CALL stage_timer%tick()
@@ -1185,7 +1230,7 @@ self%spec%use_psi_profile = LOGICAL(self%settings%use_psi_profile)
 phi_launch_rad = self%settings%trace_phi_frac * (2.0_r8 * pi / REAL(self%nfp, r8))
 do_mg_T = LOGICAL(self%settings%marker_use_mg) .AND. (.NOT.self%use_decoupled_T) .AND. &
   (xmhd_ML_lagrange%minlev < xmhd_ML_lagrange%nlevels)
-!--- Setup persistent 5-field (B, V) xmhd_equil relaxation solver when n_outer > 0
+!--- Setup persistent 5-field (B, V) mhd_eq3 relaxation solver when n_outer > 0
 IF(n_outer > 0_i4)THEN
   IF(.NOT.self%xmhd_ready)THEN
     CALL xmhd_ML_hcurl_grad%vec_create(ic_fields%B)
@@ -1203,14 +1248,14 @@ IF(n_outer > 0_i4)THEN
     xmhd_minlev = self%minlev
     xmhd_si_pre_only = LOGICAL(self%settings%si_pre_only)
     xmhd_bnorm_force = (freeb_mode == 0_i4)
-    CALL xmhd_equil_setup(ic_fields, pre_xml_node=self%xml_node)
+    CALL mhd_eq3_setup(ic_fields, pre_xml_node=self%xml_node)
     CALL ic_fields%B%delete(); DEALLOCATE(ic_fields%B)
     CALL ic_fields%V%delete(); DEALLOCATE(ic_fields%V)
     CALL ic_fields%Ne%delete(); DEALLOCATE(ic_fields%Ne)
     CALL ic_fields%Ti%delete(); DEALLOCATE(ic_fields%Ti)
     self%xmhd_ready = .TRUE.
   ELSE
-    CALL xmhd_equil_sync_B(self%B_vec)
+    CALL mhd_eq3_sync_B(self%B_vec)
   END IF
 END IF
 t_setup_tot = stage_timer%tock()
@@ -1435,7 +1480,7 @@ DO k = 1, n_outer
     used_aa = .FALSE.
     IF(use_eta_vec)THEN
       CALL freeb_project_eta(xmhd_ML_lagrange%current_level, self%T_vec, tr_T_scale, 0.0_r8, &
-        tr_s_edge, xmhd_equil_get_eta(), self%settings%eta_vac_ratio, self%eta_vec)
+        tr_s_edge, mhd_eq3_get_eta(), self%settings%eta_vac_ratio, self%eta_vec)
     END IF
   ELSE IF(enable_bs .AND. (.NOT.freeze_lam))THEN
     IF(self%settings%target_Eth > 1.0_r8 .AND. (.NOT.self%has_ext_p) .AND. self%state%E_th > 1.0_r8)THEN
@@ -1588,7 +1633,7 @@ DO k = 1, n_outer
   END IF
   IF((.NOT.use_transport_target) .AND. (.NOT.use_fixed_cond) .AND. use_eta_vec)THEN
     CALL freeb_project_eta(xmhd_ML_lagrange%current_level, self%T_vec, self%T_max, 0.0_r8, &
-      self%state%s_lcfs, xmhd_equil_get_eta(), self%settings%eta_vac_ratio, self%eta_vec)
+      self%state%s_lcfs, mhd_eq3_get_eta(), self%settings%eta_vac_ratio, self%eta_vec)
   END IF
   t_p_solve_tot = t_p_solve_tot + stage_timer%tock()
   CALL self%B_fe%delete(); CALL self%J_fe%delete(); CALL self%T_fe%delete()
@@ -1624,13 +1669,13 @@ DO k = 1, n_outer
   END IF
   IF(enable_bs .OR. freeze_lam .OR. self%has_ext_lam .OR. has_cd)THEN
     IF(use_eta_vec)THEN
-      CALL xmhd_equil_relax(nst, dt_curr, LOGICAL(self%settings%reset_V), do_clean, &
+      CALL mhd_eq3_relax(nst, dt_curr, LOGICAL(self%settings%reset_V), do_clean, &
         self%B_vec, self%V_vec, ekin, dB_rel, lits, nlits, &
         p_vec=self%p_vec, lam_mu_vec=self%lam_mu_vec, &
         force_pre_update=do_force_pre, verbose=LOGICAL(self%settings%verbose_inner), &
         nl_tol_in=nl_tol_stage, dt_end_out=dt_end, si_in=self%settings%si_min, eta_vec=self%eta_vec)
     ELSE
-      CALL xmhd_equil_relax(nst, dt_curr, LOGICAL(self%settings%reset_V), do_clean, &
+      CALL mhd_eq3_relax(nst, dt_curr, LOGICAL(self%settings%reset_V), do_clean, &
         self%B_vec, self%V_vec, ekin, dB_rel, lits, nlits, &
         p_vec=self%p_vec, lam_mu_vec=self%lam_mu_vec, &
         force_pre_update=do_force_pre, verbose=LOGICAL(self%settings%verbose_inner), &
@@ -1638,13 +1683,13 @@ DO k = 1, n_outer
     END IF
   ELSE
     IF(use_eta_vec)THEN
-      CALL xmhd_equil_relax(nst, dt_curr, LOGICAL(self%settings%reset_V), do_clean, &
+      CALL mhd_eq3_relax(nst, dt_curr, LOGICAL(self%settings%reset_V), do_clean, &
         self%B_vec, self%V_vec, ekin, dB_rel, lits, nlits, &
         p_vec=self%p_vec, force_pre_update=do_force_pre, &
         verbose=LOGICAL(self%settings%verbose_inner), &
         nl_tol_in=nl_tol_stage, dt_end_out=dt_end, si_in=self%settings%si_min, eta_vec=self%eta_vec)
     ELSE
-      CALL xmhd_equil_relax(nst, dt_curr, LOGICAL(self%settings%reset_V), do_clean, &
+      CALL mhd_eq3_relax(nst, dt_curr, LOGICAL(self%settings%reset_V), do_clean, &
         self%B_vec, self%V_vec, ekin, dB_rel, lits, nlits, &
         p_vec=self%p_vec, force_pre_update=do_force_pre, &
         verbose=LOGICAL(self%settings%verbose_inner), &
@@ -1820,6 +1865,7 @@ self%nlits_cum = nlits_cum
 self%solved = .TRUE.
 n_outer_done = INT(self%n_outer_done, c_int)
 converged = LOGICAL(conv_f, c_bool)
+oft_env%pm = pm_save
 END SUBROUTINE stellamaker_solve
 !---------------------------------------------------------------------------------
 !> Retrieve global equilibrium scalar diagnostics into a C-interop struct
@@ -1829,13 +1875,100 @@ TYPE(c_ptr), VALUE, INTENT(in) :: sm_ptr !< Pointer to StellaMaker object
 TYPE(stellamaker_stats_type), INTENT(out) :: stats !< Output global statistics struct
 CHARACTER(KIND=c_char), INTENT(out) :: error_str(OFT_ERROR_SLEN) !< Error string
 TYPE(stellamaker_obj), POINTER :: self
-INTEGER(i4) :: ns
+INTEGER(i4), PARAMETER :: n_scan = 200_i4
+INTEGER(i4) :: ns, i, j, cell, ierr
+REAL(r8) :: s_stoch_eff, f_lcfs, phi_abs, phi_prev, phi_curr, frac, sT_eff
+REAL(r8) :: R_curr, R_prev, sT_curr, sT_prev, pt(3), f(4), fmin, fmax, gop(3, 4), vol, Tv(1)
+REAL(r8) :: scan_loc(2, n_scan), scan_glob(2, n_scan)
+LOGICAL :: found_lcfs
 IF(.NOT.stellamaker_ccast(sm_ptr, self, error_str))RETURN
 IF(.NOT.self%setup_done)THEN
   CALL copy_string('Call stellamaker_setup before stellamaker_get_stats', error_str)
   RETURN
 END IF
 ns = self%state%ns
+!--- Compute effective closed-surface toroidal flux fraction s_stoch and outboard R_lcfs0
+IF(self%s_stoch_persist > 0.0_r8)THEN
+  s_stoch_eff = MIN(MAX(self%s_stoch_persist, 0.0_r8), 1.0_r8)
+ELSE IF(self%state%s_lcfs < 0.9999_r8 .AND. ABS(self%state%Phi_t) > 1.0d-30)THEN
+  s_stoch_eff = MIN(MAX(ABS(self%state%Phi_lcfs / self%state%Phi_t), 0.0_r8), 1.0_r8)
+ELSE
+  s_stoch_eff = 1.0_r8
+END IF
+f_lcfs = s_stoch_eff
+IF(self%state%s_lcfs < 0.9999_r8 .AND. ABS(self%state%Phi_t) > 1.0d-30)THEN
+  f_lcfs = MIN(f_lcfs, MIN(MAX(ABS(self%state%Phi_lcfs / self%state%Phi_t), 0.0_r8), 1.0_r8))
+END IF
+stats%s_stoch = f_lcfs
+stats%R_lcfs0 = self%state%R_out0
+IF(f_lcfs < 0.995_r8 .AND. self%T_max > 1.0d-30 .AND. &
+   self%state%R_out0 > self%state%R_ax0 .AND. ABS(self%state%Phi_t) > 1.0d-30)THEN
+  phi_abs = ABS(self%state%Phi_t)
+  sT_eff = 1.0_r8
+  DO j = 1, ns
+    phi_prev = ABS(self%state%Phi_tor(j - 1)) / phi_abs
+    phi_curr = ABS(self%state%Phi_tor(j)) / phi_abs
+    IF(phi_curr >= f_lcfs)THEN
+      IF(phi_curr > phi_prev + 1.0d-30)THEN
+        frac = MIN(MAX((f_lcfs - phi_prev) / (phi_curr - phi_prev), 0.0_r8), 1.0_r8)
+      ELSE
+        frac = 0.0_r8
+      END IF
+      sT_eff = self%state%s_grid(j - 1) + frac * (self%state%s_grid(j) - self%state%s_grid(j - 1))
+      EXIT
+    END IF
+  END DO
+  IF(self%state%s_lcfs < 0.9999_r8 .AND. sT_eff > self%state%s_lcfs)sT_eff = self%state%s_lcfs
+  self%T_fe%u => self%T_vec
+  CALL self%T_fe%setup(self%ML_lag_T%current_level)
+  scan_loc = 0.0_r8
+  cell = 0_i4
+  DO i = 1, n_scan
+    R_curr = self%state%R_ax0 + (self%state%R_out0 - self%state%R_ax0) * &
+      REAL(i - 1, r8) / REAL(n_scan - 1, r8)
+    pt = (/ self%state%Z_ax0, R_curr, 0.0_r8 /)
+    CALL mesh_findcell(self%ml_mesh%mesh, cell, pt, f)
+    fmin = MINVAL(f); fmax = MAXVAL(f)
+    IF(cell == 0_i4 .OR. fmin < -1.0d-2 .OR. fmax > 1.0_r8 + 1.0d-2)THEN
+      cell = 0_i4
+      CALL mesh_findcell2(self%ml_mesh%mesh, cell, pt, 24_i4, f)
+      fmin = MINVAL(f); fmax = MAXVAL(f)
+    END IF
+    IF(cell > 0_i4 .AND. fmin >= -1.0d-2 .AND. fmax <= 1.0_r8 + 1.0d-2)THEN
+      CALL self%ml_mesh%mesh%jacobian(cell, f, gop, vol)
+      CALL self%T_fe%interp(cell, f, gop, Tv)
+      scan_loc(1, i) = 1.0_r8
+      scan_loc(2, i) = Tv(1)
+    END IF
+  END DO
+  CALL self%T_fe%delete()
+#ifdef HAVE_MPI
+  CALL MPI_ALLREDUCE(scan_loc, scan_glob, 2 * n_scan, OFT_MPI_R8, MPI_SUM, oft_env%COMM, ierr)
+#else
+  scan_glob = scan_loc
+#endif
+  found_lcfs = .FALSE.
+  R_prev = self%state%R_ax0
+  sT_prev = 0.0_r8
+  DO i = 1, n_scan
+    IF(scan_glob(1, i) <= 0.5_r8)CYCLE
+    R_curr = self%state%R_ax0 + (self%state%R_out0 - self%state%R_ax0) * &
+      REAL(i - 1, r8) / REAL(n_scan - 1, r8)
+    sT_curr = 1.0_r8 - (scan_glob(2, i) / scan_glob(1, i)) / self%T_max
+    IF(sT_curr >= sT_eff)THEN
+      IF(found_lcfs .AND. sT_curr > sT_prev + 1.0d-30)THEN
+        frac = MIN(MAX((sT_eff - sT_prev) / (sT_curr - sT_prev), 0.0_r8), 1.0_r8)
+        stats%R_lcfs0 = R_prev + frac * (R_curr - R_prev)
+      ELSE
+        stats%R_lcfs0 = R_curr
+      END IF
+      EXIT
+    END IF
+    R_prev = R_curr
+    sT_prev = sT_curr
+    found_lcfs = .TRUE.
+  END DO
+END IF
 stats%beta_avg = self%state%beta_avg
 stats%I_tor_tot = self%state%I_tor_tot
 stats%I_bs_pred = self%state%I_bs_pred
@@ -2001,7 +2134,7 @@ INTEGER(i4), POINTER :: line_f(:), plane_f(:)
 REAL(r8), ALLOCATABLE :: p_dummy(:), T_dummy(:)
 INTEGER(i4), ALLOCATABLE :: line_dummy(:), plane_dummy(:)
 CHARACTER(LEN=OFT_PATH_SLEN) :: prefix_f, f_poinc, f_poinc_p, f_poinc_T
-LOGICAL :: do_p, do_T
+LOGICAL :: do_p, do_T, pm_save
 npts_out = 0_c_int
 IF(.NOT.stellamaker_ccast(sm_ptr, self, error_str))RETURN
 IF(.NOT.self%setup_done .OR. (.NOT.self%ic_set))THEN
@@ -2013,6 +2146,8 @@ IF(cap <= 0_i4 .OR. (.NOT.C_ASSOCIATED(r_out)) .OR. (.NOT.C_ASSOCIATED(z_out)))T
   CALL copy_string('max_pts > 0 and r_out/z_out pointers are required', error_str)
   RETURN
 END IF
+pm_save = oft_env%pm
+oft_env%pm = LOGICAL(self%settings%pm)
 ntr_use = INT(ntr_in, i4)
 IF(ntr_use <= 0_i4)ntr_use = self%state%ntr
 nfp_use = INT(nfp_tr_in, i4)
@@ -2105,6 +2240,7 @@ IF(ALLOCATED(T_dummy))DEALLOCATE(T_dummy)
 IF(ALLOCATED(line_dummy))DEALLOCATE(line_dummy)
 IF(ALLOCATED(plane_dummy))DEALLOCATE(plane_dummy)
 npts_out = INT(npts_f, c_int)
+oft_env%pm = pm_save
 END SUBROUTINE stellamaker_trace_poincare
 !---------------------------------------------------------------------------------
 !> Evaluate exact FE cylindrical fields (B_R, B_phi, B_Z), p, and T on a 2D poloidal
@@ -2134,6 +2270,7 @@ TYPE(stellamaker_obj), POINTER :: self
 INTEGER(i4) :: nr_f, nz_f
 REAL(r8), POINTER :: R_f(:), Z_f(:), BR_f(:,:), Bphi_f(:,:), BZ_f(:,:), p_f(:,:), T_f(:,:)
 INTEGER(i4), POINTER :: ins_f(:,:)
+LOGICAL :: pm_save
 IF(.NOT.stellamaker_ccast(sm_ptr, self, error_str))RETURN
 IF(.NOT.self%setup_done .OR. (.NOT.self%ic_set))THEN
   CALL copy_string('Setup and initialize magnetic field before stellamaker_eval_poloidal_grid', error_str)
@@ -2151,6 +2288,8 @@ IF(.NOT.(C_ASSOCIATED(R_out) .AND. C_ASSOCIATED(Z_out) .AND. C_ASSOCIATED(inside
   CALL copy_string('All output array pointers must be associated in stellamaker_eval_poloidal_grid', error_str)
   RETURN
 END IF
+pm_save = oft_env%pm
+oft_env%pm = LOGICAL(self%settings%pm)
 CALL C_F_POINTER(R_out, R_f, [nr_f])
 CALL C_F_POINTER(Z_out, Z_f, [nz_f])
 CALL C_F_POINTER(inside_out, ins_f, [nr_f, nz_f])
@@ -2166,6 +2305,7 @@ CALL equil_eval_poloidal_grid(self%ml_mesh, self%B_fe, self%p_fe, self%T_fe, &
   self%state%taxis, REAL(phi_plane, r8), nr_f, nz_f, REAL(z_chord, r8), &
   R_f, Z_f, ins_f, BR_f, Bphi_f, BZ_f, p_f, T_f)
 CALL self%B_fe%delete(); CALL self%p_fe%delete(); CALL self%T_fe%delete()
+oft_env%pm = pm_save
 END SUBROUTINE stellamaker_eval_poloidal_grid
 !---------------------------------------------------------------------------------
 !> Create an FE field interpolator handle for pointwise 3D evaluation

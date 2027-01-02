@@ -3,9 +3,9 @@
 !
 ! SPDX-License-Identifier: LGPL-3.0-only
 !---------------------------------------------------------------------------------
-!> @file xmhd.F90
+!> @file mhd_eq3.F90
 !
-!> Module for modeling extended MHD with a mixed conforming/lagrange basis set.
+!> Module for 3D non-nested MHD equilibrium relaxation with a mixed conforming/Lagrange basis set.
 !!
 !! Solves the single- or two-temperature extended MHD equations (continuity, momentum,
 !! induction with resistive/Hall/electron-inertia Ohm's law, and temperature) using
@@ -33,7 +33,7 @@
 !! @date September 2013
 !! @ingroup doxy_oft_physics
 !------------------------------------------------------------------------------
-MODULE xmhd_equil
+MODULE mhd_eq3
 #define XMHD_ITCACHE 10
 #if !defined(XMHD_RST_LEN)
 #define XMHD_RST_LEN 5
@@ -646,9 +646,9 @@ PUBLIC xmhd_taxis, xmhd_plot, xmhd_probe_apply, xmhd_lin_run, xmhd_bnorm_force
 PUBLIC oft_xmhd_create, oft_xmhd_ops, xmhd_set_ops, jac_dt, xmhd_linear
 PUBLIC xmhd_si, xmhd_si_sound, xmhd_si_full, xmhd_si_ref, xmhd_update_si_b_vlag, ML_xmhd_rep
 PUBLIC ML_schur_B, ML_schur_V, ML_schur_S
-PUBLIC xmhd_equil_setup, xmhd_equil_relax, xmhd_equil_cleanup, xmhd_equil_get_eta, xmhd_equil_set_eta
-PUBLIC xmhd_equil_sync_B, xmhd_equil_apply_bnorm, xmhd_equil_export_gpu_mats
-PUBLIC xmhd_equil_tangent_setup, xmhd_equil_tangent_solve, xmhd_equil_tangent_cleanup
+PUBLIC mhd_eq3_setup, mhd_eq3_relax, mhd_eq3_cleanup, mhd_eq3_get_eta, mhd_eq3_set_eta
+PUBLIC mhd_eq3_sync_B, mhd_eq3_apply_bnorm, mhd_eq3_export_gpu_mats
+PUBLIC mhd_eq3_tangent_setup, mhd_eq3_tangent_solve, mhd_eq3_tangent_cleanup
 CONTAINS
 !------------------------------------------------------------------------------
 !> Read settings for extended MHD model from input files
@@ -1295,7 +1295,7 @@ DO i=1,nsteps
     !---Clean accumulated divergence error
     IF(MOD(rst_ind+i,nclean)==0)THEN
       CALL oft_xmhd_pop(u,sub_fields)
-      IF(oft_env%head_proc)WRITE(*,*)'  Cleaning Divergence'
+      IF(oft_env%head_proc.AND.(oft_env%pm.OR.oft_debug_print(1)))WRITE(*,*)'  Cleaning Divergence'
       CALL divout%apply(sub_fields%B)
       CALL oft_xmhd_push(sub_fields,u)
     END IF
@@ -1648,7 +1648,7 @@ call xmhd_ML_hcurl_grad%vec_create(sub_fields%B)
 CALL divout%setup(xmhd_ML_hcurl_grad,"grnd")
 divout%pm=.TRUE.
 IF(TRIM(bbc)=="ic")divout%keep_boundary=.TRUE.
-IF(oft_env%head_proc)WRITE(*,*)'  Cleaning Divergence'
+IF(oft_env%head_proc.AND.(oft_env%pm.OR.oft_debug_print(1)))WRITE(*,*)'  Cleaning Divergence'
 CALL divout%apply(pert_fields%B)
 !------------------------------------------------------------------------------
 ! Setup history file
@@ -1905,7 +1905,7 @@ DO i=1,nsteps
     !---Clean accumulated divergence error
     IF(MOD(rst_ind+i,nclean)==0.OR.(rst_ind+i==2))THEN
       CALL oft_xmhd_pop(du,sub_fields)
-      IF(oft_env%head_proc)WRITE(*,*)'  Cleaning Divergence'
+      IF(oft_env%head_proc.AND.(oft_env%pm.OR.oft_debug_print(1)))WRITE(*,*)'  Cleaning Divergence'
       CALL divout%apply(sub_fields%B)
       CALL oft_xmhd_push(sub_fields,du)
       IF(use_bdf2)THEN ! Clean BDF2 history vectors
@@ -3144,7 +3144,7 @@ CLASS IS(oft_native_matrix)
   pm%lc_ref=>Jac%lc
   pm%mem=4_i8*SIZE(pm%rel,KIND=i8)
   pm%setup_time=mytimer%tock()
-  IF(oft_env%head_proc.AND.(oft_env%pm.OR.oft_debug_print(1)))THEN
+  IF(oft_debug_print(1))THEN
     WRITE(*,'(2X,A,I3,A,F10.4,A,F12.3,A)')'xMHD Jacobian position map (level ',xmhd_level,'): setup ', &
       pm%setup_time,' s, ',REAL(pm%mem,8)/1.d6,' MB (rank 0)'
   END IF
@@ -7052,7 +7052,7 @@ qc%mem=qc%geom%mem()+qc%lag%mem()+qc%hgrad%mem()+qc%hcurl%mem() &
   + 4_i8*(SIZE(qc%dofs_lag,KIND=i8)+SIZE(qc%dofs_hgrad,KIND=i8)+SIZE(qc%dofs_hcurl,KIND=i8)) &
   + 8_i8*SIZE(qc%he,KIND=i8)
 qc%setup_time=mytimer%tock()
-IF(oft_env%head_proc.AND.(oft_env%pm.OR.oft_debug_print(1)))THEN
+IF(oft_debug_print(1))THEN
   WRITE(*,'(2X,A,F10.4,A,F12.3,A)')'xMHD quadrature cache: setup ', &
     qc%setup_time,' s, ',REAL(qc%mem,8)/1.d6,' MB (rank 0)'
 END IF
@@ -7118,7 +7118,7 @@ qc%mem=qc%mem+qc%lag%mem()+qc%hgrad%mem()+qc%hcurl%mem() &
   + 4_i8*(SIZE(qc%dofs_lag,KIND=i8)+SIZE(qc%dofs_hgrad,KIND=i8)+SIZE(qc%dofs_hcurl,KIND=i8)) &
   + 8_i8*SIZE(qc%he,KIND=i8)
 qc%setup_time=mytimer%tock()
-IF(oft_env%head_proc.AND.(oft_env%pm.OR.oft_debug_print(1)))THEN
+IF(oft_debug_print(1))THEN
   WRITE(*,'(2X,A,I3,A,F10.4,A,F12.3,A)')'xMHD Jacobian quadrature cache (level ',xmhd_level,'): setup ', &
     qc%setup_time,' s, ',REAL(qc%mem,8)/1.d6,' MB (rank 0)'
 END IF
@@ -7276,9 +7276,11 @@ DO icase=1,3
       rel=dmax/MAX(rmax,TINY(rmax))
       IF(rmax==0.d0)rel=dmax
       maxrel=MAX(maxrel,rel)
+#ifdef MHD_EQ3_DEBUG_OUTPUT
       IF(oft_env%head_proc)WRITE(*,'(A,A,A,I1,A,I1,3A,3ES12.4)')'XMHD_QCHECK field case=',TRIM(case_names(icase)), &
         ' modes=',modes(pairs(1,ipair)),':',modes(pairs(2,ipair)),' block=',TRIM(ML_xmhd_rep%field_tags(k)), &
         ' ref_max,max_diff,rel ',rmax,dmax,rel
+#endif
       DEALLOCATE(va,vb)
       NULLIFY(va,vb)
     END DO
@@ -7287,19 +7289,25 @@ DO icase=1,3
         rel=ABS(dvals(k,pairs(2,ipair))-dvals(k,pairs(1,ipair)))/MAX(ABS(dvals(k,pairs(1,ipair))),TINY(rel))
         IF(dvals(k,pairs(1,ipair))==0.d0)rel=ABS(dvals(k,pairs(2,ipair)))
         maxrel=MAX(maxrel,rel)
+#ifdef MHD_EQ3_DEBUG_OUTPUT
         IF(oft_env%head_proc)WRITE(*,'(A,A,I1,A,I1,A,I2,A,2ES24.15,ES12.4)')'XMHD_QCHECK diag', &
           ' modes=',modes(pairs(1,ipair)),':',modes(pairs(2,ipair)),' index=',k,' values,rel ', &
           dvals(k,pairs(1,ipair)),dvals(k,pairs(2,ipair)),rel
+#endif
       END DO
     END IF
     dmax=oft_mpi_max(MAXVAL(ABS(flags(:,:,pairs(2,ipair))-flags(:,:,pairs(1,ipair)))))
     rmax=oft_mpi_max(MAXVAL(ABS(flags(:,:,pairs(1,ipair)))))
     maxrel=MAX(maxrel,dmax)
+#ifdef MHD_EQ3_DEBUG_OUTPUT
     IF(oft_env%head_proc)WRITE(*,'(A,A,A,I1,A,I1,A,2ES12.4)')'XMHD_QCHECK flags case=',TRIM(case_names(icase)), &
       ' modes=',modes(pairs(1,ipair)),':',modes(pairs(2,ipair)),' max,max_diff ',rmax,dmax
+#endif
   END DO
 END DO
+#ifdef MHD_EQ3_DEBUG_OUTPUT
 IF(oft_env%head_proc)WRITE(*,'(A,ES12.4)')'XMHD_QCHECK max_rel ',maxrel
+#endif
 !---Restore state
 xmhd_qcache=mode_save
 !---Jacobian implementations on every level (same state, test patterns still active)
@@ -7421,6 +7429,7 @@ DO icfg=1,3
       rel_mv=MAX(rel_mv,dnorm/MAX(anorm,TINY(anorm)))
     END DO
     maxrel=MAX(maxrel,rel_row,rel_mv)
+#ifdef MHD_EQ3_DEBUG_OUTPUT
     IF(oft_env%head_proc)THEN
       IF(native)THEN
         WRITE(*,'(A,I3,A,I1,A,I1,A,I1,A,I1,A,3ES12.4)')'XMHD_JCHECK level=',level, &
@@ -7432,9 +7441,12 @@ DO icfg=1,3
           ' matrix=generic rel_row,rel_global,rel_matvec ',rel_row,rel_glob,rel_mv
       END IF
     END IF
+#endif
   END DO
 END DO
+#ifdef MHD_EQ3_DEBUG_OUTPUT
 IF(oft_env%head_proc)WRITE(*,'(A,ES12.4)')'XMHD_JCHECK max_rel ',maxrel
+#endif
 !---Cleanup
 xmhd_jac_posmap=pm_save
 DO l=1,nlev
@@ -10238,18 +10250,18 @@ END IF
 DEBUG_STACK_POP
 END SUBROUTINE xmhd_project_b_vlag
 !------------------------------------------------------------------------------
-FUNCTION xmhd_equil_get_eta() RESULT(eta_out)
+FUNCTION mhd_eq3_get_eta() RESULT(eta_out)
 REAL(r8) :: eta_out
 eta_out = eta
-END FUNCTION xmhd_equil_get_eta
+END FUNCTION mhd_eq3_get_eta
 !------------------------------------------------------------------------------
 !> Override simulation resistivity eta [m^2/s] (forces constant uniform eta)
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_set_eta(new_eta)
+SUBROUTINE mhd_eq3_set_eta(new_eta)
 REAL(r8), INTENT(in) :: new_eta
 eta = new_eta
 eta_temp = -1.d0
-END SUBROUTINE xmhd_equil_set_eta
+END SUBROUTINE mhd_eq3_set_eta
 !------------------------------------------------------------------------------
 !> Initialize persistent 5-field (B, V) fixed-point equilibrium relaxation solver
 !!
@@ -10258,7 +10270,7 @@ END SUBROUTINE xmhd_equil_set_eta
 !! builds composite FE operators, 2x2 Block-Schur preconditioner, MFNK/GMRES/Newton
 !! solvers, and divergence cleaner once for reuse across outer Picard iterations.
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_setup(initial_fields, pre_xml_node)
+SUBROUTINE mhd_eq3_setup(initial_fields, pre_xml_node)
 TYPE(xmhd_sub_fields), INTENT(inout) :: initial_fields !< Initial B, V, Ne (constant rho0 reference), Ti
 TYPE(xml_node), POINTER, OPTIONAL, INTENT(in) :: pre_xml_node !< Optional XML root/<xmhd>/<pre> node (falls back to oft_env%xml)
 INTEGER(i4) :: nlevels, i, rst_ind, nsteps, rst_freq, nclean, maxextrap
@@ -10267,14 +10279,14 @@ REAL(r8) :: dt, lin_tol, nl_tol
 TYPE(oft_h1_zeroi), TARGET :: h1_zeroi
 TYPE(oft_timer) :: stimer
 DEBUG_STACK_PUSH
-IF(eq_initialized)CALL xmhd_equil_cleanup()
+IF(eq_initialized)CALL mhd_eq3_cleanup()
 mg_mesh => xmhd_ML_hcurl%ml_mesh
 IF(.NOT.oft_3D_hcurl_cast(oft_hcurl, xmhd_ML_hcurl%current_level)) &
-  CALL oft_abort("Invalid Curl FE object", "xmhd_equil_setup", __FILE__)
+  CALL oft_abort("Invalid Curl FE object", "mhd_eq3_setup", __FILE__)
 IF(.NOT.oft_3D_lagrange_cast(oft_lagrange, xmhd_ML_lagrange%current_level)) &
-  CALL oft_abort("Invalid Lagrange FE object", "xmhd_equil_setup", __FILE__)
+  CALL oft_abort("Invalid Lagrange FE object", "mhd_eq3_setup", __FILE__)
 IF(.NOT.oft_3D_h1_cast(oft_hgrad, xmhd_ML_H1grad%current_level)) &
-  CALL oft_abort("Invalid Grad FE object", "xmhd_equil_setup", __FILE__)
+  CALL oft_abort("Invalid Grad FE object", "mhd_eq3_setup", __FILE__)
 mesh => oft_hcurl%mesh
 !--- Read standard xmhd_options namelist & XML
 IF(PRESENT(pre_xml_node))THEN
@@ -10412,16 +10424,16 @@ ELSE
 END IF
 eq_step_total = 0
 eq_initialized = .TRUE.
-IF(oft_env%head_proc)THEN
+IF(oft_env%head_proc .AND. (oft_env%pm .OR. oft_debug_print(1)))THEN
   WRITE(*,'(A)')'======================================================'
-  WRITE(*,'(A)')'Initialized persistent 5-field (B,V) xmhd_equil solver'
+  WRITE(*,'(A)')'Initialized persistent 5-field (B,V) mhd_eq3 solver'
   WRITE(*,'(2X,A,ES11.3,A,ES11.3,A,ES11.3)')'eta_sim = ', eta, '  nu_visc = ', nu_visc, '  mu_ion = ', mu_ion
   WRITE(*,'(2X,A,ES11.3,A,ES11.3,A,L1)')'xmhd_si = ', xmhd_si, '  dt_def  = ', eq_dt_default, '  ew = ', ew_forcing
   WRITE(*,'(2X,A,L1,A,L1,A,ES11.3)')'BlockSchur = ', xmhd_use_schur, '  MFNK = ', xmhd_mfnk, '  vel_scale = ', vel_scale
   WRITE(*,'(A)')'======================================================'
 END IF
 DEBUG_STACK_POP
-END SUBROUTINE xmhd_equil_setup
+END SUBROUTINE mhd_eq3_setup
 !------------------------------------------------------------------------------
 !> Perform one inner MHD relaxation stage at fixed prescribed p(x) and lambda_bs(x)
 !!
@@ -10429,7 +10441,7 @@ END SUBROUTINE xmhd_equil_setup
 !! persistent 2x2 Block-Schur preconditioner and returns updated `B_out`, `V_out`,
 !! kinetic energy, relative B-field change, and solver iteration totals.
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_relax(nsteps_stage, dt_in, reset_V, do_divclean, &
+SUBROUTINE mhd_eq3_relax(nsteps_stage, dt_in, reset_V, do_divclean, &
     B_out, V_out, ekin_out, dB_rel_out, lits_out, nlits_out, &
     p_vec, lam_mu_vec, force_pre_update, verbose, nl_tol_in, dt_end_out, si_in, eta_vec)
 INTEGER(i4), INTENT(in) :: nsteps_stage !< Number of Backward Euler steps in this stage
@@ -10456,8 +10468,8 @@ LOGICAL :: do_force, do_verb
 CLASS(oft_vector), POINTER :: B_start, B_diff
 TYPE(oft_timer) :: stimer, ptimer
 DEBUG_STACK_PUSH
-IF(.NOT.eq_initialized)CALL oft_abort("Call xmhd_equil_setup before xmhd_equil_relax", &
-  "xmhd_equil_relax", __FILE__)
+IF(.NOT.eq_initialized)CALL oft_abort("Call mhd_eq3_setup before mhd_eq3_relax", &
+  "mhd_eq3_relax", __FILE__)
 NULLIFY(eq_p_field, eq_lam_mu_field, eq_eta_field)
 IF(PRESENT(p_vec))eq_p_field => p_vec
 IF(PRESENT(lam_mu_vec))eq_lam_mu_field => lam_mu_vec
@@ -10581,12 +10593,13 @@ DO i = 1, nsteps_stage
       END IF
       xmhd_opdt = dt
       xmhd_opcount = 1
-      IF(oft_env%head_proc)WRITE(*,'(4X,A,ES11.3)')'NL retry: halving dt to ', dt
+      IF(oft_env%head_proc .AND. (oft_env%pm .OR. oft_debug_print(1))) &
+        WRITE(*,'(4X,A,ES11.3)')'NL retry: halving dt to ', dt
     ELSE
       EXIT
     END IF
-    IF(j == 5)CALL oft_abort('xmhd_equil_relax NL solver failed after 5 retries', &
-      'xmhd_equil_relax', __FILE__)
+    IF(j == 5)CALL oft_abort('mhd_eq3_relax NL solver failed after 5 retries', &
+      'mhd_eq3_relax', __FILE__)
   END DO
   eq_step_total = eq_step_total + 1
   lits_out  = lits_out  + eq_nksolver%lits
@@ -10626,56 +10639,60 @@ xmhd_si = si_save
 CALL B_start%delete(); DEALLOCATE(B_start)
 CALL B_diff%delete();  DEALLOCATE(B_diff)
 DEBUG_STACK_POP
-END SUBROUTINE xmhd_equil_relax
+END SUBROUTINE mhd_eq3_relax
 !------------------------------------------------------------------------------
 !> Overwrite the magnetic field block inside persistent `eq_u` from external `B_in`
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_sync_B(B_in)
+SUBROUTINE mhd_eq3_sync_B(B_in)
 CLASS(oft_vector), INTENT(inout) :: B_in !< Updated magnetic field
 DEBUG_STACK_PUSH
-IF(.NOT.eq_initialized)CALL oft_abort("Call xmhd_equil_setup before xmhd_equil_sync_B", &
-  "xmhd_equil_sync_B", __FILE__)
+IF(.NOT.eq_initialized)CALL oft_abort("Call mhd_eq3_setup before mhd_eq3_sync_B", &
+  "mhd_eq3_sync_B", __FILE__)
 CALL eq_sub_fields%B%add(0.d0, 1.d0, B_in)
 CALL oft_xmhd_push(eq_sub_fields, eq_u)
 DEBUG_STACK_POP
-END SUBROUTINE xmhd_equil_sync_B
+END SUBROUTINE mhd_eq3_sync_B
 !------------------------------------------------------------------------------
 !> Update `eq_divout%bnorm` and apply exact curl-free harmonic Neumann lift
 !! \f$ \mathbf{B} \leftarrow \mathbf{B} + \nabla\phi_b \f$ to match new boundary
 !! normal flux `bnorm_in`, then synchronize `eq_u`
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_apply_bnorm(bnorm_in, B_inout)
+SUBROUTINE mhd_eq3_apply_bnorm(bnorm_in, B_inout)
 CLASS(oft_vector), INTENT(inout) :: bnorm_in !< Target H^1 boundary normal flux vector
 CLASS(oft_vector), INTENT(inout) :: B_inout !< Magnetic field updated in place
 DEBUG_STACK_PUSH
-IF(.NOT.eq_initialized)CALL oft_abort("Call xmhd_equil_setup before xmhd_equil_apply_bnorm", &
-  "xmhd_equil_apply_bnorm", __FILE__)
+IF(.NOT.eq_initialized)CALL oft_abort("Call mhd_eq3_setup before mhd_eq3_apply_bnorm", &
+  "mhd_eq3_apply_bnorm", __FILE__)
 IF(.NOT.ASSOCIATED(eq_divout%bnorm))THEN
   CALL xmhd_ML_H1grad%vec_create(eq_divout%bnorm)
 END IF
 CALL eq_divout%bnorm%add(0.d0, 1.d0, bnorm_in)
 CALL eq_divout%apply(B_inout)
-CALL xmhd_equil_sync_B(B_inout)
+CALL mhd_eq3_sync_B(B_inout)
 DEBUG_STACK_POP
-END SUBROUTINE xmhd_equil_apply_bnorm
+END SUBROUTINE mhd_eq3_apply_bnorm
 !------------------------------------------------------------------------------
 !> Export single-rank assembled `J_BB` and `S_V` blocks in 0-based CSR HDF5 format
 !! for external GPU `cuDSS` benchmarking
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_export_gpu_mats(prefix)
+SUBROUTINE mhd_eq3_export_gpu_mats(prefix)
 CHARACTER(LEN=*), INTENT(in) :: prefix !< Output path prefix
 INTEGER(i4) :: nlev
 CLASS(oft_vector), POINTER :: u_b, u_v
 DEBUG_STACK_PUSH
-IF(.NOT.eq_initialized)CALL oft_abort("Call xmhd_equil_setup before xmhd_equil_export_gpu_mats", &
-  "xmhd_equil_export_gpu_mats", __FILE__)
+IF(.NOT.eq_initialized)CALL oft_abort("Call mhd_eq3_setup before mhd_eq3_export_gpu_mats", &
+  "mhd_eq3_export_gpu_mats", __FILE__)
 IF(.NOT.xmhd_use_schur)THEN
+#ifdef MHD_EQ3_DEBUG_OUTPUT
   IF(oft_env%head_proc)WRITE(*,'(A)')'GPU_MAT_EXPORT skipped: xmhd_use_schur is .FALSE.'
+#endif
   DEBUG_STACK_POP
   RETURN
 END IF
 IF(oft_env%nprocs > 1)THEN
+#ifdef MHD_EQ3_DEBUG_OUTPUT
   IF(oft_env%head_proc)WRITE(*,'(A)')'GPU_MAT_EXPORT skipped: single-rank (nprocs=1) required'
+#endif
   DEBUG_STACK_POP
   RETURN
 END IF
@@ -10698,7 +10715,7 @@ INTEGER(i4) :: i
 LOGICAL :: has_per
 INTEGER(i4), ALLOCATABLE :: indptr0(:), indices0(:)
 IF(.NOT.native_matrix_cast(A_nat, mat_in))THEN
-  CALL oft_abort("Native matrix required for export_one_csr", "xmhd_equil_export_gpu_mats", __FILE__)
+  CALL oft_abort("Native matrix required for export_one_csr", "mhd_eq3_export_gpu_mats", __FILE__)
 END IF
 has_per = .FALSE.
 IF(ASSOCIATED(u_ref%stitch_info))THEN
@@ -10723,19 +10740,21 @@ CALL hdf5_write((/ A_exp%nr, A_exp%nc, A_exp%nnz /), TRIM(fname), 'shape_nnz')
 CALL hdf5_write(indptr0, TRIM(fname), 'indptr')
 CALL hdf5_write(indices0, TRIM(fname), 'indices')
 CALL hdf5_write(A_exp%M(1:A_exp%nnz), TRIM(fname), 'data')
+#ifdef MHD_EQ3_DEBUG_OUTPUT
 WRITE(*,'(A,A,A,I8,A,I8,A,I10,A,L1,2A)')'GPU_MAT_EXPORT: ', TRIM(label), &
   '  nr=', A_exp%nr, '  nc=', A_exp%nc, '  nnz=', A_exp%nnz, &
   '  periodic_sliced=', has_per, '  file=', TRIM(fname)
+#endif
 DEALLOCATE(indptr0, indices0)
 IF(has_per)CALL A_slc%delete()
 END SUBROUTINE export_one_csr
-END SUBROUTINE xmhd_equil_export_gpu_mats
+END SUBROUTINE mhd_eq3_export_gpu_mats
 !------------------------------------------------------------------------------
 !> Assemble and factor the exact coupled steady-state monolithic Jacobian
 !! \f$ J_{\mathrm{ss}} \f$ once at the converged equilibrium state `eq_u`
 !! for fast forward-mode IFT tangent solves (ET-1).
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_tangent_setup(p_vec, lam_mu_vec, dt_tan, t_fac_out, eta_vec)
+SUBROUTINE mhd_eq3_tangent_setup(p_vec, lam_mu_vec, dt_tan, t_fac_out, eta_vec)
 CLASS(oft_vector), TARGET, INTENT(inout) :: p_vec !< Converged equilibrium pressure p*(x) [Pa]
 CLASS(oft_vector), TARGET, INTENT(inout) :: lam_mu_vec !< Converged equilibrium mu0*lam*(x) [1/m]
 REAL(r8), INTENT(in) :: dt_tan !< Steady-state scaling dt (typically matching dt_relax)
@@ -10743,9 +10762,9 @@ REAL(r8), INTENT(out) :: t_fac_out !< Wall time [s] for Jacobian assembly + STRU
 CLASS(oft_vector), TARGET, OPTIONAL, INTENT(inout) :: eta_vec !< Optional spatially varying eta(x) [m^2/s]
 TYPE(oft_timer) :: stimer
 DEBUG_STACK_PUSH
-IF(.NOT.eq_initialized)CALL oft_abort("Call xmhd_equil_setup before xmhd_equil_tangent_setup", &
-  "xmhd_equil_tangent_setup", __FILE__)
-IF(tan_initialized)CALL xmhd_equil_tangent_cleanup()
+IF(.NOT.eq_initialized)CALL oft_abort("Call mhd_eq3_setup before mhd_eq3_tangent_setup", &
+  "mhd_eq3_tangent_setup", __FILE__)
+IF(tan_initialized)CALL mhd_eq3_tangent_cleanup()
 CALL oft_xmhd_create(tan_r0)
 CALL oft_xmhd_create(tan_r1)
 CALL oft_xmhd_create(tan_rhs)
@@ -10807,13 +10826,13 @@ tan_solver%atol = 1.d-14
 tan_solver%pm = .FALSE.
 tan_initialized = .TRUE.
 DEBUG_STACK_POP
-END SUBROUTINE xmhd_equil_tangent_setup
+END SUBROUTINE mhd_eq3_tangent_setup
 !------------------------------------------------------------------------------
 !> Solve the exact linearized steady-state coupled (B, V) tangent system
 !! \f$ J_{\mathrm{ss}}\,\delta\mathbf{u} = -\partial_{\lambda}R[\delta\lambda]
 !! - \partial_p R[\delta p] \f$ reusing the single factored `STRUMPACK` LU.
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_tangent_solve(dlam_mu_vec, dB_out, dV_out, lits_out, t_sol_out, dp_vec)
+SUBROUTINE mhd_eq3_tangent_solve(dlam_mu_vec, dB_out, dV_out, lits_out, t_sol_out, dp_vec)
 CLASS(oft_vector), OPTIONAL, INTENT(inout) :: dlam_mu_vec !< Applied mu0*delta_lambda(x) [1/m]
 CLASS(oft_vector), INTENT(inout) :: dB_out !< Linearized magnetic field response delta_B [T]
 CLASS(oft_vector), TARGET, INTENT(inout) :: dV_out !< Linearized velocity response delta_V [m/s]
@@ -10823,8 +10842,8 @@ CLASS(oft_vector), OPTIONAL, INTENT(inout) :: dp_vec !< Optional pressure pertur
 REAL(r8) :: rhs_norm
 TYPE(oft_timer) :: stimer
 DEBUG_STACK_PUSH
-IF(.NOT.tan_initialized)CALL oft_abort("Call xmhd_equil_tangent_setup before xmhd_equil_tangent_solve", &
-  "xmhd_equil_tangent_solve", __FILE__)
+IF(.NOT.tan_initialized)CALL oft_abort("Call mhd_eq3_tangent_setup before mhd_eq3_tangent_solve", &
+  "mhd_eq3_tangent_solve", __FILE__)
 CALL stimer%tick()
 !--- Build exact linear RHS = -(R(u*; lam*+dlam, p*+dp) - R(u*; lam*, p*))
 !--- Residual A is strictly affine in (lam_mu, p) so this is machine-precision exact!
@@ -10869,11 +10888,11 @@ CALL dB_out%add(0.d0, 1.d0, eq_sub_fields%B)
 CALL dV_out%scale(vel_scale)
 t_sol_out = stimer%tock()
 DEBUG_STACK_POP
-END SUBROUTINE xmhd_equil_tangent_solve
+END SUBROUTINE mhd_eq3_tangent_solve
 !------------------------------------------------------------------------------
-!> Release persistent storage allocated by @ref xmhd_equil_tangent_setup
+!> Release persistent storage allocated by @ref mhd_eq3_tangent_setup
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_tangent_cleanup()
+SUBROUTINE mhd_eq3_tangent_cleanup()
 DEBUG_STACK_PUSH
 IF(.NOT.tan_initialized)THEN
   DEBUG_STACK_POP
@@ -10894,19 +10913,20 @@ IF(ASSOCIATED(tan_eta_base))THEN
 END IF
 tan_initialized = .FALSE.
 DEBUG_STACK_POP
-END SUBROUTINE xmhd_equil_tangent_cleanup
+END SUBROUTINE mhd_eq3_tangent_cleanup
 !------------------------------------------------------------------------------
-!> Release all persistent storage allocated by @ref xmhd_equil_setup
+!> Release all persistent storage allocated by @ref mhd_eq3_setup
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_cleanup()
+SUBROUTINE mhd_eq3_cleanup()
 INTEGER(i4) :: i
 TYPE(xml_node) :: empty_xml_node
 DEBUG_STACK_PUSH
-IF(tan_initialized)CALL xmhd_equil_tangent_cleanup()
+IF(tan_initialized)CALL mhd_eq3_tangent_cleanup()
 IF(.NOT.eq_initialized)THEN
   DEBUG_STACK_POP
   RETURN
 END IF
+#ifdef MHD_EQ3_PROFILE
 IF(oft_env%head_proc)THEN
   WRITE(*,'(A,I8,A,I8,A,I8,A,F7.2,A,I5,A,F7.2,A,I3,A,F7.2)') &
     'EQUIL_PROFILE: ncells=', mesh%global%nc, &
@@ -10921,6 +10941,7 @@ IF(oft_env%head_proc)THEN
     '  t_gmres_other=', MAX(eq_t_solve - eq_t_eval - schur_t_apply, 0.d0), &
     '  eval_ms=', 1000.d0 * eq_t_eval / MAX(REAL(eq_n_eval, r8), 1.d0)
 END IF
+#endif
 CALL eq_nksolver%delete()
 NULLIFY(xmhd_pre)
 CALL eq_solver%delete(.TRUE.)
@@ -11040,7 +11061,7 @@ vel_scale = -1.d0
 temp_scale = -1.d0
 eq_initialized = .FALSE.
 DEBUG_STACK_POP
-END SUBROUTINE xmhd_equil_cleanup
+END SUBROUTINE mhd_eq3_cleanup
 !------------------------------------------------------------------------------
 !> Build hex subgrid Hartmann stabilization cache on \f$ (I - \Pi_{p-1})\mathbf{V} \f$
 !!
@@ -11183,7 +11204,7 @@ DO i = 1, mesh%nc
 END DO
 DEALLOCATE(b2_arr)
 v_sub_active = .TRUE.
-IF(oft_env%head_proc)WRITE(*,'(2X,A,ES10.2,A,I1,A,ES10.2)') &
+IF(oft_debug_print(1))WRITE(*,'(2X,A,ES10.2,A,I1,A,ES10.2)') &
   'Hex subgrid Hartmann V-stabilization active: c_sub=', xmhd_v_subgrid, &
   '  p=', p, '  B_rms^2=', b2_rms
 DEBUG_STACK_POP
@@ -11253,4 +11274,4 @@ DO b = 1, 3
   END DO
 END DO
 END SUBROUTINE xmhd_v_subgrid_jac
-end module xmhd_equil
+END MODULE mhd_eq3

@@ -10,12 +10,12 @@ it resolves magnetic islands, stochastic layers, open scrape-off layers (SOL), e
 fields, self-consistent neoclassical bootstrap currents, and linearized equilibrium sensitivities.
 
 Key Fortran modules:
- - \ref xmhd_equil : Persistent 5-field \f$ (\mathbf{B}, \mathbf{V}) \f$ visco-resistive Stokes-MHD
+ - \ref mhd_eq3 : Persistent 5-field \f$ (\mathbf{B}, \mathbf{V}) \f$ visco-resistive Stokes-MHD
    relaxation core and forward-mode implicit-function-theorem (IFT) tangent solver
- - \ref xmhd_equil_diag : Decoupled \f$ p_T = p + 1 \f$ anisotropic-conduction marker \f$ T \f$ solver,
+ - \ref mhd_eq3_diag : Decoupled \f$ p_T = p + 1 \f$ anisotropic-conduction marker \f$ T \f$ solver,
    SPD pressure-flattening closures, volume binning, periodic field-line tracing, Hanning-windowed
    Boozer extraction, and Redl-Landreman bootstrap evaluation
- - \ref xmhd_freeb : Level-1/Level-2 open free-boundary Biot-Savart and poloidal image-current removal,
+ - \ref mhd_eq3_freeb : Level-1/Level-2 open free-boundary Biot-Savart and poloidal image-current removal,
    monotone nodal SOL resistivity mapping, and 3D VMEC / 2D TokaMaker initialization
  - \ref xmhd_schur : Physics-based Block-Schur preconditioner for low-order, free-boundary, and
    memory-constrained solves

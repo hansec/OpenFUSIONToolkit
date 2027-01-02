@@ -36,20 +36,27 @@ def test_w7x_fixed_p2():
     stats = res['stats']
     print(
         'W7X p2: n_outer={0} beta={1:.4f}% R_ax0={2:.4f} Z_ax0={3:.4f} '
-        'iota_ax={4:.4f} b_ckpt_diff={5:.2e} poinc_npts={6}'.format(
+        'R_lcfs0={4:.4f} s_stoch={5:.4f} iota_ax={6:.4f} b_ckpt_diff={7:.2e} '
+        'poinc_npts={8}'.format(
             res['n_outer'], 100.0 * stats['beta_avg'], stats['R_ax0'], stats['Z_ax0'],
-            stats['iota_ax'], res['b_ckpt_diff'], res['poinc_npts'],
+            stats['R_lcfs0'], stats['s_stoch'], stats['iota_ax'], res['b_ckpt_diff'],
+            res['poinc_npts'],
         )
     )
     assert 1 <= res['n_outer'] <= 3
     assert 0.008 < stats['beta_avg'] < 0.013
     assert abs(stats['R_ax0'] - 5.96) < 0.04
     assert abs(stats['Z_ax0']) < 0.02
+    assert stats['R_lcfs0'] > stats['R_ax0']
+    assert 0.0 < stats['s_stoch'] <= 1.0
     assert -0.92 < stats['iota_ax'] < -0.78
 
     # 1D profiles, 2D poloidal grid, 1D chord, and Poincare trace
     assert res['prof_len'] == 101
-    for key in ('s_grid', 's_psi', 'V', 'Phi_tor', 'iota', 'p', 'lam_bs', 'eps', 'ft', 'jdotB_bs'):
+    for key in (
+        's_grid', 's_psi', 's_psi_lcfs', 'V', 'Phi_tor',
+        'iota', 'p', 'lam_bs', 'eps', 'ft', 'jdotB_bs',
+    ):
         assert key in res['prof_keys']
     assert res['prof_p0'] > 1.0e4
     assert res['prof_V_end'] > 20.0

@@ -5,8 +5,8 @@
 !---------------------------------------------------------------------------------
 ! Self-consistent 3D MHD fixed-point equilibrium solver for NCSX (Stage A: J_bs=0,
 ! Stage B: self-consistent Redl-Landreman bootstrap current) using the streamlined
-! 5-field (B, V) Backward Euler relaxation module (xmhd_equil) + flux-surface
-! marker T (oft_lag_getpdop) + parallel periodic field-line tracing (xmhd_equil_diag).
+! 5-field (B, V) Backward Euler relaxation module (mhd_eq3) + flux-surface
+! marker T (oft_lag_getpdop) + parallel periodic field-line tracing (mhd_eq3_diag).
 !---------------------------------------------------------------------------------
 PROGRAM MUG_ncsx_equil
 USE oft_base
@@ -26,13 +26,13 @@ USE oft_hcurl_grad_operators, ONLY: hcurl_grad_setup_interp, oft_hcurl_grad_rint
   oft_hcurl_grad_cinterp, hcurl_grad_getmop
 USE taylor, ONLY: taylor_vacuum, oft_taylor_ifield
 USE mhd_utils, ONLY: mu0
-USE xmhd_equil, ONLY: xmhd_sub_fields, xmhd_ML_lagrange, xmhd_ML_vlagrange, &
+USE mhd_eq3, ONLY: xmhd_sub_fields, xmhd_ML_lagrange, xmhd_ML_vlagrange, &
   xmhd_ML_H1, xmhd_ML_H1grad, xmhd_ML_hcurl, xmhd_ML_hcurl_grad, &
   xmhd_taxis, xmhd_minlev, xmhd_bnorm_force, den_scale, xmhd_si_pre_only, &
-  xmhd_equil_setup, xmhd_equil_relax, xmhd_equil_cleanup, xmhd_equil_get_eta, &
-  xmhd_equil_export_gpu_mats, xmhd_equil_tangent_setup, xmhd_equil_tangent_solve, &
-  xmhd_equil_tangent_cleanup
-USE xmhd_equil_diag, ONLY: equil_profile_spec, equil_bs_state, equil_bs_init, &
+  mhd_eq3_setup, mhd_eq3_relax, mhd_eq3_cleanup, mhd_eq3_get_eta, &
+  mhd_eq3_export_gpu_mats, mhd_eq3_tangent_setup, mhd_eq3_tangent_solve, &
+  mhd_eq3_tangent_cleanup
+USE mhd_eq3_diag, ONLY: equil_profile_spec, equil_bs_state, equil_bs_init, &
   equil_bs_delete, equil_solve_marker_T, equil_calibrate_transport_p, equil_solve_transport_p, &
   equil_project_profiles, equil_l2_project, equil_volume_binning, &
   equil_trace_surfaces, equil_detect_lcfs, equil_compute_bootstrap, equil_eval_diagnostics, &
@@ -41,7 +41,7 @@ USE xmhd_equil_diag, ONLY: equil_profile_spec, equil_bs_state, equil_bs_init, &
   equil_aa_state, equil_aa_init, equil_aa_step, equil_aa_delete, &
   equil_dp_tan_state, equil_dp_tan_setup, equil_dp_tan_apply, equil_dp_tan_delete, &
   equil_eval_pdop_rhs, equil_solve_fixed_p, equil_solve_kperp_matched_p
-USE xmhd_freeb, ONLY: freeb_state, freeb_init_vacuum, freeb_level2_update, &
+USE mhd_eq3_freeb, ONLY: freeb_state, freeb_init_vacuum, freeb_level2_update, &
   freeb_project_eta, freeb_add_tokamak_seed, freeb_add_tok2d, freeb_init_vmec3d, freeb_delete
 IMPLICIT NONE
 !--- Runtime options
@@ -427,7 +427,7 @@ ELSE IF(.NOT.loaded_rst)THEN
     CALL vac_field%delete()
   END IF
 END IF
-!--- Setup persistent 5-field (B, V) xmhd_equil relaxation solver (needed if n_outer > 0 or tangent basis scan)
+!--- Setup persistent 5-field (B, V) mhd_eq3 relaxation solver (needed if n_outer > 0 or tangent basis scan)
 IF(n_outer > 0 .OR. (run_eccd_tangent .AND. LEN_TRIM(tan_combo_file) == 0))THEN
   CALL xmhd_ML_hcurl_grad%vec_create(ic_fields%B)
   CALL ic_fields%B%add(0.0_r8, 1.0_r8, B_vec)
@@ -442,8 +442,8 @@ IF(n_outer > 0 .OR. (run_eccd_tangent .AND. LEN_TRIM(tan_combo_file) == 0))THEN
   xmhd_minlev = minlev
   xmhd_si_pre_only = si_pre_only
   IF(freeb_mode > 0)xmhd_bnorm_force = .FALSE.
-  CALL xmhd_equil_setup(ic_fields)
-  IF(export_gpu_mats)CALL xmhd_equil_export_gpu_mats(TRIM(out_prefix))
+  CALL mhd_eq3_setup(ic_fields)
+  IF(export_gpu_mats)CALL mhd_eq3_export_gpu_mats(TRIM(out_prefix))
   CALL ic_fields%B%delete(); DEALLOCATE(ic_fields%B)
   CALL ic_fields%V%delete(); DEALLOCATE(ic_fields%V)
   CALL ic_fields%Ne%delete(); DEALLOCATE(ic_fields%Ne)
@@ -748,7 +748,7 @@ END IF
     bs_res = 0.0_r8; used_aa = .FALSE.
     IF(use_eta_vec)THEN
       CALL freeb_project_eta(xmhd_ML_lagrange%current_level, T_vec, tr_T_scale, 0.0_r8, &
-        tr_s_edge, xmhd_equil_get_eta(), eta_vac_ratio, eta_vec)
+        tr_s_edge, mhd_eq3_get_eta(), eta_vac_ratio, eta_vec)
     END IF
   ELSE IF(enable_bootstrap .AND. (.NOT.freeze_lam_bs))THEN
     IF(target_Eth > 1.0_r8 .AND. LEN_TRIM(ext_p_file) == 0 .AND. state%E_th > 1.0_r8)THEN
@@ -937,7 +937,7 @@ END IF
   END IF
   IF((.NOT.use_transport_target) .AND. (.NOT.use_fixed_cond) .AND. use_eta_vec)THEN
     CALL freeb_project_eta(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
-      state%s_lcfs, xmhd_equil_get_eta(), eta_vac_ratio, eta_vec)
+      state%s_lcfs, mhd_eq3_get_eta(), eta_vac_ratio, eta_vec)
   END IF
   t_p_solve_tot = t_p_solve_tot + stage_timer%tock()
   CALL B_fe%delete(); CALL J_fe%delete(); CALL T_fe%delete(); CALL p_fe%delete()
@@ -973,24 +973,24 @@ END IF
   END IF
   IF(enable_bootstrap .OR. freeze_lam_bs .OR. (LEN_TRIM(ext_lam_file) > 0) .OR. has_cd)THEN
     IF(use_eta_vec)THEN
-      CALL xmhd_equil_relax(nst, dt_curr, reset_V, do_clean, B_vec, V_vec, &
+      CALL mhd_eq3_relax(nst, dt_curr, reset_V, do_clean, B_vec, V_vec, &
         ekin, dB_rel, lits, nlits, p_vec=p_vec, lam_mu_vec=lam_mu_vec, &
         force_pre_update=do_force_pre, verbose=verbose_inner, &
         nl_tol_in=nl_tol_stage, dt_end_out=dt_end, si_in=si_min, eta_vec=eta_vec)
     ELSE
-      CALL xmhd_equil_relax(nst, dt_curr, reset_V, do_clean, B_vec, V_vec, &
+      CALL mhd_eq3_relax(nst, dt_curr, reset_V, do_clean, B_vec, V_vec, &
         ekin, dB_rel, lits, nlits, p_vec=p_vec, lam_mu_vec=lam_mu_vec, &
         force_pre_update=do_force_pre, verbose=verbose_inner, &
         nl_tol_in=nl_tol_stage, dt_end_out=dt_end, si_in=si_min)
     END IF
   ELSE
     IF(use_eta_vec)THEN
-      CALL xmhd_equil_relax(nst, dt_curr, reset_V, do_clean, B_vec, V_vec, &
+      CALL mhd_eq3_relax(nst, dt_curr, reset_V, do_clean, B_vec, V_vec, &
         ekin, dB_rel, lits, nlits, p_vec=p_vec, &
         force_pre_update=do_force_pre, verbose=verbose_inner, &
         nl_tol_in=nl_tol_stage, dt_end_out=dt_end, si_in=si_min, eta_vec=eta_vec)
     ELSE
-      CALL xmhd_equil_relax(nst, dt_curr, reset_V, do_clean, B_vec, V_vec, &
+      CALL mhd_eq3_relax(nst, dt_curr, reset_V, do_clean, B_vec, V_vec, &
         ekin, dB_rel, lits, nlits, p_vec=p_vec, &
         force_pre_update=do_force_pre, verbose=verbose_inner, &
         nl_tol_in=nl_tol_stage, dt_end_out=dt_end, si_in=si_min)
@@ -1318,7 +1318,7 @@ END IF
 IF(freeb_mode > 0)CALL freeb_delete(fb_state)
 CALL equil_aa_delete(aa_state)
 DEALLOCATE(lam_prev, lam_ext_orig, p_ext_orig, aa_wts)
-IF(n_outer > 0 .OR. (run_eccd_tangent .AND. LEN_TRIM(tan_combo_file) == 0))CALL xmhd_equil_cleanup()
+IF(n_outer > 0 .OR. (run_eccd_tangent .AND. LEN_TRIM(tan_combo_file) == 0))CALL mhd_eq3_cleanup()
 CALL B_vec%delete(); DEALLOCATE(B_vec)
 CALL V_vec%delete(); DEALLOCATE(V_vec)
 CALL T_vec%delete(); DEALLOCATE(T_vec)
@@ -1479,7 +1479,7 @@ IF(use_transport_target .OR. use_fixed_cond)THEN
   END IF
   IF(use_eta_vec)THEN
     CALL freeb_project_eta(xmhd_ML_lagrange%current_level, T_vec, tr_T_scale, 0.0_r8, &
-      tr_s_edge, xmhd_equil_get_eta(), eta_vac_ratio, eta_vec)
+      tr_s_edge, mhd_eq3_get_eta(), eta_vac_ratio, eta_vec)
   END IF
 ELSE
   IF(freeze_lam_bs .OR. (LEN_TRIM(ext_lam_file) > 0))THEN
@@ -1488,7 +1488,7 @@ ELSE
   END IF
   IF(use_eta_vec)THEN
     CALL freeb_project_eta(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, &
-      state%s_lcfs, xmhd_equil_get_eta(), eta_vac_ratio, eta_vec)
+      state%s_lcfs, mhd_eq3_get_eta(), eta_vac_ratio, eta_vec)
   END IF
   ! Calibrate smooth conduction source Q(u) on the converged state for dp(dB) coupling
   tr_T_scale = T_max
@@ -1497,9 +1497,9 @@ ELSE
     tr_T_scale, tr_q_coef, tr_fit_err)
 END IF
 IF(use_eta_vec)THEN
-  CALL xmhd_equil_tangent_setup(p_vec, lam_mu_vec, dt_relax, t_fac, eta_vec=eta_vec)
+  CALL mhd_eq3_tangent_setup(p_vec, lam_mu_vec, dt_relax, t_fac, eta_vec=eta_vec)
 ELSE
-  CALL xmhd_equil_tangent_setup(p_vec, lam_mu_vec, dt_relax, t_fac)
+  CALL mhd_eq3_tangent_setup(p_vec, lam_mu_vec, dt_relax, t_fac)
 END IF
 CALL sub_t%tick()
 CALL equil_dp_tan_setup(dp_tan_st, xmhd_ML_lagrange, B_fe, T_vec, perp_ratio, tr_T_scale, tr_q_coef)
@@ -1558,7 +1558,7 @@ DO kb = 1, tan_n_basis
   CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, tr_T_scale, 0.0_r8, &
     spec, state=st_cd, lam_mu_vec=dlam_cd)
   !--- Pass 0: 1-shot frozen-(p, lam*) linear tangent solve
-  CALL xmhd_equil_tangent_solve(dlam_cd, dB_froz, dV_tmp, lits_f, t_froz)
+  CALL mhd_eq3_tangent_solve(dlam_cd, dB_froz, dV_tmp, lits_f, t_froz)
   dB_f_rel = SQRT(MAX(dB_froz%dot(dB_froz), 0.0_r8)) / b0_norm
   IF(tan_save_frozen)THEN
     CALL xmhd_ML_hcurl_grad%current_level%vec_save(dB_froz, TRIM(out_prefix)//'_tan_dB_froz_'//TRIM(ktag)//'.h5', 'dB', append=.FALSE.)
@@ -1615,7 +1615,7 @@ DO kb = 1, tan_n_basis
             CALL dlam_adv%add(1.0_r8, -0.5_r8 / eps_T, lam_m)
           END IF
         END IF
-        CALL xmhd_equil_tangent_solve(dlam_adv, dB_tmp, dV_tmp, lits_m, t_sol_m, dp_vec=dp_vec)
+        CALL mhd_eq3_tangent_solve(dlam_adv, dB_tmp, dV_tmp, lits_m, t_sol_m, dp_vec=dp_vec)
         lits_tot = lits_tot + lits_m
         ! w = (I - K) q_jm = q_jm - dB_tmp
         CALL w_vec%add(0.0_r8, 1.0_r8, Q_basis(jm)%f)
@@ -1737,7 +1737,7 @@ CALL dV_tmp%delete(); DEALLOCATE(dV_tmp)
 CALL equil_bs_delete(st_cd)
 CALL equil_bs_delete(st_tr)
 CALL equil_dp_tan_delete(dp_tan_st)
-CALL xmhd_equil_tangent_cleanup()
+CALL mhd_eq3_tangent_cleanup()
 END SUBROUTINE run_eccd_tangent_driver
 ! Populate normalized Gaussian force-free RF/ECCD profile state%lam_cd(0:ns) on uniform s_psi in [0,1]
 SUBROUTINE update_lam_cd_profile(st, I_tgt, s0, sig)

@@ -1199,10 +1199,14 @@ class StellaMaker:
     def get_profiles(self):
         '''! Retrieve 1D flux-surface equilibrium profiles of length `ns + 1`
 
-        @result Dictionary of 1D `float64` NumPy arrays: `s_grid`, `s_psi`, `V`,
-        `Phi_tor`, `iota`, `p`, `lam_bs`, `eps`, `ft`, `jdotB_bs`
+        @result Dictionary of 1D `float64` NumPy arrays: `s_grid`, `s_psi`,
+        `s_psi_lcfs` (unclipped toroidal flux normalized to the equilibrium
+        LCFS toroidal flux, with `0.0` at the axis, `1.0` at the LCFS, and
+        `> 1.0` in the open SOL / chaotic edge), `V`, `Phi_tor`, `iota`, `p`,
+        `lam_bs`, `eps`, `ft`, `jdotB_bs`
         '''
-        ns = int(self.get_stats()['ns'])
+        stats = self.get_stats()
+        ns = int(stats['ns'])
         nlen = ns + 1
         s_grid = numpy.zeros((nlen,), dtype=numpy.float64)
         s_psi = numpy.zeros((nlen,), dtype=numpy.float64)
@@ -1232,9 +1236,19 @@ class StellaMaker:
         )
         if error_string.value != b'':
             raise RuntimeError(error_string.value.decode())
+        phi_t = abs(float(stats['Phi_t']))
+        s_stoch = float(stats['s_stoch'])
+        if (0.0 < s_stoch < 0.9999) and (phi_t > 1.0e-30):
+            phi_lcfs_eff = abs(s_stoch) * phi_t
+        elif abs(float(stats['Phi_lcfs'])) > 1.0e-30:
+            phi_lcfs_eff = abs(float(stats['Phi_lcfs']))
+        else:
+            phi_lcfs_eff = phi_t
+        s_psi_lcfs = numpy.abs(phi_tor) / max(phi_lcfs_eff, 1.0e-30)
         return {
             's_grid': s_grid,
             's_psi': s_psi,
+            's_psi_lcfs': s_psi_lcfs,
             'V': vol,
             'Phi_tor': phi_tor,
             'iota': iota,
@@ -1495,25 +1509,52 @@ class StellaMaker:
         ax.set_aspect('equal', adjustable='box')
         return sc
 
-    def plot_profiles(self, fig, ax, profs=None, quantity='iota', x_coord='s_psi', **kwargs):
+    def plot_profiles(self, fig, ax, profs=None, quantity='iota',
+                      x_coord='s_psi_lcfs', show_lcfs=True, **kwargs):
         '''! Plot a 1D flux-surface equilibrium profile on `(fig, ax)`
 
         @param fig Matplotlib Figure instance
         @param ax Matplotlib Axes instance
         @param profs Optional output dictionary from `get_profiles()` (queried if `None`)
         @param quantity Profile key to plot (e.g. `'iota'`, `'p'`, `'lam_bs'`, `'ft'`, `'V'`)
-        @param x_coord Radial coordinate key (`'s_psi'` or `'s_grid'`)
+        @param x_coord Radial coordinate key (`'s_psi_lcfs'`, `'s_psi'`, or `'s_grid'`)
+        @param show_lcfs Draw a vertical dashed LCFS marker at `x = 1.0` when `x_coord == 's_psi_lcfs'`
+        extends beyond `1.02`? (default: True)
         @param kwargs Additional keyword arguments forwarded to `ax.plot`
         @result List of Matplotlib `Line2D` artists
         '''
         if profs is None:
             profs = self.get_profiles()
-        if x_coord not in profs:
-            raise KeyError('x_coord="{0}" not found in profiles dictionary'.format(x_coord))
         if quantity not in profs:
             raise KeyError('quantity="{0}" not found in profiles dictionary'.format(quantity))
-        lines = ax.plot(profs[x_coord], profs[quantity], **kwargs)
+        if x_coord in profs:
+            x_vals = numpy.asarray(profs[x_coord], dtype=numpy.float64)
+        elif x_coord == 's_psi_lcfs':
+            if 'Phi_tor' in profs:
+                phi_arr = numpy.abs(numpy.asarray(profs['Phi_tor'], dtype=numpy.float64))
+                phi_lcfs_eff = float(numpy.max(phi_arr)) if phi_arr.size > 0 else 0.0
+                if self._setup_done and self._sm_ptr:
+                    stats = self.get_stats()
+                    phi_t = abs(float(stats['Phi_t']))
+                    s_stoch = float(stats['s_stoch'])
+                    if (0.0 < s_stoch < 0.9999) and (phi_t > 1.0e-30):
+                        phi_lcfs_eff = abs(s_stoch) * phi_t
+                    elif abs(float(stats['Phi_lcfs'])) > 1.0e-30:
+                        phi_lcfs_eff = abs(float(stats['Phi_lcfs']))
+                    elif phi_t > 1.0e-30:
+                        phi_lcfs_eff = phi_t
+                x_vals = phi_arr / max(phi_lcfs_eff, 1.0e-30)
+            elif 's_psi' in profs:
+                x_vals = numpy.asarray(profs['s_psi'], dtype=numpy.float64)
+            else:
+                raise KeyError('x_coord="s_psi_lcfs" not found in profiles dictionary')
+        else:
+            raise KeyError('x_coord="{0}" not found in profiles dictionary'.format(x_coord))
+        lines = list(ax.plot(x_vals, profs[quantity], **kwargs))
+        if show_lcfs and (x_coord == 's_psi_lcfs') and (x_vals.size > 0) and (float(numpy.max(x_vals)) > 1.02):
+            ax.axvline(1.0, color='0.35', linestyle='--', linewidth=1.2, label='LCFS')
         x_labels = {
+            's_psi_lcfs': 'Normalized toroidal flux Phi / Phi_LCFS',
             's_psi': 'Normalized toroidal flux s_psi',
             's_grid': 'Normalized marker coordinate s_T',
         }
@@ -1531,40 +1572,82 @@ class StellaMaker:
         ax.set_ylabel(y_labels.get(quantity, str(quantity)))
         return lines
 
-    def plot_midplane(self, fig, ax, chord=None, normalize=True, show_T=True, **kwargs):
+    def plot_midplane(self, fig, ax, chord=None, coord='rho_lcfs', R_ax=None, R_lcfs=None,
+                      normalize=True, show_T=True, show_lcfs=True, **kwargs):
         '''! Plot midplane radial pressure (and optionally marker T) chord on `(fig, ax)`
 
         @param fig Matplotlib Figure instance
         @param ax Matplotlib Axes instance
         @param chord Optional 1D output dict from `eval_poloidal_grid(..., nz=1, z_chord=0.0)`
+        @param coord Radial coordinate (`'rho_lcfs'` for LCFS-normalized outboard radius,
+        or `'R'` for physical major radius [m]; default: `'rho_lcfs'`)
+        @param R_ax Optional magnetic axis major radius [m] override for `'rho_lcfs'`
+        @param R_lcfs Optional outboard LCFS major radius [m] override for `'rho_lcfs'`
         @param normalize Normalize `p` and `T` to unit peak value? (default: True)
         @param show_T Overlay normalized marker `T` profile? (default: True)
+        @param show_lcfs Draw a vertical dashed LCFS marker at `rho_lcfs = 1.0` when the
+        chord extends beyond `1.02`? (default: True)
         @param kwargs Additional keyword arguments forwarded to `ax.plot` for pressure
         @result List of Matplotlib `Line2D` artists
         '''
+        if coord not in ('rho_lcfs', 'R'):
+            raise ValueError('Invalid coord "{0}" (expected "rho_lcfs" or "R")'.format(coord))
         if chord is None:
             chord = self.eval_poloidal_grid(phi=0.0, nr=200, nz=1, z_chord=0.0)
         inside = numpy.asarray(chord['inside'])
         mask = (inside > 0) if numpy.any(inside > 0) else numpy.ones_like(chord['R'], dtype=bool)
-        r_vals = chord['R'][mask]
-        p_vals = chord['p'][mask]
-        t_vals = chord['T'][mask]
-        p_plot = p_vals.copy()
-        if normalize:
-            p_max = float(numpy.max(numpy.abs(p_plot))) if p_plot.size > 0 else 0.0
-            if p_max > 0.0:
-                p_plot = p_plot / p_max
+        r_vals = numpy.asarray(chord['R'], dtype=numpy.float64)[mask]
+        p_vals = numpy.asarray(chord['p'], dtype=numpy.float64)[mask]
+        t_vals = numpy.asarray(chord['T'], dtype=numpy.float64)[mask]
+        p_ref = float(numpy.max(numpy.abs(p_vals))) if p_vals.size > 0 else 0.0
+        t_ref = float(numpy.max(numpy.abs(t_vals))) if t_vals.size > 0 else 0.0
+
+        drew_lcfs = False
+        if coord == 'rho_lcfs':
+            stats = None
+            if ((R_ax is None) or (R_lcfs is None)) and self._setup_done and self._sm_ptr:
+                stats = self.get_stats()
+            if R_ax is not None:
+                r_ax_use = float(R_ax)
+            elif (stats is not None) and (float(stats['R_ax0']) > 0.0):
+                r_ax_use = float(stats['R_ax0'])
+            elif t_vals.size > 0:
+                r_ax_use = float(r_vals[int(numpy.argmax(t_vals))])
+            else:
+                r_ax_use = 0.0
+            if R_lcfs is not None:
+                r_lcfs_use = float(R_lcfs)
+            elif (stats is not None) and (float(stats['R_lcfs0']) > r_ax_use):
+                r_lcfs_use = float(stats['R_lcfs0'])
+            elif r_vals.size > 0:
+                r_lcfs_use = float(numpy.max(r_vals))
+            else:
+                r_lcfs_use = r_ax_use + 1.0
+            ob = (r_vals >= r_ax_use)
+            x_vals = (r_vals[ob] - r_ax_use) / max(r_lcfs_use - r_ax_use, 1.0e-12)
+            p_plot = p_vals[ob].copy()
+            t_plot = t_vals[ob].copy()
+            x_label = 'Normalized outboard radius (R - R_ax) / (R_LCFS - R_ax)'
+        else:
+            x_vals = r_vals
+            p_plot = p_vals.copy()
+            t_plot = t_vals.copy()
+            x_label = 'R [m]'
+
+        if normalize and (p_ref > 0.0):
+            p_plot = p_plot / p_ref
         p_kwargs = dict(kwargs)
         p_kwargs.setdefault('label', 'p / p_max' if normalize else 'p [Pa]')
-        artists = list(ax.plot(r_vals, p_plot, **p_kwargs))
+        artists = list(ax.plot(x_vals, p_plot, **p_kwargs))
         if show_T:
-            t_plot = t_vals.copy()
-            if normalize:
-                t_max = float(numpy.max(numpy.abs(t_plot))) if t_plot.size > 0 else 0.0
-                if t_max > 0.0:
-                    t_plot = t_plot / t_max
-            artists.extend(ax.plot(r_vals, t_plot, '--', label='T / T_max' if normalize else 'T'))
+            if normalize and (t_ref > 0.0):
+                t_plot = t_plot / t_ref
+            artists.extend(ax.plot(x_vals, t_plot, '--', label='T / T_max' if normalize else 'T'))
+        if (coord == 'rho_lcfs') and show_lcfs and (x_vals.size > 0) and (float(numpy.max(x_vals)) > 1.02):
+            ax.axvline(1.0, color='0.35', linestyle='--', linewidth=1.2, label='LCFS')
+            drew_lcfs = True
+        if show_T or drew_lcfs:
             ax.legend()
-        ax.set_xlabel('R [m]')
+        ax.set_xlabel(x_label)
         ax.set_ylabel('Normalized profile' if normalize else 'Pressure p [Pa]')
         return artists

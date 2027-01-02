@@ -3,7 +3,7 @@
 !
 ! SPDX-License-Identifier: LGPL-3.0-only
 !---------------------------------------------------------------------------------
-!> @file xmhd_lag.F90
+!> @file mhd_eq3_lag.F90
 !
 !> Module for modeling extended MHD with a standard Lagrange basis set and divergence
 !! cleaning.
@@ -40,7 +40,7 @@
 !! @date November 2018
 !! @ingroup doxy_oft_physics
 !------------------------------------------------------------------------------
-MODULE xmhd_equil_lag
+MODULE mhd_eq3_lag
 #define XMHD_ITCACHE 10
 #if !defined(XMHD_RST_LEN)
 #define XMHD_RST_LEN 5
@@ -481,8 +481,8 @@ PUBLIC xmhd_taxis, xmhd_plot, xmhd_probe_apply, xmhd_lin_run, xmhd_bnorm_force
 PUBLIC oft_xmhd_create, oft_xmhd_ops, xmhd_set_ops, jac_dt, xmhd_linear
 PUBLIC xmhd_si, xmhd_si_sound, xmhd_si_full, xmhd_si_ref, k_db, xmhd_k_db_eval, ML_xmhd_rep
 PUBLIC ML_schur_B, ML_schur_V, ML_schur_S
-PUBLIC xmhd_equil_lag_setup, xmhd_equil_lag_relax, xmhd_equil_lag_cleanup
-PUBLIC xmhd_equil_lag_get_eta, xmhd_equil_lag_set_eta, xmhd_equil_lag_sync_B, xmhd_equil_lag_get_derr
+PUBLIC mhd_eq3_lag_setup, mhd_eq3_lag_relax, mhd_eq3_lag_cleanup
+PUBLIC mhd_eq3_lag_get_eta, mhd_eq3_lag_set_eta, mhd_eq3_lag_sync_B, mhd_eq3_lag_get_derr
 CONTAINS
 !------------------------------------------------------------------------------
 !> Read settings for extended MHD model from input files
@@ -6212,37 +6212,37 @@ END SUBROUTINE xmhd_init_schur_pre
 !------------------------------------------------------------------------------
 !> Return active resistive diffusivity eta [m^2/s]
 !------------------------------------------------------------------------------
-FUNCTION xmhd_equil_lag_get_eta() RESULT(eta_out)
+FUNCTION mhd_eq3_lag_get_eta() RESULT(eta_out)
 REAL(r8) :: eta_out
 eta_out = eta
-END FUNCTION xmhd_equil_lag_get_eta
+END FUNCTION mhd_eq3_lag_get_eta
 !------------------------------------------------------------------------------
 !> Set active resistive diffusivity eta [m^2/s]
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_lag_set_eta(new_eta)
+SUBROUTINE mhd_eq3_lag_set_eta(new_eta)
 REAL(r8), INTENT(in) :: new_eta
 eta = new_eta
-END SUBROUTINE xmhd_equil_lag_set_eta
+END SUBROUTINE mhd_eq3_lag_set_eta
 !------------------------------------------------------------------------------
 !> Return last volume-integrated magnetic divergence error int (div B)^2 dV
 !------------------------------------------------------------------------------
-FUNCTION xmhd_equil_lag_get_derr() RESULT(derr_out)
+FUNCTION mhd_eq3_lag_get_derr() RESULT(derr_out)
 REAL(r8) :: derr_out
 derr_out = eq_last_derr
-END FUNCTION xmhd_equil_lag_get_derr
+END FUNCTION mhd_eq3_lag_get_derr
 !------------------------------------------------------------------------------
 !> Initialize persistent 6-component Lagrange (B, V) Backward Euler equilibrium solver
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_lag_setup(initial_fields)
+SUBROUTINE mhd_eq3_lag_setup(initial_fields)
 TYPE(xmhd_sub_fields), INTENT(inout) :: initial_fields !< Initial B (vlag), V (vlag), Ne, Ti
 INTEGER(i4) :: nlevels, i, rst_ind, nsteps, rst_freq, nclean, maxextrap
 INTEGER(i4), ALLOCATABLE :: levels(:)
 REAL(r8) :: dt, lin_tol, nl_tol
 DEBUG_STACK_PUSH
-IF(eq_initialized)CALL xmhd_equil_lag_cleanup()
+IF(eq_initialized)CALL mhd_eq3_lag_cleanup()
 mg_mesh => xmhd_ML_lagrange%ml_mesh
 IF(.NOT.oft_3D_lagrange_cast(oft_lagrange, xmhd_ML_lagrange%current_level)) &
-  CALL oft_abort("Invalid Lagrange FE object", "xmhd_equil_lag_setup", __FILE__)
+  CALL oft_abort("Invalid Lagrange FE object", "mhd_eq3_lag_setup", __FILE__)
 mesh => oft_lagrange%mesh
 !--- Read standard xmhd_options namelist & XML
 CALL xmhd_read_settings(dt, lin_tol, nl_tol, rst_ind, nsteps, rst_freq, nclean, maxextrap, &
@@ -6352,20 +6352,20 @@ END IF
 eq_step_total = 0
 eq_last_derr = 0.d0
 eq_initialized = .TRUE.
-IF(oft_env%head_proc)THEN
+IF(oft_env%head_proc .AND. (oft_env%pm .OR. oft_debug_print(1)))THEN
   WRITE(*,'(A)')'======================================================'
-  WRITE(*,'(A)')'Initialized persistent Lagrange-B (B,V) xmhd_equil_lag solver'
+  WRITE(*,'(A)')'Initialized persistent Lagrange-B (B,V) mhd_eq3_lag solver'
   WRITE(*,'(2X,A,ES11.3,A,ES11.3,A,ES11.3,A,ES11.3)')'eta_sim = ', eta, '  k_db = ', k_db, '  nu_visc = ', nu_visc, '  mu_ion = ', mu_ion
   WRITE(*,'(2X,A,ES11.3,A,ES11.3,A,L1)')'xmhd_si = ', xmhd_si, '  dt_def = ', eq_dt_default, '  ew = ', ew_forcing
   WRITE(*,'(2X,A,L1,A,L1,A,I8)')'BlockSchur = ', xmhd_use_schur, '  MFNK = ', xmhd_mfnk, '  B_DOFs = ', 3*oft_lagrange%global%ne
   WRITE(*,'(A)')'======================================================'
 END IF
 DEBUG_STACK_POP
-END SUBROUTINE xmhd_equil_lag_setup
+END SUBROUTINE mhd_eq3_lag_setup
 !------------------------------------------------------------------------------
 !> Perform one inner MHD relaxation stage in Lagrange-B representation
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_lag_relax(nsteps_stage, dt_in, reset_V, &
+SUBROUTINE mhd_eq3_lag_relax(nsteps_stage, dt_in, reset_V, &
     B_out, V_out, ekin_out, dB_rel_out, lits_out, nlits_out, &
     p_vec, lam_mu_vec, force_pre_update, verbose, nl_tol_in, dt_end_out, si_in, eta_vec)
 INTEGER(i4), INTENT(in) :: nsteps_stage
@@ -6391,8 +6391,8 @@ LOGICAL :: do_force, do_verb
 CLASS(oft_vector), POINTER :: B_start, B_diff
 TYPE(oft_timer) :: stimer
 DEBUG_STACK_PUSH
-IF(.NOT.eq_initialized)CALL oft_abort("Call xmhd_equil_lag_setup before xmhd_equil_lag_relax", &
-  "xmhd_equil_lag_relax", __FILE__)
+IF(.NOT.eq_initialized)CALL oft_abort("Call mhd_eq3_lag_setup before mhd_eq3_lag_relax", &
+  "mhd_eq3_lag_relax", __FILE__)
 NULLIFY(eq_p_field, eq_lam_mu_field, eq_eta_field)
 IF(PRESENT(p_vec))eq_p_field => p_vec
 IF(PRESENT(lam_mu_vec))eq_lam_mu_field => lam_mu_vec
@@ -6488,12 +6488,13 @@ DO i = 1, nsteps_stage
       CALL xmhd_pre%update(.FALSE.)
       xmhd_opdt = dt
       xmhd_opcount = 1
-      IF(oft_env%head_proc)WRITE(*,'(4X,A,ES11.3)')'NL retry: halving dt to ', dt
+      IF(oft_env%head_proc .AND. (oft_env%pm .OR. oft_debug_print(1))) &
+        WRITE(*,'(4X,A,ES11.3)')'NL retry: halving dt to ', dt
     ELSE
       EXIT
     END IF
-    IF(j == 5)CALL oft_abort('xmhd_equil_lag_relax NL solver failed after 5 retries', &
-      'xmhd_equil_lag_relax', __FILE__)
+    IF(j == 5)CALL oft_abort('mhd_eq3_lag_relax NL solver failed after 5 retries', &
+      'mhd_eq3_lag_relax', __FILE__)
   END DO
   eq_step_total = eq_step_total + 1
   lits_out  = lits_out  + eq_nksolver%lits
@@ -6530,23 +6531,23 @@ xmhd_si = si_save
 CALL B_start%delete(); DEALLOCATE(B_start)
 CALL B_diff%delete();  DEALLOCATE(B_diff)
 DEBUG_STACK_POP
-END SUBROUTINE xmhd_equil_lag_relax
+END SUBROUTINE mhd_eq3_lag_relax
 !------------------------------------------------------------------------------
 !> Overwrite the magnetic field block inside persistent `eq_u` from external `B_in`
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_lag_sync_B(B_in)
+SUBROUTINE mhd_eq3_lag_sync_B(B_in)
 CLASS(oft_vector), INTENT(inout) :: B_in
 DEBUG_STACK_PUSH
-IF(.NOT.eq_initialized)CALL oft_abort("Call xmhd_equil_lag_setup before xmhd_equil_lag_sync_B", &
-  "xmhd_equil_lag_sync_B", __FILE__)
+IF(.NOT.eq_initialized)CALL oft_abort("Call mhd_eq3_lag_setup before mhd_eq3_lag_sync_B", &
+  "mhd_eq3_lag_sync_B", __FILE__)
 CALL eq_sub_fields%B%add(0.d0, 1.d0, B_in)
 CALL oft_xmhd_push(eq_sub_fields, eq_u)
 DEBUG_STACK_POP
-END SUBROUTINE xmhd_equil_lag_sync_B
+END SUBROUTINE mhd_eq3_lag_sync_B
 !------------------------------------------------------------------------------
-!> Release all persistent storage allocated by @ref xmhd_equil_lag_setup
+!> Release all persistent storage allocated by @ref mhd_eq3_lag_setup
 !------------------------------------------------------------------------------
-SUBROUTINE xmhd_equil_lag_cleanup()
+SUBROUTINE mhd_eq3_lag_cleanup()
 DEBUG_STACK_PUSH
 IF(.NOT.eq_initialized)THEN
   DEBUG_STACK_POP
@@ -6566,5 +6567,5 @@ IF(ALLOCATED(neg_flag))DEALLOCATE(neg_flag)
 IF(ALLOCATED(neg_source))DEALLOCATE(neg_source)
 eq_initialized = .FALSE.
 DEBUG_STACK_POP
-END SUBROUTINE xmhd_equil_lag_cleanup
-end module xmhd_equil_lag
+END SUBROUTINE mhd_eq3_lag_cleanup
+END MODULE mhd_eq3_lag

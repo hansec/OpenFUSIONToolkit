@@ -3,7 +3,7 @@
 !
 ! SPDX-License-Identifier: LGPL-3.0-only
 !---------------------------------------------------------------------------------
-!> @file xmhd_equil_diag.F90
+!> @file mhd_eq3_diag.F90
 !
 !> 3D MHD equilibrium diagnostics and outer-loop Redl-Landreman bootstrap module
 !!
@@ -25,7 +25,7 @@
 !! @date December 2026
 !! @ingroup doxy_oft_physics
 !---------------------------------------------------------------------------------
-MODULE xmhd_equil_diag
+MODULE mhd_eq3_diag
 USE oft_base
 USE oft_quadrature
 USE oft_mesh_type, ONLY: oft_mesh, mesh_findcell, mesh_findcell2, cell_is_curved, &
@@ -5026,7 +5026,8 @@ IF((do_mask_sol .OR. do_lcfs_clamp .OR. do_mask_islands .OR. do_uniform_q) .AND.
               w_nested(k) = w_nested(k) * w_isl
             END IF
           END DO
-          IF(oft_env%head_proc)WRITE(*,'(4X,A,F6.3,A,F6.3,A,F7.4,A,I3,A,F6.4)') &
+          IF(oft_env%head_proc .AND. (oft_env%pm .OR. oft_debug_print(1))) &
+            WRITE(*,'(4X,A,F6.3,A,F6.3,A,F7.4,A,I3,A,F6.4)') &
             'KperpHybrid IslandMask: s_Phi=[', sp_isl_lo, ',', sp_isl_hi, &
             ']  iota=', state%tr_iota(i - 1), '  cnt=', isl_cnt, '  dsp_max=', isl_dsp_max
         END IF
@@ -5036,7 +5037,8 @@ IF((do_mask_sol .OR. do_lcfs_clamp .OR. do_mask_islands .OR. do_uniform_q) .AND.
     END DO
   END IF
   IF(PRESENT(w_nested_persist) .AND. (.NOT. do_freeze_topo))w_nested_persist = w_nested
-  IF(oft_env%head_proc)WRITE(*,'(4X,A,F6.3,A,F6.3,A,F7.5,A,ES9.2,A,L1,A,L1,A,L1)') &
+  IF(oft_env%head_proc .AND. (oft_env%pm .OR. oft_debug_print(1))) &
+    WRITE(*,'(4X,A,F6.3,A,F6.3,A,F7.5,A,ES9.2,A,L1,A,L1,A,L1)') &
     'KperpHybrid Topo: s_stoch=', s_stoch, '  s_open=', s_open, &
     '  sT_lcfs=', sT_lcfs, '  T_lcfs/T0=', 1.0_r8 - sT_lcfs, &
     '  mask_sol=', do_mask_sol, '  lcfs_clamp=', do_lcfs_clamp, '  mask_islands=', do_mask_islands
@@ -5124,7 +5126,7 @@ IF(has_kperp_arr .OR. has_kperp_file)THEN
       END IF
     END DO
   END IF
-  IF(oft_env%head_proc)THEN
+  IF(oft_env%head_proc .AND. (oft_env%pm .OR. oft_debug_print(1)))THEN
     IF(has_kperp_arr)THEN
       WRITE(*,'(4X,A,2ES9.2,A)') 'KperpDirect: using in-memory kperp_arr  kperp/kpar=[', &
         MINVAL(kperp_of_sPhi), MAXVAL(kperp_of_sPhi), ']'
@@ -5542,7 +5544,8 @@ p_sol_max = 0.0_r8
 IF(s_stoch < 0.95_r8)THEN
   p_sol_max = MAXVAL(p_of_sPhi(MIN(NINT((s_stoch + 0.04_r8) * REAL(nv, r8), i4), nv):nv))
 END IF
-IF(oft_env%head_proc)WRITE(*,'(4X,A,I5,A,I2,A,2ES9.2,A,2ES9.2,A,F6.3,A,F6.3,A,ES9.2,A,4F6.2,A)') &
+IF(oft_env%head_proc .AND. (oft_env%pm .OR. oft_debug_print(1))) &
+  WRITE(*,'(4X,A,I5,A,I2,A,2ES9.2,A,2ES9.2,A,F6.3,A,F6.3,A,ES9.2,A,4F6.2,A)') &
   'KperpMatched: cg_its=', cg_its_tot, '  nfac=', n_fac_p, '  kp/kp0=[', k_ratio_min, k_ratio_max, &
   ']  kpar/kp=[', aniso_min, aniso_max, ']  p0/pref=', (pmax_curr*p_scale_fin)/MAX(p_ref(0), 1.0d-30), &
   '  p(0.35)/p0=', p_of_sPhi(NINT(0.35_r8 * REAL(nv, r8), i4)), '  p_sol/p0=', p_sol_max, &
@@ -5580,4 +5583,4 @@ IF(ASSOCIATED(bj_pre%pre))THEN
   END SELECT
 END IF
 END SUBROUTINE set_bjacobi_fp32_lu
-END MODULE xmhd_equil_diag
+END MODULE mhd_eq3_diag

@@ -3,7 +3,7 @@
 !
 ! SPDX-License-Identifier: LGPL-3.0-only
 !---------------------------------------------------------------------------------
-!> @file xmhd_freeb.F90
+!> @file mhd_eq3_freeb.F90
 !
 !> Free-boundary 3D MHD coil Biot-Savart & Level-2 open-boundary harmonic lift module
 !!
@@ -23,7 +23,7 @@
 !! @date December 2026
 !! @ingroup doxy_oft_physics
 !---------------------------------------------------------------------------------
-MODULE xmhd_freeb
+MODULE mhd_eq3_freeb
 USE oft_base
 USE oft_quadrature
 USE oft_mesh_type, ONLY: oft_mesh, oft_bmesh, cell_is_curved, mesh_findcell
@@ -41,8 +41,8 @@ USE oft_hcurl_grad_operators, ONLY: oft_hcurl_grad_divout, hcurl_grad_div, &
   oft_hcurl_grad_rinterp, oft_hcurl_grad_cinterp, hcurl_grad_getmop, oft_hcurl_grad_project
 USE taylor, ONLY: taylor_vacuum, oft_taylor_ifield
 USE mhd_utils, ONLY: mu0
-USE xmhd_equil, ONLY: xmhd_equil_apply_bnorm, xmhd_equil_sync_B
-USE xmhd_equil_diag, ONLY: equil_cyl_coords, equil_grad_phi, equil_l2_project
+USE mhd_eq3, ONLY: mhd_eq3_apply_bnorm, mhd_eq3_sync_B
+USE mhd_eq3_diag, ONLY: equil_cyl_coords, equil_grad_phi, equil_l2_project
 IMPLICIT NONE
 #include "local.h"
 PRIVATE
@@ -270,7 +270,8 @@ IF(LEN_TRIM(filename) > 0)THEN
       END IF
     END DO
     CLOSE(io_unit)
-    WRITE(*,'(A,I8,2A)')'Loaded ', coils%nseg, ' 3D coil filament segments from ', TRIM(filename)
+    IF(oft_env%pm .OR. oft_debug_print(1)) &
+      WRITE(*,'(A,I8,2A)')'Loaded ', coils%nseg, ' 3D coil filament segments from ', TRIM(filename)
   END IF
 #ifdef HAVE_MPI
   CALL MPI_BCAST(coils%nseg, 1, OFT_MPI_I4, 0, oft_env%COMM, ierr)
@@ -737,7 +738,7 @@ IF(do_pop)THEN
 #endif
   b_rel_err = SQRT(err_glob(1) / MAX(err_glob(2), 1.0d-30))
   j_rel_err = SQRT(err_glob(3) / MAX(err_glob(4), 1.0d-30))
-  IF(oft_env%head_proc)THEN
+  IF(oft_env%head_proc .AND. (oft_env%pm .OR. oft_debug_print(1)))THEN
     WRITE(*,'(A,ES11.3,A,ES11.3,A,ES11.3,A,ES11.3)') &
       'Free-boundary vacuum init: alpha_tor=', alpha_tor, &
       '  ||B-Bcoil||/||Bcoil||=', b_rel_err, '  ||curl(B)||/||B||=', j_rel_err, &
@@ -856,7 +857,8 @@ IF(rhs_norm > 1.0d-30)THEN
   CALL cg_sol%delete(); DEALLOCATE(cg_sol)
   CALL diag_pre%delete(); DEALLOCATE(diag_pre)
   CALL mop%delete(); DEALLOCATE(mop)
-  IF(oft_env%head_proc)WRITE(*,'(A,F9.2,A,F6.3,A,F6.3)') &
+  IF(oft_env%head_proc .AND. (oft_env%pm .OR. oft_debug_print(1))) &
+    WRITE(*,'(A,F9.2,A,F6.3,A,F6.3)') &
     'Added divergence-free tokamak seed field: Ip_seed=', Ip_seed*1.0d-3, &
     ' kA  R_s=', R_seed, '  a_s=', seed_fe%a_s
 END IF
@@ -992,7 +994,8 @@ IF(rhs_norm > 1.0d-30)THEN
   CALL cg_sol%delete(); DEALLOCATE(cg_sol)
   CALL diag_pre%delete(); DEALLOCATE(diag_pre)
   CALL mop%delete(); DEALLOCATE(mop)
-  IF(oft_env%head_proc)WRITE(*,'(2A,I4,A,I4)') &
+  IF(oft_env%head_proc .AND. (oft_env%pm .OR. oft_debug_print(1))) &
+    WRITE(*,'(2A,I4,A,I4)') &
     'Added divergence-free 2D TokaMaker field from ', TRIM(filename), nr, 'x', nz
 END IF
 CALL rhs%delete(); DEALLOCATE(rhs)
@@ -1157,7 +1160,8 @@ err_glob = err_loc
 #endif
 proj_err = SQRT(err_glob(1) / MAX(err_glob(2), 1.0d-30))
 IF(PRESENT(rel_proj_err))rel_proj_err = proj_err
-IF(oft_env%head_proc)WRITE(*,'(2A,I4,A,I4,A,I4,A,ES10.3)') &
+IF(oft_env%head_proc .AND. (oft_env%pm .OR. oft_debug_print(1))) &
+  WRITE(*,'(2A,I4,A,I4,A,I4,A,ES10.3)') &
   'Initialized divergence-free 3D VMEC field from ', TRIM(filename), &
   nr, 'x', nz, 'x', nphi, '  rel_L2_err=', proj_err
 CALL cg_sol%delete(); DEALLOCATE(cg_sol)
@@ -1282,12 +1286,14 @@ nsrc_tot = nsrc_loc
 ALLOCATE(src_all(6, MAX(nsrc_tot, 1)))
 IF(nsrc_tot > 0)src_all(:, 1:nsrc_tot) = src_loc(:, 1:nsrc_tot)
 #endif
+#ifdef MHD_EQ3_PROFILE
 IF(oft_env%head_proc)THEN
   WRITE(*,'(A,I8,A,I9,A,I9,A,F10.2)') &
     'FREEB_GPU_METRICS: N_bdy=', nbdy_tot, '  N_quad_tot=', nquad_tot, &
     '  N_quad_act=', nsrc_tot, &
     '  dense_K_MB=', 8.0_r8 * 3.0_r8 * REAL(nbdy_tot, r8) * REAL(nquad_tot, r8) * 1.0d-6
 END IF
+#endif
 DEALLOCATE(src_loc)
 !--- 2. Evaluate 3D multi-period Biot-Savart at all local boundary quadrature points
 ALLOCATE(Bn_bs_arr(MAX(fb%nqb, 1)))
@@ -1347,7 +1353,7 @@ IF(ABS(alpha_img) > 1.0d-14)THEN
   CALL B_vec%add(1.0_r8, -omega_b * alpha_img, fb%B_harm)
 END IF
 !--- 5. Apply exact curl-free harmonic Neumann lift B <- B + grad(phi_b) and sync eq_u
-CALL xmhd_equil_apply_bnorm(bnorm_new, B_vec)
+CALL mhd_eq3_apply_bnorm(bnorm_new, B_vec)
 CALL bnorm_new%delete(); DEALLOCATE(bnorm_new)
 DEBUG_STACK_POP
 END SUBROUTINE freeb_level2_update
@@ -1654,4 +1660,4 @@ IF(ASSOCIATED(fb%bnorm_coil))THEN
 END IF
 fb%initialized = .FALSE.
 END SUBROUTINE freeb_delete
-END MODULE xmhd_freeb
+END MODULE mhd_eq3_freeb

@@ -90,7 +90,7 @@ class stellamaker_settings_cstruct(c_struct):
 
 class stellamaker_stats_cstruct(c_struct):
     _fields_ = [
-        # Real (c_double) statistics (50 fields)
+        # Real (c_double) statistics (52 fields)
         ("beta_avg", c_double),
         ("I_tor_tot", c_double),
         ("I_bs_pred", c_double),
@@ -106,6 +106,8 @@ class stellamaker_stats_cstruct(c_struct):
         ("R_ax0", c_double),
         ("Z_ax0", c_double),
         ("R_out0", c_double),
+        ("R_lcfs0", c_double),
+        ("s_stoch", c_double),
         ("a_eff", c_double),
         ("iota_ax", c_double),
         ("iota_mid", c_double),
