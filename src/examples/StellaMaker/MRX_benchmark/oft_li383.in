@@ -69,7 +69,7 @@
  target_Itor=-174472.0
  fix_Ip_target=T
  perp_ratio=1.0e-6
- tracer_core_cut=0.65
+ marker_core_cut=0.65
  profile_mode='kperp_matched'
  n_outer=8
  nsteps_first=3

@@ -67,8 +67,8 @@
  T0=1948.9
  T_edge=100.0
  perp_ratio=1.0e-5
- tracer_core_cut=0.0
- profile_mode='tracer_lcfs'
+ marker_core_cut=0.0
+ profile_mode='marker_lcfs'
  n_outer=6
  nsteps_first=4
  nsteps_inner=4

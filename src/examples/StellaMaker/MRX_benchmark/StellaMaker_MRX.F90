@@ -24,7 +24,7 @@
 !!    and \f$ 5/3 \f$ (\f$ \iota = 3/5 \f$) island chains, demonstrating SPD 3D
 !!    anisotropic-conduction pressure flattening with LCFS pinning and traced
 !!    island masking (`profile_mode='kperp_matched'` in `oft_li383.in`;
-!!    `profile_mode='direct_transport'`, `'standard'`/`'tracer_lcfs'`, and
+!!    `profile_mode='direct_transport'`, `'standard'`/`'marker_lcfs'`, and
 !!    `'transport_target'` are also supported).
 !!
 !! The driver supports initialization from either a pure curl-free vacuum field
@@ -41,7 +41,7 @@
 !! We import the OFT base runtime, multigrid mesh builder, compatible finite
 !! element spaces (\f$ H(\mathrm{curl}) \oplus \nabla H^1 \f$ for \f$ \mathbf{B} \f$,
 !! vector Lagrange for \f$ \mathbf{V} \f$, and scalar Lagrange for pressure \f$ p \f$,
-!! tracer temperature \f$ T \f$, and parallel current drive \f$ \lambda \f$), and
+!! marker temperature \f$ T \f$, and parallel current drive \f$ \lambda \f$), and
 !! the StellaMaker equilibrium relaxation and diagnostic modules.
 ! START SOURCE
 PROGRAM StellaMaker_MRX
@@ -69,7 +69,7 @@ USE xmhd_equil, ONLY: xmhd_sub_fields, xmhd_ML_lagrange, xmhd_ML_vlagrange, &
   xmhd_taxis, xmhd_minlev, den_scale, xmhd_equil_setup, xmhd_equil_relax, &
   xmhd_equil_cleanup
 USE xmhd_equil_diag, ONLY: equil_profile_spec, equil_bs_state, equil_bs_init, &
-  equil_bs_delete, equil_solve_tracer_T, equil_calibrate_transport_p, &
+  equil_bs_delete, equil_solve_marker_T, equil_calibrate_transport_p, &
   equil_solve_transport_p, equil_project_profiles, equil_solve_kperp_matched_p, &
   equil_volume_binning, equil_trace_surfaces, equil_eval_diagnostics, &
   equil_write_profile_table, equil_dump_poloidal_grid, equil_load_ext_lam, &
@@ -98,7 +98,7 @@ REAL(r8) :: T0 = 1948.9_r8
 REAL(r8) :: T_edge = 100.0_r8
 REAL(r8) :: target_Itor = 0.0_r8
 REAL(r8) :: perp_ratio = 1.0e-5_r8
-REAL(r8) :: tracer_core_cut = 0.0_r8
+REAL(r8) :: marker_core_cut = 0.0_r8
 REAL(r8) :: dt_relax = 2.0e-3_r8
 REAL(r8) :: dt_max = 6.0e-3_r8
 REAL(r8) :: ser_factor = 1.3_r8
@@ -132,7 +132,7 @@ CHARACTER(LEN=256) :: compare_b_file = ''
 CHARACTER(LEN=256) :: out_prefix = 'stellamaker_out'
 NAMELIST/stellamaker_options/order,minlev,nfp,ns,ntr,nfp_trace,prof_type, &
   n_outer,nsteps_first,nsteps_inner,divclean_freq,flux,vac_R0,vac_Z0, &
-  trace_phi_frac,n0,n_edge,T0,T_edge,target_Itor,perp_ratio,tracer_core_cut, &
+  trace_phi_frac,n0,n_edge,T0,T_edge,target_Itor,perp_ratio,marker_core_cut, &
   dt_relax,dt_max,ser_factor,dB_tol,kperp_n_passes,kperp_min_fac,kperp_max_fac, &
   kperp_mask_max,kperp_omega,kperp_hold_p0,kperp_fixed_aniso,kperp_uniform_q,kperp_lcfs_clamp,kperp_mask_islands, &
   kperp_mask_sol,kperp_direct_transport,kperp_prof_file,q_prof_file, &
@@ -187,7 +187,7 @@ IF(TRIM(profile_mode) == 'direct_transport')THEN
   kperp_direct_transport = .TRUE.
   profile_mode = 'kperp_matched'
 END IF
-IF(TRIM(profile_mode) == 'standard')profile_mode = 'tracer_lcfs'
+IF(TRIM(profile_mode) == 'standard' .OR. TRIM(profile_mode) == 'tracer_lcfs')profile_mode = 'marker_lcfs'
 IF(.NOT. user_mask_isl_t .AND. .NOT. user_mask_isl_f)THEN
   kperp_mask_islands = (.NOT. kperp_direct_transport)
 ELSE
@@ -261,14 +261,14 @@ END IF
 !!
 !!\subsection doc_stellamaker_mrx_ex1_relax Outer Fixed-Point Equilibrium Loop
 !! On each outer iteration we:
-!! 1. Solve the anisotropic parallel-conduction tracer PDE
+!! 1. Solve the anisotropic parallel-conduction marker PDE
 !!    \f$ -\nabla\cdot(\kappa_\parallel \hat{\mathbf{b}}\hat{\mathbf{b}} + \kappa_\perp \mathbf{I})\nabla T = S \f$
-!!    to identify flux surfaces (with optional core-localized source `tracer_core_cut`).
+!!    to identify flux surfaces (with optional core-localized source `marker_core_cut`).
 !! 2. Update the pressure field \f$ p(\mathbf{x}) \f$ using calibrated SPD 3D
 !!    anisotropic conduction with LCFS pinning and island masking
 !!    (`profile_mode='kperp_matched'`, default), direct prescribed-diffusivity
 !!    transport (`profile_mode='direct_transport'`), quantile volume binning
-!!    (`profile_mode='standard'`/`'tracer_lcfs'`), or fixed-source PDE transport
+!!    (`profile_mode='standard'`/`'marker_lcfs'`), or fixed-source PDE transport
 !!    (`profile_mode='transport_target'`).
 !! 3. Advance the 5-field visco-resistive MHD equations (\ref xmhd_equil::xmhd_equil_relax
 !!    "xmhd_equil_relax") with implicit Backward Euler pseudo-transient continuation.
@@ -291,11 +291,11 @@ IF(n_outer > 0)THEN
   CALL ic_fields%Ne%delete(); DEALLOCATE(ic_fields%Ne)
   CALL ic_fields%Ti%delete(); DEALLOCATE(ic_fields%Ti)
 END IF
-!---Initial tracer solve and optional smooth transport-source calibration
+!---Initial marker T solve and optional smooth transport-source calibration
 B_fe%u => B_vec; CALL B_fe%setup(xmhd_ML_hcurl_grad%current_level)
 J_fe%u => B_vec; CALL J_fe%setup(xmhd_ML_hcurl_grad%current_level)
-CALL equil_solve_tracer_T(xmhd_ML_lagrange, B_fe, T_vec, perp_ratio, T_max, rel_res, &
-  use_mg=.FALSE., cg_its_out=tr_its, core_cut=tracer_core_cut)
+CALL equil_solve_marker_T(xmhd_ML_lagrange, B_fe, T_vec, perp_ratio, T_max, rel_res, &
+  use_mg=.FALSE., cg_its_out=tr_its, core_cut=marker_core_cut)
 T_fe%u => T_vec; CALL T_fe%setup(xmhd_ML_lagrange%current_level)
 use_transport_target = (TRIM(profile_mode) == 'transport_target')
 use_kperp_matched = (TRIM(profile_mode) == 'kperp_matched')
@@ -318,8 +318,8 @@ DO k = 1, n_outer
   IF(k > 1)THEN
     CALL B_fe%setup(xmhd_ML_hcurl_grad%current_level)
     CALL J_fe%setup(xmhd_ML_hcurl_grad%current_level)
-    CALL equil_solve_tracer_T(xmhd_ML_lagrange, B_fe, T_vec, perp_ratio, T_max, rel_res, &
-      use_mg=.FALSE., cg_its_out=tr_its, core_cut=tracer_core_cut)
+    CALL equil_solve_marker_T(xmhd_ML_lagrange, B_fe, T_vec, perp_ratio, T_max, rel_res, &
+      use_mg=.FALSE., cg_its_out=tr_its, core_cut=marker_core_cut)
     CALL T_fe%setup(xmhd_ML_lagrange%current_level)
   END IF
   CALL equil_volume_binning(mg_mesh%mesh, B_fe, J_fe, T_fe, T_max, 0.0_r8, state, 2*order+2)
@@ -350,7 +350,7 @@ DO k = 1, n_outer
         phi_launch=phi_launch_rad)
     END IF
     CALL equil_solve_kperp_matched_p(xmhd_ML_lagrange, B_fe, T_vec, T_max, 0.0_r8, &
-      spec, state, p_vec, perp_ratio, core_cut=tracer_core_cut, quad_order=2*order+2, &
+      spec, state, p_vec, perp_ratio, core_cut=marker_core_cut, quad_order=2*order+2, &
       hold_p0=kperp_hold_p0, n_passes=MERGE(kperp_n_passes, MERGE(2_i4, 1_i4, k == 2_i4), k == 1_i4), &
       k_min_fac=kperp_min_fac, k_max_fac=kperp_max_fac, &
       mask_sol=kperp_mask_sol, lcfs_clamp=kperp_lcfs_clamp, mask_islands=kperp_mask_islands, &
@@ -390,7 +390,7 @@ END DO
 ! STOP SOURCE
 !!
 !!\subsection doc_stellamaker_mrx_ex1_diag Field-Line Tracing, Force-Balance Diagnostics, and Checkpointing
-!! After the outer loop converges, we evaluate the final flux-surface tracer and
+!! After the outer loop converges, we evaluate the final flux-surface marker and
 !! pressure fields, trace periodic field lines to produce Poincare puncture files
 !! (`*_poinc.dat`, `*_poinc_p.dat`, `*_poinc_T.dat`) and midplane chords
 !! (`*_midplane_p.dat`), compute strong and weak force-balance residuals, and write
@@ -398,8 +398,8 @@ END DO
 ! START SOURCE
 CALL B_fe%setup(xmhd_ML_hcurl_grad%current_level)
 CALL J_fe%setup(xmhd_ML_hcurl_grad%current_level)
-CALL equil_solve_tracer_T(xmhd_ML_lagrange, B_fe, T_vec, perp_ratio, T_max, rel_res, &
-  use_mg=.FALSE., cg_its_out=tr_its, core_cut=tracer_core_cut)
+CALL equil_solve_marker_T(xmhd_ML_lagrange, B_fe, T_vec, perp_ratio, T_max, rel_res, &
+  use_mg=.FALSE., cg_its_out=tr_its, core_cut=marker_core_cut)
 CALL T_fe%setup(xmhd_ML_lagrange%current_level)
 CALL equil_volume_binning(mg_mesh%mesh, B_fe, J_fe, T_fe, T_max, 0.0_r8, state, 2*order+2)
 IF(use_transport_target)THEN
@@ -411,7 +411,7 @@ ELSE IF(use_kperp_matched)THEN
       phi_launch=phi_launch_rad)
   END IF
   CALL equil_solve_kperp_matched_p(xmhd_ML_lagrange, B_fe, T_vec, T_max, 0.0_r8, &
-    spec, state, p_vec, perp_ratio, core_cut=tracer_core_cut, quad_order=2*order+2, &
+    spec, state, p_vec, perp_ratio, core_cut=marker_core_cut, quad_order=2*order+2, &
     hold_p0=kperp_hold_p0, n_passes=MERGE(kperp_n_passes, 1_i4, n_outer == 0), &
     k_min_fac=kperp_min_fac, k_max_fac=kperp_max_fac, &
     mask_sol=kperp_mask_sol, lcfs_clamp=kperp_lcfs_clamp, mask_islands=kperp_mask_islands, &

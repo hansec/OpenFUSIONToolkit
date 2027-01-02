@@ -35,7 +35,7 @@ CONTAINS
   PROCEDURE :: interp => tok_J_apply
 END TYPE tok_J_interp
 
-! Analytic flux-surface tracer T = 1 - (r/a)^2 (so s = 1 - T = (r/a)^2)
+! Analytic flux-surface marker T = 1 - (r/a)^2 (so s = 1 - T = (r/a)^2)
 TYPE, EXTENDS(fem_interp) :: tok_T_interp
 CONTAINS
   PROCEDURE :: interp => tok_T_apply
@@ -110,7 +110,7 @@ USE oft_hcurl_grad_operators, ONLY: hcurl_grad_setup_interp, oft_hcurl_grad_rint
   oft_hcurl_grad_cinterp
 USE taylor, ONLY: taylor_vacuum, oft_taylor_ifield
 USE xmhd_equil_diag, ONLY: equil_profile_spec, equil_bs_state, equil_bs_init, &
-  equil_bs_delete, equil_solve_tracer_T, equil_l2_project, equil_project_profiles, &
+  equil_bs_delete, equil_solve_marker_T, equil_l2_project, equil_project_profiles, &
   equil_volume_binning, equil_trace_surfaces, equil_compute_bootstrap, &
   equil_eval_diagnostics, equil_write_profile_table
 USE bs_check_helpers, ONLY: tok_B_interp, tok_J_interp, tok_T_interp, &
@@ -182,10 +182,10 @@ IF(mode == 1)THEN
   T_tok%mesh => mg_mesh%mesh; T_tok%dim = 1
   IF(use_solved_T)THEN
     CALL timer%tick()
-    CALL equil_solve_tracer_T(ML_lag, B_tok, T_vec, perp_ratio, T_max, rel_res)
+    CALL equil_solve_marker_T(ML_lag, B_tok, T_vec, perp_ratio, T_max, rel_res)
     t_elapsed = timer%tock()
     IF(oft_env%head_proc)WRITE(*,'(A,F8.3,A,ES11.3,A,ES12.5)') &
-      'Solved T tracer in ', t_elapsed, ' s, rel_res=', rel_res, ', T_max=', T_max
+      'Solved marker T in ', t_elapsed, ' s, rel_res=', rel_res, ', T_max=', T_max
   ELSE
     CALL equil_l2_project(ML_lag%current_level, T_tok, T_vec)
     T_max = 1.0_r8
@@ -223,12 +223,12 @@ ELSE
   CALL vac_field%delete()
   B_fe%u => B_vec; CALL B_fe%setup(ML_hcurl_grad%current_level)
   J_fe%u => B_vec; CALL J_fe%setup(ML_hcurl_grad%current_level)
-  !--- Solve frozen-B steady anisotropic heat equation for flux tracer T
+  !--- Solve frozen-B steady anisotropic heat equation for flux marker T
   CALL timer%tick()
-  CALL equil_solve_tracer_T(ML_lag, B_fe, T_vec, perp_ratio, T_max, rel_res)
+  CALL equil_solve_marker_T(ML_lag, B_fe, T_vec, perp_ratio, T_max, rel_res)
   t_elapsed = timer%tock()
   IF(oft_env%head_proc)WRITE(*,'(A,F8.3,A,ES11.3,A,ES12.5)') &
-    'Solved NCSX vacuum T tracer in ', t_elapsed, ' s, rel_res=', rel_res, ', T_max=', T_max
+    'Solved NCSX vacuum marker T in ', t_elapsed, ' s, rel_res=', rel_res, ', T_max=', T_max
   T_fe%u => T_vec; CALL T_fe%setup(ML_lag%current_level)
   CALL equil_project_profiles(ML_lag%current_level, T_vec, T_max, 0.0_r8, spec, p_vec=p_vec)
   !--- Full 3D bootstrap + diagnostic pipeline

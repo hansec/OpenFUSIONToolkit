@@ -7,9 +7,9 @@
 !
 !> 3D MHD equilibrium diagnostics and outer-loop Redl-Landreman bootstrap module
 !!
-!! Implements the flux-surface-tracer (\f$ \hat{T} \f$) equilibrium analysis and
+!! Implements the flux-surface marker (\f$ \hat{T} \f$) equilibrium analysis and
 !! self-consistent bootstrap current pipeline for 3D toroidal equilibria:
-!! - Frozen-\f$ \mathbf{B} \f$ steady anisotropic heat solver (\ref equil_solve_tracer_T)
+!! - Frozen-\f$ \mathbf{B} \f$ steady anisotropic heat solver (\ref equil_solve_marker_T)
 !! - Target kinetic profile suite P1/P2/P3 and Lagrange projection (\ref equil_project_profiles)
 !! - Single-pass 3D volume binning for \f$ V(\hat{T}), \Psi_t(\hat{T}), I(\hat{T}) \f$
 !!   and island-safe \f$ d\hat{T}/d\psi_t \f$ (\ref equil_volume_binning)
@@ -50,7 +50,7 @@ IMPLICIT NONE
 #include "local.h"
 PRIVATE
 !------------------------------------------------------------------------------
-!> Specification of target kinetic profiles on normalized flux tracer \f$ s = \hat{T} \in [0, 1] \f$
+!> Specification of target kinetic profiles on normalized flux marker \f$ s = \hat{T} \in [0, 1] \f$
 !------------------------------------------------------------------------------
 TYPE, PUBLIC :: equil_profile_spec
   INTEGER(i4) :: prof_type = 1 !< Profile family: 1=P1 (smooth edge), 2=P2 (Landreman), 3=P3 (n/T split matching P1 p(s))
@@ -83,7 +83,7 @@ TYPE, PUBLIC :: equil_bs_state
   REAL(r8) :: V_tot = 0.0_r8     !< Full-device mesh volume [m^3]
   REAL(r8) :: V_lcfs = 0.0_r8    !< Full-device closed plasma volume (s <= s_lcfs) [m^3]
   REAL(r8) :: V_open = 0.0_r8    !< Full-device open SOL/vacuum volume (s > s_lcfs) [m^3]
-  REAL(r8) :: s_lcfs = 1.0_r8    !< Normalized tracer value s_T at LCFS (1.0 in fixed-boundary)
+  REAL(r8) :: s_lcfs = 1.0_r8    !< Normalized marker value s_T at LCFS (1.0 in fixed-boundary)
   REAL(r8) :: Phi_t = 0.0_r8     !< Total mesh toroidal flux [Wb] (signed)
   REAL(r8) :: Phi_lcfs = 0.0_r8  !< Closed plasma toroidal flux inside LCFS [Wb] (signed)
   REAL(r8) :: J_sol_ratio = 0.0_r8 !< L2 ratio ||J||_SOL / ||J||_plasma (0 in fixed-boundary)
@@ -150,7 +150,7 @@ TYPE, PUBLIC :: equil_bs_state
   REAL(r8), ALLOCATABLE :: p_ext(:)     !< Optional external target pressure table p(s) [Pa] [0:ns]
   !--- Traced-line raw diagnostics (1:ntr)
   REAL(r8), ALLOCATABLE :: tr_rstart(:) !< Starting R at \f$ \phi=0 \f$ [m]
-  REAL(r8), ALLOCATABLE :: tr_s0(:)     !< Tracer s_T at launch point (R_start, phi=0, Z_launch)
+  REAL(r8), ALLOCATABLE :: tr_s0(:)     !< Marker s_T at traced launch point (R_start, phi=0, Z_launch)
   REAL(r8), ALLOCATABLE :: tr_sbar(:)   !< \f$ \langle \hat{T}\rangle \f$ along field line
   REAL(r8), ALLOCATABLE :: tr_sstd(:)   !< Standard deviation of \f$ \hat{T} \f$ along field line
   REAL(r8), ALLOCATABLE :: tr_iota(:)   !< Measured rotational transform
@@ -184,7 +184,7 @@ TYPE, EXTENDS(oft_lag_rinterp) :: s_table_interp
   LOGICAL :: use_psi_lam = .FALSE. !< Map s_T -> s_psi before evaluating mode 2 lam_bs
   LOGICAL :: helical_flatten = .FALSE. !< Multiply mode 2 lam_bs by local |grad T| flattening weight inside islands
   REAL(r8) :: helical_cut = 0.5_r8 !< Threshold ratio |grad T|/<|grad T|>_s below which smoothstep5 suppresses lam_bs
-  REAL(r8) :: s_lcfs = 1.0_r8 !< Normalized tracer LCFS cutoff (1.0 in fixed-boundary)
+  REAL(r8) :: s_lcfs = 1.0_r8 !< Normalized marker LCFS cutoff (1.0 in fixed-boundary)
   REAL(r8) :: T_max = 1.0_r8
   REAL(r8) :: T_wall = 0.0_r8
   TYPE(equil_profile_spec) :: spec
@@ -255,7 +255,7 @@ REAL(r8), PARAMETER :: GL16_W(16) = (/ &
   0.094725305227534249_r8, 0.091301707522461792_r8, 0.084578259697501269_r8, 0.074797994408288370_r8, &
   0.062314485627766936_r8, 0.047579255841246392_r8, 0.031126761969323946_r8, 0.013576229705877047_r8 /)
 !---
-PUBLIC :: equil_bs_init, equil_bs_delete, equil_eval_profile, equil_solve_tracer_T, &
+PUBLIC :: equil_bs_init, equil_bs_delete, equil_eval_profile, equil_solve_marker_T, &
   equil_calibrate_transport_p, equil_solve_transport_p, &
   equil_l2_project, equil_project_profiles, equil_volume_binning, equil_trace_surfaces, &
   equil_detect_lcfs, equil_compute_bootstrap, equil_eval_diagnostics, equil_write_profile_table, &
@@ -267,7 +267,7 @@ PUBLIC :: equil_bs_init, equil_bs_delete, equil_eval_profile, equil_solve_tracer
 !> Persistent linear anisotropic conduction tangent state (ET-1)
 !!
 !! Reuses the assembled SPD anisotropic conduction matrix \f$ A_T(\mathbf{B}^*) \f$
-!! and mass matrix \f$ M \f$ to evaluate exact linearized tracer and pressure
+!! and mass matrix \f$ M \f$ to evaluate exact linearized marker and pressure
 !! responses \f$ (\delta T, \delta p) \f$ to magnetic field perturbations \f$ \delta\mathbf{B} \f$.
 !------------------------------------------------------------------------------
 TYPE, PUBLIC :: equil_dp_tan_state
@@ -631,13 +631,13 @@ CALL self%gp_interp%interp(cell, f, gop, gpvec)
 val(1:3) = cross_product(Jvec, Bvec) / mu0 - gpvec
 END SUBROUTINE force_err_interp_apply
 !------------------------------------------------------------------------------
-!> Solve frozen-B steady anisotropic heat equation for flux-surface tracer T
+!> Solve frozen-B steady anisotropic heat equation for flux-surface marker T
 !!
 !! Solves \f$ -\nabla\cdot[( (1-\epsilon_\perp)\hat{\mathbf{b}}\hat{\mathbf{b}}
 !! + \epsilon_\perp \mathbf{I})\nabla T] = 1 \f$ with \f$ T = 0 \f$ on the boundary,
 !! returning the Lagrange vector `T_vec` and its global maximum `T_max_out`.
 !------------------------------------------------------------------------------
-SUBROUTINE equil_solve_tracer_T(ml_lag, B_interp, T_vec, perp_ratio, T_max_out, rel_res_out, &
+SUBROUTINE equil_solve_marker_T(ml_lag, B_interp, T_vec, perp_ratio, T_max_out, rel_res_out, &
     use_mg, cg_its_out, core_cut)
 TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ml_lag
 CLASS(fem_interp), INTENT(inout) :: B_interp
@@ -859,7 +859,7 @@ END IF
 IF(PRESENT(rel_res_out))rel_res_out = res_norm / MAX(rhs_norm, 1.0d-30)
 IF(PRESENT(cg_its_out))cg_its_out = its_done
 IF(oft_env%head_proc .AND. (res_norm / MAX(rhs_norm, 1.0d-30)) > 1.0d-5)THEN
-  WRITE(*,'(A,ES10.2,A,I5)')'WARNING: equil_solve_tracer_T unconverged rel_res=', &
+  WRITE(*,'(A,ES10.2,A,I5)')'WARNING: equil_solve_marker_T unconverged rel_res=', &
     res_norm / MAX(rhs_norm, 1.0d-30), '  its=', its_done
 END IF
 !--- Compute global maximum of T
@@ -876,7 +876,7 @@ CALL mop%delete(); DEALLOCATE(mop)
 CALL ones%delete(); DEALLOCATE(ones)
 CALL rhs%delete(); DEALLOCATE(rhs)
 DEBUG_STACK_POP
-END SUBROUTINE equil_solve_tracer_T
+END SUBROUTINE equil_solve_marker_T
 !------------------------------------------------------------------------------
 !> Calibrate smooth 1D transport heat source Q(u) = sum_{m=1}^4 c_m * u^m
 !! (with smooth positive u = 0.5*(T/T_scale_ref + sqrt((T/T_scale_ref)^2 + 1e-8)))
@@ -1090,7 +1090,7 @@ DEBUG_STACK_POP
 END SUBROUTINE equil_l2_project
 !------------------------------------------------------------------------------
 !> Project prescribed pressure p(s) [Pa] and/or bootstrap drive mu0*lam_bs(s) [1/m]
-!! onto scalar Lagrange FE vectors from flux-surface tracer T_vec
+!! onto scalar Lagrange FE vectors from flux-surface marker T_vec
 !------------------------------------------------------------------------------
 SUBROUTINE equil_project_profiles(lag_rep, T_vec, T_max, T_wall, spec, p_vec, state, lam_mu_vec, &
     helical_flatten, helical_cut, T_lag_rep)
@@ -1787,7 +1787,7 @@ REAL(r8), OPTIONAL, INTENT(in) :: phi_launch !< Launch toroidal plane [rad] (0 o
 CLASS(fem_interp), OPTIONAL, INTENT(inout) :: p_interp !< Optional FE pressure interpolator for Poincare pressure sampling
 CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: poinc_p_file !< Optional 5-column (line,plane,R,Z,p) Poincare output file
 LOGICAL, OPTIONAL, INTENT(in) :: booz_hanning !< Use Hanning-windowed O(1/L^3) c0/iota regression (default .TRUE.)
-CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: poinc_T_file !< Optional 5-column (line,plane,R,Z,T) Poincare tracer output file
+CHARACTER(LEN=*), OPTIONAL, INTENT(in) :: poinc_T_file !< Optional 5-column (line,plane,R,Z,T) Poincare marker-T output file
 REAL(r8), OPTIONAL, INTENT(in) :: r_launch_custom(:) !< Optional explicit launch radii R at launch plane (Z=0 if stelsym)
 INTEGER(i4) :: ntr, nfpt, i, j, k, q, round, max_rounds, ierr, cell, cell_loc, owner, n_active
 INTEGER(i4) :: max_samp, io_unit, ip, mmax_b, nmax_b, nmodes, p, m_idx, n_idx, info, ns_loc
@@ -2491,7 +2491,7 @@ END IF
 IF(ALLOCATED(poinc_line))DEALLOCATE(poinc_line, poinc_plane, poinc_RZ)
 IF(ALLOCATED(poinc_P))DEALLOCATE(poinc_P)
 IF(ALLOCATED(poinc_T))DEALLOCATE(poinc_T)
-!--- Synchronize initial launch tracer values tr_s0 across MPI ranks
+!--- Synchronize initial launch marker values tr_s0 across MPI ranks
 #ifdef HAVE_MPI
 CALL MPI_ALLREDUCE(MPI_IN_PLACE, state%tr_s0, ntr, OFT_MPI_R8, MPI_MAX, oft_env%COMM, ierr)
 #endif
@@ -2507,7 +2507,7 @@ IF(ALLOCATED(base_to_loc))DEALLOCATE(base_to_loc)
 DEBUG_STACK_POP
 END SUBROUTINE equil_trace_surfaces
 !------------------------------------------------------------------------------
-!> Detect evolving Last Closed Flux Surface (LCFS) in normalized tracer s_T
+!> Detect evolving Last Closed Flux Surface (LCFS) in normalized marker s_T
 !! from traced field lines (closed tr_good lines vs open wall-hitting lines)
 !------------------------------------------------------------------------------
 SUBROUTINE equil_detect_lcfs(state, s_lcfs_out, omega_lcfs, s_lcfs_fallback)
@@ -3485,7 +3485,7 @@ DO i = m, 1, -1
 END DO
 END SUBROUTINE solve_small_linear
 !------------------------------------------------------------------------------
-!> Evaluate exact FE cylindrical field (B_R, B_phi, B_Z), pressure p, and tracer T
+!> Evaluate exact FE cylindrical field (B_R, B_phi, B_Z), pressure p, and marker T
 !! on a uniform 2D poloidal (R, Z) grid (or 1D midplane chord when nz == 1) at phi_plane
 !------------------------------------------------------------------------------
 SUBROUTINE equil_dump_poloidal_grid(ml_mesh, B_interp, p_interp, T_interp, taxis, &
@@ -3713,7 +3713,7 @@ SUBROUTINE equil_dp_tan_setup(dt_st, ml_lag, B_interp, T_vec, perp_ratio, T_scal
 TYPE(equil_dp_tan_state), INTENT(inout) :: dt_st !< Conduction tangent state container
 TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ml_lag !< Scalar Lagrange ML FE rep
 CLASS(fem_interp), INTENT(inout) :: B_interp !< Converged equilibrium magnetic field interpolator
-CLASS(oft_vector), INTENT(inout) :: T_vec !< Converged equilibrium tracer field T*(x)
+CLASS(oft_vector), INTENT(inout) :: T_vec !< Converged equilibrium marker field T*(x)
 REAL(r8), INTENT(in) :: perp_ratio !< Anisotropic ratio kappa_perp / kappa_par
 REAL(r8), INTENT(in) :: T_scale_ref !< Smooth source normalization T_scale (SP-5)
 REAL(r8), INTENT(in) :: q_coef(4) !< Polynomial source coefficients Q(u) = sum_{m=1}^4 q_coef(m) u^m
@@ -3754,7 +3754,7 @@ dt_st%initialized = .TRUE.
 DEBUG_STACK_POP
 END SUBROUTINE equil_dp_tan_setup
 !------------------------------------------------------------------------------
-!> Compute exact linearized tracer and pressure responses \f$ (\delta T, \delta p) \f$
+!> Compute exact linearized marker and pressure responses \f$ (\delta T, \delta p) \f$
 !! to a magnetic field perturbation \f$ \delta\mathbf{B} \f$ via the analytical
 !! Frechet derivative of \f$ A_T(\mathbf{B}) \f$ (reusing cached \f$ A_T(\mathbf{B}^*) \f$).
 !------------------------------------------------------------------------------
@@ -3763,10 +3763,10 @@ TYPE(equil_dp_tan_state), INTENT(inout) :: dt_st !< Conduction tangent state con
 TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ml_lag !< Scalar Lagrange ML FE rep
 CLASS(fem_interp), INTENT(inout) :: B_interp !< Converged equilibrium magnetic field B*
 CLASS(fem_interp), INTENT(inout) :: dB_interp !< Magnetic field perturbation delta_B
-CLASS(oft_vector), TARGET, INTENT(inout) :: T_vec !< Converged equilibrium tracer T*
+CLASS(oft_vector), TARGET, INTENT(inout) :: T_vec !< Converged equilibrium marker T*
 CLASS(oft_vector), TARGET, INTENT(inout) :: p_vec !< Converged equilibrium pressure p*
 CLASS(oft_vector), INTENT(inout) :: dp_out !< Linearized pressure response delta_p [Pa]
-CLASS(oft_vector), OPTIONAL, INTENT(inout) :: dT_out !< Optional linearized tracer response delta_T
+CLASS(oft_vector), OPTIONAL, INTENT(inout) :: dT_out !< Optional linearized marker response delta_T
 LOGICAL, OPTIONAL, INTENT(in) :: fixed_source !< Hold Q(u*) spatially fixed (omit Q'(u*) dT term)?
 CLASS(oft_scalar_fem), POINTER :: lag_s
 CLASS(oft_vector), POINTER :: rhs_T, rhs_p, dT_loc, q_src, mq_src
@@ -3977,7 +3977,7 @@ END SUBROUTINE equil_solve_fixed_p
 !> Build and project gradient-masked pressure profile \f$ p_{\mathrm{eff}}(s_V(T)) \f$
 !!
 !! Preserves the reference pressure gradient \f$ dp_{\mathrm{ref}}/ds_V \f$ on nested
-!! flux surfaces where the 3D anisotropic tracer maintains an O(1) flux-corrected
+!! flux surfaces where the 3D anisotropic marker maintains an O(1) flux-corrected
 !! gradient \f$ f_{\mathrm{nest}}(s_V) = s_V |dT_{\mathrm{norm}}/ds_V| \f$, while
 !! smoothly masking \f$ w_{\mathrm{nested}}(s_V) \to 0 \f$ across islands and
 !! stochastic edge layers so \f$ dp_{\mathrm{eff}}/dT \propto |dT/ds_V|^3 \to 0 \f$
@@ -4584,7 +4584,7 @@ gamma_sol = 0.0_r8
 s_stoch = 1.0_r8
 s_open = 1.0_r8
 sT_lcfs = 1.0_r8
-!--- 1. Build trace-free s_Phi(s_T) coordinate map from baseline tracer T_vec (< 5 ms)
+!--- 1. Build trace-free s_Phi(s_T) coordinate map from baseline marker T_vec (< 5 ms)
 CALL build_phi_cdf_of_T(mesh, lag_rep, B_interp, T_vec, T_max, T_wall, &
   state%taxis, state%nfp, qord, nhist, sPhi_T0)
 !--- 1b. Traced-topology masks (LCFS pinning / SOL masking / interior islands)

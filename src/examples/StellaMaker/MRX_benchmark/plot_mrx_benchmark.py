@@ -3,7 +3,7 @@
 """Lightweight post-processing script for StellaMaker_MRX outputs.
 
 Plots the phi=0 Poincare section colored by pressure, the rotational transform
-|iota(s_psi)|, and the outboard midplane pressure and tracer profiles.
+|iota(s_psi)|, and the outboard midplane pressure and marker T profiles.
 """
 import argparse
 from pathlib import Path
@@ -53,7 +53,7 @@ def main():
     ax.grid(True, alpha=0.3)
     ax.set_title(r"(b) Rotational transform")
 
-    # (c) Midplane pressure p(rho) and raw tracer T(rho)
+    # (c) Midplane pressure p(rho) and raw marker T(rho)
     ax = axes[2]
     if mid_path.exists():
         mid = np.loadtxt(mid_path)
@@ -69,7 +69,7 @@ def main():
     ax.set_xlabel(r"Normalized outboard radius $\rho$")
     ax.set_ylabel(r"Normalized profile")
     ax.grid(True, alpha=0.3)
-    ax.set_title(r"(c) Midplane pressure & tracer")
+    ax.set_title(r"(c) Midplane pressure & marker $T$")
 
     out_png = Path(args.out) if args.out else Path(f"{pref}_summary.png")
     fig.savefig(out_png, dpi=300, bbox_inches="tight", pad_inches=0.04)

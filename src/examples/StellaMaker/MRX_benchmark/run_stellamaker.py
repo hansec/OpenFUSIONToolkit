@@ -441,7 +441,7 @@ def build_recipe_stages(args, base_text, group):
         #   Default closure is profile_mode='kperp_matched' (calibrated 3D SPD anisotropic
         #   conduction with uniform nested heating, volumetric LCFS pinning, and traced
         #   island masking; also supports 'direct_transport' and 'transport_target').
-        #   Stage 0 (if starting from vacuum): robust tracer_lcfs warm-start so B, I_tor,
+        #   Stage 0 (if starting from vacuum): robust marker_lcfs warm-start so B, I_tor,
         #           and T_max reach finite-beta equilibrium before activating flattening.
         #   Stages 1..N: perp_ratio continuation (e.g. 1e-5 -> 1e-6 -> 1e-7).
         order = args.order or int(get_namelist_value(base_text, group, "order", "3"))
@@ -455,9 +455,9 @@ def build_recipe_stages(args, base_text, group):
             s0_ckpt = "{}_s0_lcfs_p{}.h5".format(base_prefix, order)
             s0_eq = {
                 "order": order,
-                "profile_mode": "tracer_lcfs",
+                "profile_mode": "marker_lcfs",
                 "perp_ratio": max(ratios[0], 1.0e-5),
-                "tracer_core_cut": args.core_cut,
+                "marker_core_cut": args.core_cut,
                 "n_outer": args.s1_outer,
                 "nsteps_first": 3,
                 "nsteps_inner": 3,
@@ -501,7 +501,7 @@ def build_recipe_stages(args, base_text, group):
                 "order": order,
                 "profile_mode": args.profile_mode,
                 "perp_ratio": pr,
-                "tracer_core_cut": args.core_cut,
+                "marker_core_cut": args.core_cut,
                 "n_outer": n_out,
                 "nsteps_first": stage_nsteps,
                 "nsteps_inner": stage_nsteps,
@@ -588,7 +588,7 @@ def build_recipe_stages(args, base_text, group):
                     "order": order,
                     "freeb_mode": 1,
                     "eta_vac_ratio": 15.0,
-                    "tracer_core_cut": args.core_cut,
+                    "marker_core_cut": args.core_cut,
                     "reset_V": False,
                     "n_outer": args.s1_outer,
                     "nsteps_first": 3,
@@ -613,7 +613,7 @@ def build_recipe_stages(args, base_text, group):
                     "order": order,
                     "freeb_mode": 2,
                     "eta_vac_ratio": 15.0,
-                    "tracer_core_cut": args.core_cut,
+                    "marker_core_cut": args.core_cut,
                     "reset_V": False,
                     "restart_order": 0,
                     "restart_file": s1_ckpt,
@@ -685,7 +685,7 @@ def main():
     ap.add_argument(
         "--profile-mode",
         default="kperp_matched",
-        choices=["kperp_matched", "direct_transport", "transport_target", "standard", "tracer_lcfs"],
+        choices=["kperp_matched", "direct_transport", "transport_target", "standard", "marker_lcfs"],
         help="Profile closure for --recipe flatten (default: kperp_matched; use direct_transport for prescribed kperp or transport_target for smooth-PDE coil FD)",
     )
     ap.add_argument(
@@ -694,7 +694,7 @@ def main():
         choices=["auto", "monolithic", "block_schur"],
         help="Preconditioner for flatten stages (default: auto -> monolithic for kperp_matched/direct_transport, block_schur for transport_target)",
     )
-    ap.add_argument("--core-cut", type=float, default=0.65, help="Core-localized tracer cut (default: 0.65)")
+    ap.add_argument("--core-cut", type=float, default=0.65, help="Core-localized marker T cut (default: 0.65)")
     ap.add_argument("--restart-file", default=None, help="Optional converged checkpoint to skip Stage 0 in --recipe flatten")
     ap.add_argument("--vmec-bin", default=None, help="3D VMEC binary field path for --recipe vmec-warm")
     ap.add_argument("--dry-run", action="store_true", help="Generate stage inputs/XMLs and exit without running")

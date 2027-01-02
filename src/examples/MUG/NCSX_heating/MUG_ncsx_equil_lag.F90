@@ -31,7 +31,7 @@ USE xmhd_equil_lag, ONLY: xmhd_sub_fields, xmhd_ML_lagrange, xmhd_ML_vlagrange, 
   xmhd_equil_lag_setup, xmhd_equil_lag_relax, xmhd_equil_lag_cleanup, &
   xmhd_equil_lag_get_eta, xmhd_equil_lag_sync_B, xmhd_equil_lag_get_derr
 USE xmhd_equil_diag, ONLY: equil_profile_spec, equil_bs_state, equil_bs_init, &
-  equil_bs_delete, equil_solve_tracer_T, equil_project_profiles, equil_volume_binning, &
+  equil_bs_delete, equil_solve_marker_T, equil_project_profiles, equil_volume_binning, &
   equil_trace_surfaces, equil_detect_lcfs, equil_compute_bootstrap, equil_eval_diagnostics, &
   equil_write_profile_table, equil_write_boozer_bc, equil_load_ext_lam, equil_load_ext_p, &
   equil_aa_state, equil_aa_init, equil_aa_step, equil_aa_delete
@@ -300,10 +300,10 @@ IF(oft_env%head_proc)THEN
   OPEN(NEWUNIT=hist_unit, FILE=TRIM(out_prefix)//'_hist.dat', STATUS='REPLACE')
   WRITE(hist_unit, '(A)') '# iter  t_wall[s]  beta[%]  I_tor[kA]  I_bs_pred[kA]  R_fb_all  R_fb_perp  R_fb_par  R_fb_core  R_fb_edge  R_bs  jdotB_match  Ekin_Eth  dB_rel  iota0  iota_mid  iota_edge  F_qs_rel  F_qs_sax  lits  nlits  divB_err'
 END IF
-!--- Initial frozen-B tracer T solve, volume binning, and optional target_beta calibration
+!--- Initial frozen-B marker T solve, volume binning, and optional target_beta calibration
 B_fe%u => B_vec; CALL B_fe%setup(xmhd_ML_lagrange%current_level)
 J_fe%u => B_vec; CALL J_fe%setup(xmhd_ML_lagrange%current_level)
-CALL equil_solve_tracer_T(xmhd_ML_lagrange, B_fe, T_vec, perp_ratio, T_max, rel_res)
+CALL equil_solve_marker_T(xmhd_ML_lagrange, B_fe, T_vec, perp_ratio, T_max, rel_res)
 T_fe%u => T_vec; CALL T_fe%setup(xmhd_ML_lagrange%current_level)
 IF(freeb_mode > 0)THEN
   IF(freeb_fix_lcfs_s > 0.0_r8)THEN
@@ -494,7 +494,7 @@ DO k = 1, n_outer
   !--- Post-stage exact diagnostics
   B_fe%u => B_vec; CALL B_fe%setup(xmhd_ML_lagrange%current_level)
   J_fe%u => B_vec; CALL J_fe%setup(xmhd_ML_lagrange%current_level)
-  CALL equil_solve_tracer_T(xmhd_ML_lagrange, B_fe, T_vec, perp_ratio, T_max, rel_res)
+  CALL equil_solve_marker_T(xmhd_ML_lagrange, B_fe, T_vec, perp_ratio, T_max, rel_res)
   T_fe%u => T_vec; CALL T_fe%setup(xmhd_ML_lagrange%current_level)
   CALL equil_volume_binning(mg_mesh%mesh, B_fe, J_fe, T_fe, T_max, 0.0_r8, state, 2*order+2)
   CALL equil_project_profiles(xmhd_ML_lagrange%current_level, T_vec, T_max, 0.0_r8, spec, p_vec=p_vec, state=state)
